@@ -1,0 +1,37 @@
+# Setuptools shim: this dir is integration TESTS (flat test_*.py files, no package), so without an explicit
+# backend + an empty py-modules, `pip install -e .[test]` trips setuptools' flat-layout auto-discovery
+# ("multiple top-level modules") on a fresh machine. This project ships no importable module — it only
+# aggregates the test deps into the venv.
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = []
+
+[project]
+name = "mnem-archivist-integration-tests"
+version = "0.0.1"
+description = "Cross-service end-to-end integration tests (Access + Governance + App + Content; incl. Eval-2)"
+requires-python = ">=3.11"
+
+[project.optional-dependencies]
+# jsonschema: the concurrency / commit-chain evals build a full Stack, which pulls in `physical` (→ jsonschema)
+# No pytest-xdist here (ops/test-all.sh runs a suite under xdist only when its test extras declare it): with
+# collection errors, plain pytest stops before running anything, while xdist workers run the rest, so the
+# two would not report the same failures. Opt in once this suite collects cleanly.
+test = ["pytest>=8", "blake3>=0.4", "cryptography>=42", "jsonschema>=4", "mnem-core==0.23.0"]  # mnem-core: from services/_wheels (PIP_FIND_LINKS)
+
+# NOT declared as extras here (deliberately): `substrate-interface` (~10 join/identity tests
+# `importorskip` it) and `fastapi` + `httpx2` (test_index_misdirect_flow.py). Production carries
+# neither by default in every path, so the suite must stay green WITHOUT them (import-skipped, not
+# failed) — but that also means a bare `pip install -e .[test]` measures a DEGRADED run. D5
+# (docs/outstanding-defects-and-investigations.md in mnem-cloud): the repo-wide CI job
+# (.github/workflows/root-tests.yml) installs `substrate-interface>=1.7 fastapi httpx2` alongside
+# `.[test]` so it measures the full suite — do the same locally before trusting a bare pytest count.
+
+[tool.pytest.ini_options]
+testpaths = ["."]
+markers = [
+    "slow: long-running stress/property suites (deselect with -m 'not slow')",
+]

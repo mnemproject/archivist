@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mnem-residents"
+version = "0.1.0"
+description = "Residents: a tenant's portal for the people who work with it, run by the concierge (docs/residents-build-plan.md)"
+requires-python = ">=3.11"
+dependencies = ["fastapi>=0.110", "python-multipart>=0.0.9"]
+
+[project.optional-dependencies]
+# `live` is what the Cloud Run image installs (Dockerfile); a test holds every `google.cloud.*` import to it
+live = ["uvicorn>=0.27", "google-cloud-datastore>=2.19", "google-cloud-secret-manager>=2.16", "httpx>=0.27"]
+test = ["pytest>=8", "pytest-xdist>=3.5", "httpx>=0.27", "google-cloud-datastore>=2.19", "google-cloud-secret-manager>=2.16", "uvicorn>=0.27"]
+
+[tool.setuptools]
+packages = ["residents"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

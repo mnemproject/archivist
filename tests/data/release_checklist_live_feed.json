@@ -1,0 +1,60 @@
+{
+ "artifacts": [
+  {
+   "kuri": "blake3://c3dca031e3e50a3efd3f0e5bfd39ce75595436904c00247760fd0dbff6737f61",
+   "media_type": "application/zip",
+   "name": "reading-room-0.3.0.zip",
+   "platform": "any",
+   "sha256": "249ad05b82b08ec6070609ef4a64e49efc48d31ddbbefc9909c75fee76b8d45f",
+   "size": 3379436
+  },
+  {
+   "files_sha256": "e8d8bafaf14e5aa9b945ec34a15233ad2553a178f1c36dfb23a08aceabec89fc",
+   "kuri": "blake3://12952a5d49f0f82f56869a66cdda29b0a0949be4e6287898606db3eb16ec3377",
+   "media_type": "application/zip",
+   "name": "reading-room-payload-0.3.0.zip",
+   "platform": "any",
+   "sha256": "d788b59e25f1d12ba902d75f9821281b78ada7eba18b42ade5bd447e085a73fd",
+   "size": 4372739
+  }
+ ],
+ "channel": "nightly",
+ "description": "reading-room 0.3.0, built on the nightly channel",
+ "expires_at": "2027-01-11T11:05:18Z",
+ "graph": [],
+ "install_instructions": "unzip, then ./setup.sh (macOS/Linux) or setup.ps1 (Windows)",
+ "kuri": "blake3://1278ccc32d4c2087ffe131956caa5be1e33c9552eeac96f3c2b3b79c5d900fd6",
+ "label": "reading-room nightly 0.3.0",
+ "min_host_version": "4",
+ "name": "0.3.0",
+ "outcome": {
+  "genre": "desktop-app",
+  "mode": "install"
+ },
+ "product": "reading-room",
+ "publisher": "abfe1a37a7744464812e0a2abd69c093fd56fba50c863f10b95c36e3e467ee08",
+ "released_at": "2026-12-12T11:05:18Z",
+ "signature": "2af6cf43676fd08a2987be81491d8512c645533a04f8288443c80985e9205ac2c93ce4bc4b54f839cb4cce93e4e4655078e58d4a94e662f72b95ec4116b7ad06",
+ "signature_scheme": "ed25519",
+ "signed_fields": [
+  "product",
+  "channel",
+  "version",
+  "released_at",
+  "kuri",
+  "artifacts",
+  "source_revision",
+  "install_instructions",
+  "publisher",
+  "signature_scheme",
+  "expires_at",
+  "min_host_version"
+ ],
+ "source_revision": "1d4e8ff8d79426179c84d3b6fa15827f72596740",
+ "uuid": "98916e17-8bc1-596b-b478-c9b0a3c4c920",
+ "version": "0.3.0",
+ "ytype": "/ytypes/release/",
+ "ytype_label": "Release",
+ "ytype_uri": "https://yettagam.net/ytypes/release/1.1.0/release.ytype",
+ "ytype_version": "1.1.0"
+}

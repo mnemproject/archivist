@@ -1,0 +1,271 @@
+<!doctype html>
+<!--
+  mnem-storyboard — the reel frame.html STARTING SHELL. Copy this to your package's `frame.html` and extend
+  the render() below. This file IS the reel's entry point: it must render the animation STANDALONE from the
+  subtree's own bundled assets.
+
+  RULES (enforced by the platform, not suggestions):
+   * BUNDLE your libraries into `scripts/` and load them with a RELATIVE path — e.g.
+       <script src="scripts/three.min.js"></script>
+     There is NO library allowlist: three.js / p5.js / WebGL / shaders are all fine. But NO external CDNs and
+     NO telemetry — the egress CSP below permits only 'self' + the platform media origin, so a CDN <script>
+     or a third-party fetch() will simply be BLOCKED.
+   * Load media/data from `artifacts/` by relative path.
+   * The reel plays on a phone / inside a native webview: keep it MOBILE-FIRST — full-viewport (100dvh),
+     responsive canvas, touch-friendly. The platform captures scroll/tap ABOVE this frame (a screen glass),
+     so the reel is watch-only; don't rely on receiving raw scroll/click events.
+   * SHARE = an on-device VIDEO this frame RECORDS ITSELF. The bottom <script> below (kept byte-aligned with
+     the platform's `mnembyte_app.reel_recorder_js()`) listens for a `mnembyte:record` message FROM THE
+     PARENT app and self-records your canvas via `captureStream` + `MediaRecorder`, stamps a mnembyte
+     watermark + a URL/QR endcard, and posts the finished video BACK OUT as a `mnembyte:video` message. The
+     parent NEVER reads this frame's pixels (it can't — opaque origin). KEEP that script.
+     - Render onto a <canvas> so the recorder can capture it (a DOM/<img> reel is recorded best-effort).
+     - To include SOUND in the shared video, expose your audio to the recorder: set
+       `window.mnembyteAudioDestination` to a `MediaStreamAudioDestinationNode` (route your Web-Audio graph
+       into it), or set `window.reel.audioStream` to a `MediaStream`. No hook ⇒ the share is silent.
+
+  The CSP <meta> is a defense-in-depth copy of the policy the media gateway also sends as a response header
+  (self + platform only). Keep it — it makes the isolation hold even where a header can't be set.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self' blob: data:;
+                 script-src 'self' 'unsafe-inline' 'unsafe-eval';
+                 style-src 'self' 'unsafe-inline';
+                 img-src 'self' blob: data:;
+                 media-src 'self' blob: data:;
+                 font-src 'self' data:;
+                 connect-src 'self';
+                 worker-src 'self' blob:;
+                 frame-src 'none'; child-src 'none'; object-src 'none';
+                 base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>mnembyte reel</title>
+  <style>
+    /* MOBILE-FIRST: dynamic-viewport height so the reel survives mobile browser chrome + webview insets. */
+    :root { --vh: 100vh; }
+    @supports (height: 100svh) { :root { --vh: 100svh; } }
+    @supports (height: 100dvh) { :root { --vh: 100dvh; } }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: #000; overflow: hidden; -webkit-text-size-adjust: 100%; }
+    #stage { position: relative; height: var(--vh); width: 100%; }
+    /* the reel's canvas fills the viewport responsively */
+    #stage > canvas, #stage > img, #stage > video {
+      position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block;
+    }
+  </style>
+</head>
+<body>
+  <main id="stage">
+    <canvas id="reel"></canvas>
+  </main>
+
+  <!-- Bundle your libraries here (relative paths only). Example:
+  <script src="scripts/three.min.js"></script>
+  -->
+  <script src="scripts/reel.js"></script>
+  <script>
+    // Minimal bootstrap. Replace render() with your creation. Draws a placeholder so the shell runs as-is.
+    (function () {
+      var canvas = document.getElementById('reel');
+      var ctx = canvas.getContext('2d');
+      function fit() {
+        var dpr = window.devicePixelRatio || 1;
+        canvas.width = canvas.clientWidth * dpr;
+        canvas.height = canvas.clientHeight * dpr;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+      // raf/idle guard one loop (a stray resume must never double the render chain); acc is the
+      // ANIMATION clock — it advances only while the loop lives, per-frame delta capped, so a reel
+      // paused or backgrounded for a minute resumes where it left off instead of jumping 60s of
+      // raw requestAnimationFrame time.
+      var raf = 0, idle = 0, acc = 0, last = 0;
+      function render(now) {
+        raf = 0;
+        if (last) acc += Math.min(now - last, 1000);
+        last = now;
+        var w = canvas.clientWidth, h = canvas.clientHeight;
+        ctx.clearRect(0, 0, w, h);
+        // --- your creation goes here (call into scripts/reel.js, draw frames, drive three.js, etc.) ---
+        if (window.reel && typeof window.reel.frame === 'function') {
+          window.reel.frame(ctx, w, h, acc);
+        } else {
+          ctx.fillStyle = '#111'; ctx.fillRect(0, 0, w, h);
+          ctx.fillStyle = '#7db4ff'; ctx.font = '16px system-ui'; ctx.textAlign = 'center';
+          ctx.fillText('your reel renders here — edit frame.html + scripts/reel.js',
+                       w / 2, h / 2);
+        }
+        schedule();
+      }
+      function schedule() {
+        if (raf || idle) return;                 // one loop, ever — the double-chain guard
+        if (!window.mnembytePaused) { raf = requestAnimationFrame(render); return; }
+        // Paused = LOW-POWER (~2fps), never a hard stop: an environment that delivers no
+        // IntersectionObserver callbacks (the desktop browser pane) never sends the resume,
+        // and a hard stop would leave the one reel in view permanently frozen.
+        idle = setTimeout(function () { idle = 0; raf = requestAnimationFrame(render); }, 500);
+      }
+      // Back to full rate the moment the feed resumes us — `setPaused(false)` dispatches this event.
+      window.addEventListener('mnembyte:resume', function () {
+        if (idle) { clearTimeout(idle); idle = 0; }
+        schedule();
+      });
+      window.addEventListener('resize', fit);
+      fit();
+      schedule();
+    })();
+  </script>
+
+  <!--
+    SHARE RECORDER — DO NOT REMOVE. Byte-aligned with the platform's `mnembyte_app.reel_recorder_js()`. On a
+    `mnembyte:record` message from the PARENT app it self-records this frame's canvas (+ your opt-in audio),
+    stamps a mnembyte watermark + a URL/QR endcard, and posts the finished video out as `mnembyte:video`.
+    The parent never reads this frame's pixels. To add audio see the RULES note at the top of this file.
+  -->
+  <script>
+(function () {
+  var REC_REQ = "mnembyte:record", VIDEO_MSG = "mnembyte:video";
+  var PAUSE_REQ = "mnembyte:pause", RESUME_REQ = "mnembyte:resume";
+  var MIME_PREF = ["video/mp4;codecs=h264,aac","video/mp4","video/webm;codecs=vp9,opus","video/webm;codecs=vp8,opus","video/webm"];
+  var ENDCARD_MS = 1600, DEFAULT_FPS = 30, DEFAULT_DUR = 8000;
+  var recording = false;
+  function pickMime() {
+    if (typeof MediaRecorder === "undefined" || !MediaRecorder.isTypeSupported) return "";
+    for (var i = 0; i < MIME_PREF.length; i++) {
+      if (MediaRecorder.isTypeSupported(MIME_PREF[i])) return MIME_PREF[i];
+    }
+    return "";
+  }
+  function extFor(m) { return (m && m.indexOf("mp4") >= 0) ? "mp4" : "webm"; }
+  function source() {
+    var c = document.querySelector("canvas");
+    if (c) return c;
+    return document.querySelector(".scene.on") || document.querySelector("img")
+        || document.querySelector("video") || null;
+  }
+  function audioStream() {
+    // The reel OPTS IN to audio by exposing a MediaStream / a Web-Audio destination node.
+    var a = (window.reel && (window.reel.audioStream || window.reel.captureAudio))
+         || window.mnembyteAudioStream || null;
+    if (typeof a === "function") { try { a = a(); } catch (e) { a = null; } }
+    if (window.mnembyteAudioDestination && window.mnembyteAudioDestination.stream)
+      a = window.mnembyteAudioDestination.stream;
+    return (a && typeof a.getAudioTracks === "function") ? a : null;
+  }
+  function drawWatermark(ctx, w, h) {
+    var s = Math.max(12, Math.round(w * 0.028)), pad = Math.round(w * 0.02);
+    ctx.save(); ctx.font = "600 " + s + "px system-ui,-apple-system,sans-serif";
+    ctx.textAlign = "right"; ctx.textBaseline = "bottom";
+    var txt = "mnembyte", tw = ctx.measureText(txt).width;
+    ctx.globalAlpha = 0.9; ctx.fillStyle = "rgba(0,0,0,0.45)";
+    ctx.fillRect(w - tw - pad * 2.4, h - s - pad * 2.2, tw + pad * 1.8, s + pad * 1.2);
+    ctx.fillStyle = "#fff"; ctx.fillText(txt, w - pad * 1.5, h - pad * 1.3); ctx.restore();
+  }
+  function drawQr(ctx, matrix, x, y, cell) {
+    var n = matrix.length;
+    ctx.save(); ctx.fillStyle = "#fff";
+    ctx.fillRect(x - cell, y - cell, n * cell + cell * 2, n * cell + cell * 2);
+    ctx.fillStyle = "#000";
+    for (var r = 0; r < n; r++) { var row = matrix[r];
+      for (var cc = 0; cc < row.length; cc++) {
+        if (row[cc]) ctx.fillRect(x + cc * cell, y + r * cell, cell, cell);
+      } }
+    ctx.restore();
+  }
+  function drawEndcard(ctx, w, h, url, qr) {
+    ctx.save(); ctx.fillStyle = "rgba(6,6,10,0.82)"; ctx.fillRect(0, 0, w, h);
+    ctx.textAlign = "center"; ctx.fillStyle = "#7db4ff";
+    var big = Math.round(w * 0.09);
+    ctx.font = "700 " + big + "px system-ui,-apple-system,sans-serif";
+    ctx.fillText("mnembyte", w / 2, h * 0.3);
+    var small = Math.max(12, Math.round(w * 0.032));
+    if (qr && qr.length) {
+      var cell = Math.max(2, Math.round((w * 0.42) / qr.length)), side = qr.length * cell;
+      drawQr(ctx, qr, (w - side) / 2, h * 0.42, cell);
+    }
+    if (url) {
+      ctx.fillStyle = "#e8e8ea"; ctx.font = small + "px system-ui,-apple-system,sans-serif";
+      ctx.fillText(url, w / 2, h * 0.86, w * 0.9);
+    }
+    ctx.restore();
+  }
+  function record(payload) {
+    if (recording) return;
+    var src = source();
+    if (!src) { window.parent.postMessage({type: VIDEO_MSG, ok: false, reason: "no-canvas"}, "*"); return; }
+    var fps = payload.fps || DEFAULT_FPS, durMs = payload.duration || DEFAULT_DUR;
+    var url = payload.publicUrl || "", qr = payload.qrMatrix || null;
+    var mime = pickMime();
+    var scale = Math.min(2, window.devicePixelRatio || 1);
+    var vw = window.innerWidth || 720, vh = window.innerHeight || 1280;
+    var rec = document.createElement("canvas");
+    rec.width = Math.round(vw * scale); rec.height = Math.round(vh * scale);
+    var ctx = rec.getContext("2d"), W = rec.width, H = rec.height, stream;
+    try { stream = rec.captureStream(fps); }
+    catch (e) { window.parent.postMessage({type: VIDEO_MSG, ok: false, reason: "no-capturestream"}, "*"); return; }
+    var au = audioStream();
+    if (au) { try { au.getAudioTracks().forEach(function (t) { stream.addTrack(t); }); } catch (e) {} }
+    var mr;
+    try { mr = new MediaRecorder(stream, mime ? {mimeType: mime} : undefined); }
+    catch (e) { try { mr = new MediaRecorder(stream); }
+      catch (e2) { window.parent.postMessage({type: VIDEO_MSG, ok: false, reason: "no-mediarecorder"}, "*"); return; } }
+    var chunks = [];
+    mr.ondataavailable = function (ev) { if (ev.data && ev.data.size) chunks.push(ev.data); };
+    mr.onstop = function () {
+      recording = false;
+      var actualMime = (mr.mimeType || mime || "video/webm").split(";")[0];
+      var blob = new Blob(chunks, {type: actualMime});
+      blob.arrayBuffer().then(function (buf) {
+        var msg = {type: VIDEO_MSG, ok: true, mimeType: actualMime, ext: extFor(actualMime),
+                   filename: "mnembyte-reel." + extFor(actualMime), publicUrl: url,
+                   size: buf.byteLength, bytes: buf};
+        try { window.parent.postMessage(msg, "*", [buf]); }
+        catch (e) { window.parent.postMessage(msg, "*"); }
+      });
+    };
+    recording = true;
+    var t0 = (window.performance && performance.now) ? performance.now() : Date.now();
+    function loop() {
+      if (!recording) return;
+      var now = (window.performance && performance.now) ? performance.now() : Date.now();
+      ctx.clearRect(0, 0, W, H);
+      var s = source();
+      if (s) { try { ctx.drawImage(s, 0, 0, W, H); } catch (e) {} }
+      drawWatermark(ctx, W, H);
+      if (now - t0 >= durMs - ENDCARD_MS) drawEndcard(ctx, W, H, url, qr);
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+    mr.start();
+    setTimeout(function () { if (mr.state !== "inactive") mr.stop(); }, durMs);
+  }
+  // THE FEED OWNS TRANSPORT. The app watches each reel with an IntersectionObserver and posts
+  // `mnembyte:resume` to the one in view and `mnembyte:pause` to the rest, so only the visible reel
+  // computes. A frame that ignores these is NON-COOPERATIVE, and the app's hard fallback then drops its
+  // `src` entirely — so instead of pausing and resuming where it left off, the reel is unloaded and
+  // RESTARTS on scroll. This handler is byte-aligned with `mnembyte_app.reel_recorder_js()`; it had
+  // drifted, handling only REC_REQ, which made every reel authored from this template non-cooperative.
+  function setPaused(p) {
+    window.mnembytePaused = p;
+    try {
+      var fn = p ? ((window.reel && window.reel.pause) || window.mnembytePause)
+                 : ((window.reel && window.reel.resume) || window.mnembyteResume);
+      if (typeof fn === "function") fn();
+    } catch (e) {}
+    try { window.dispatchEvent(new Event(p ? PAUSE_REQ : RESUME_REQ)); } catch (e) {}
+  }
+  window.addEventListener("message", function (e) {
+    if (e.source !== window.parent) return;   // ONLY the hosting app may trigger a recording / freeze
+    var d = e.data;
+    if (!d) return;
+    if (d.type === PAUSE_REQ) { setPaused(true); return; }
+    if (d.type === RESUME_REQ) { setPaused(false); return; }
+    if (d.type !== REC_REQ) return;
+    record(d);
+  });
+})();
+  </script>
+</body>
+</html>

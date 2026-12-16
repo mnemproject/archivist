@@ -1,0 +1,6 @@
+# Pin a recent stable so `cargo build` works out of the box — a transitive dependency needs the 2024
+# edition, stabilized in Rust 1.85; an older default toolchain (e.g. 1.84) fails with an edition2024 error.
+# 1.86.0 matches the chain template's pin, so an operator who built the chain already has it. rustup
+# auto-installs this on the first cargo run.
+[toolchain]
+channel = "1.86.0"

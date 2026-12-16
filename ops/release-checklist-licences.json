@@ -1,0 +1,19 @@
+{
+  "about": "Licence kinds a third_party file may carry and still be redistributed in a release (src.licences). A kind not listed under allowed_kinds fails; forbidden_kinds are named so the failure says why. Add a kind here only by a reviewed PR.",
+  "allowed_kinds": [
+    "apache-2.0",
+    "mit",
+    "bsd-2-clause",
+    "bsd-3-clause",
+    "isc",
+    "unlicense",
+    "cc0-1.0",
+    "ofl"
+  ],
+  "forbidden_kinds": [
+    "gpl",
+    "agpl",
+    "lgpl",
+    "proprietary-no-redistribution"
+  ]
+}

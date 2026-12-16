@@ -1,0 +1,598 @@
+"""Found the person's archive on their own chain (A3).
+
+THE KEYS. The person writes down ONE recovery phrase, the root (24 words for an archive begun now; older
+archives have 12). Nothing on the machine holds it.
+  - `//sudo` (sr25519, Substrate's own path from the root): chain sudo. In memory only, while it signs.
+  - the validator seeds (keys.py): in the node's keystore.
+  - the custodian: its OWN 24-word CHILD phrase, derived one-way from the root (`child_phrase`). That is
+    what lives on the machine, in the key vault and the operator vault, as `join-keys.json` with
+    `sr25519_mnemonic` — the file shape a hosted join writes, so existing tools read it unchanged.
+    A copied vault therefore exposes the custodian — never the root, never sudo.
+  The root alone recovers everything: re-derive the child phrase, and the custodian's words open every
+  book key through the K2 escrow (`recovery_check`).
+
+THE VAULT SEAT. The operator vault records the custodian as an OPERATOR-kind seat (the person operates
+their own archive with the custodian's key), with its principal and request books — not as a
+`kind=custodian` record (that kind holds names only, never a mnemonic, and is for a custodian someone
+else runs). Its backup note says the key is re-derivable from the root words on paper.
+
+THE FOUNDING is the existing one (`bootstrap.founding.found_deployment`, the call every hosted deployment
+was founded with), on the local chain and object store, with K2 escrow on. It is provision-once on chain,
+so this module is a small state machine over two files in the deployment folder:
+  founding-started.json  written before the first extrinsic (who, genesis)
+  founding.json          written the moment found_deployment returns, then extended:
+                         vault_identity (vault written), recovery {ok, at} (drill passed)
+A started-but-unrecorded founding is refused with the way out (`arann chain reset`), never retried
+blindly into "already has an inventory channel".
+"""
+from __future__ import annotations
+
+import contextlib
+import datetime
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional
+from urllib.parse import urlparse
+
+from .keys import _normal, _scale_str, mini_secret
+
+MAI = 10**12
+CUSTODIAN_FUND = 10 * MAI            # what sudo moves to the custodian at founding (fees for its work)
+CHILD_TAG = b"arann/child-phrase/v2"           # v2 (D9): 24 words from the full digest; v1 was 12
+REPO_ROOT = Path(__file__).resolve().parents[3]
+BACKUP_NOTE = "re-derivable from the root words, which are on paper only (arann child phrase v2)"
+
+Say = Callable[[str], None]
+
+
+class FoundError(RuntimeError):
+    pass
+
+
+def child_phrase(root: str, role: str) -> str:
+    """A role's own 24-word phrase, one-way from the root: BIP-39 over all 256 bits of
+    blake2b-256(SCALE(tag) ++ root mini-secret ++ SCALE(role)). Deterministic, so the root re-derives it;
+    one-way, so the child reveals neither the root nor a sibling.
+
+    v2 (post-quantum plan D9, settled 5 December 2026): v1 took the first 128 bits as 12 words, so even a
+    24-word root yielded a 128-bit custodian. v2 changes the tag as well as the length, so a v1 child can
+    never be mistaken for a v2 one; a custodian founded under v1 has a different address. There are no v1
+    arann archives to carry (only the cloud custodian console is in use), so there is no v1 fallback."""
+    from mnemonic import Mnemonic
+    digest = hashlib.blake2b(_scale_str(CHILD_TAG) + mini_secret(_normal(root)) + _scale_str(role.encode()),
+                             digest_size=32).digest()
+    return Mnemonic("english").to_mnemonic(digest)
+
+
+def bucket_for(deployment: str) -> str:
+    return f"arann-{deployment}-content"
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+@dataclass(frozen=True)
+class Places:
+    data: Path
+
+    @property
+    def started(self) -> Path:
+        return self.data / "founding-started.json"
+
+    @property
+    def founding(self) -> Path:
+        return self.data / "founding.json"
+
+    @property
+    def keys_dir(self) -> Path:
+        return self.data / "keys"
+
+    def keyring(self, deployment: str) -> Path:
+        # a locatable name (content.artifact_naming refuses generic ones like "keyring.json")
+        return self.keys_dir / f"{deployment}-custodian-keyring.json"
+
+    @property
+    def index_db(self) -> Path:
+        return self.data / "founding-index.db"
+
+    def record(self) -> dict:
+        try:
+            return json.loads(self.founding.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def save(self, record: dict) -> None:
+        tmp = self.founding.with_name(self.founding.name + ".tmp")
+        tmp.write_text(json.dumps(record, indent=2) + "\n")
+        os.replace(tmp, self.founding)
+
+
+@contextlib.contextmanager
+def exported(env: dict, unset=()):
+    """The manifest's exports, for the duration of a founding (the GCS/Datastore clients read them). `unset`:
+    names to take OUT for that time (what a GCP placement dropped: a shell's old emulator host must not send
+    a GCP founding to the emulator)."""
+    old = {k: os.environ.get(k) for k in list(env) + list(unset)}
+    for k in unset:
+        os.environ.pop(k, None)
+    os.environ.update(env)
+    try:
+        yield
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def require_local_object_store() -> None:
+    """Founding must never fall through to real Google Cloud with ambient credentials."""
+    host = os.environ.get("STORAGE_EMULATOR_HOST", "")
+    if urlparse(host).hostname not in ("127.0.0.1", "localhost", "::1"):
+        raise FoundError(f"STORAGE_EMULATOR_HOST must point at this machine's object store, got {host!r} — "
+                         f"is the manifest's exports block intact?")
+
+
+def _start_over(deployment: str, placed_store) -> str:
+    if placed_store:
+        return ("The chain runs on GCP, so it cannot be reset from here: retire the GCP side (arann retire "
+                f"{deployment} --side gcp, A7.7), then apply and found again")
+    return f"Start the chain over with: arann chain reset {deployment} --confirm {deployment}"
+
+
+#: what a founding must be able to do in the placed bucket, checked BEFORE any extrinsic is signed
+BUCKET_PERMISSIONS = ("storage.objects.create", "storage.objects.get", "storage.objects.list")
+
+
+def require_placed_store(bucket: str, project: str) -> None:
+    """A founding on GCP: only the bucket a finished `arann apply` placed (gcpplace), in its project, with no
+    emulator in the way. Never ambient credentials against a bucket nobody named."""
+    host = os.environ.get("STORAGE_EMULATOR_HOST")
+    if host:
+        raise FoundError(f"this deployment's store is on GCP (gs://{bucket}), but STORAGE_EMULATOR_HOST is set "
+                         f"({host}); open a fresh shell, or run: eval \"$(arann env <deployment>)\"")
+    if os.environ.get("GOOGLE_CLOUD_PROJECT") != project:
+        raise FoundError(f"GOOGLE_CLOUD_PROJECT is {os.environ.get('GOOGLE_CLOUD_PROJECT')!r}, not the placed "
+                         f"project {project!r}")
+    from google.api_core import exceptions as gexc
+    from google.auth import exceptions as gauth
+    from google.cloud import storage
+    try:
+        b = storage.Client(project=project).get_bucket(bucket)
+        granted = set(b.test_iam_permissions(list(BUCKET_PERMISSIONS)))
+    except gexc.NotFound:
+        raise FoundError(f"gs://{bucket} does not exist; arann apply makes it") from None
+    except (gexc.Forbidden, gexc.GoogleAPICallError, gauth.DefaultCredentialsError) as e:
+        raise FoundError(f"cannot reach gs://{bucket} with your application-default login ({type(e).__name__}): "
+                         f"run `gcloud auth application-default login` as an owner of {project}") from None
+    missing = [p for p in BUCKET_PERMISSIONS if p not in granted]
+    if missing:
+        raise FoundError(f"your application-default login cannot {', '.join(missing)} in gs://{bucket}; a "
+                         f"founding would stop after signing. Log in as an owner of {project} "
+                         f"(gcloud auth application-default login)")
+
+
+def _ensure_bucket(name: str) -> None:
+    from google.api_core import exceptions as gexc
+    from google.cloud import storage
+    try:
+        storage.Client().create_bucket(name)
+    except gexc.Conflict:
+        pass
+
+
+def preflight_vault(operator_vault: Optional[str]) -> str:
+    """Before any extrinsic: the operator vault must be creatable where it is (never under a synced
+    folder) — finding out after founding would leave the custodian's key nowhere."""
+    from content import operator_vault as ov
+    try:
+        return ov.init_vault(operator_vault)
+    except ov.VaultError as e:
+        raise FoundError(str(e)) from None
+
+
+def found(*, deployment: str, data: Path, rpc_ws: str, genesis: str, phrase: str, say: Say = print,
+          operator_vault: Optional[str] = None, chain_client: Any = None, tick_url: str = "",
+          placed_store: Optional[tuple[str, str]] = None) -> dict:
+    """Found the archive and write the vaults. Refuses to run twice, and refuses to retry a founding that
+    started on chain without finishing. `placed_store` = (bucket, project) when the deployment's object store
+    is placed on GCP (A7.6): the founding writes there instead of the local emulator, and never creates a
+    bucket."""
+    from substrateinterface import Keypair
+
+    from bootstrap.founding import found_deployment
+    from bootstrap.plan import default_config
+    from bootstrap.stack import build_stack
+    from content.cloud_store import GcsObjectStoreClient
+    from content.escrow import EscrowConfig
+    from content.keyring import KeyRing
+    from content.operator_vault import identity_dirname
+
+    places = Places(data)
+    if places.founding.exists():
+        raise FoundError(f"{deployment} is already founded ({places.founding}); founding runs once")
+    if places.started.exists():
+        raise FoundError(f"a founding of {deployment} started on chain {genesis[:18]}… and did not finish. "
+                         f"It cannot be resumed (provisioning is once-only). {_start_over(deployment, placed_store)}")
+    if placed_store:
+        require_placed_store(*placed_store)
+    else:
+        require_local_object_store()
+    vault_root = preflight_vault(operator_vault)
+    root = _normal(phrase)
+    sudo_kp = Keypair.create_from_uri(root + "//sudo", ss58_format=42)
+    cust_words = child_phrase(root, "custodian")
+    cust_kp = Keypair.create_from_mnemonic(cust_words, ss58_format=42)
+
+    if chain_client is None:
+        from mnembook.client import dial_substrate
+        chain_client = dial_substrate(rpc_ws)
+
+    places.keys_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(places.keys_dir, 0o700)
+    places.index_db.unlink(missing_ok=True)       # a fresh founding never inherits an old projection
+    if placed_store:
+        bucket = placed_store[0]                     # made by arann apply; checked above
+    else:
+        bucket = bucket_for(deployment)
+        _ensure_bucket(bucket)
+    say(f"  object store: gs://{bucket}")
+
+    cfg = default_config("cloud", chain_url=rpc_ws, cloud_store_ref=f"gs://{bucket}",
+                         index_db_path=str(places.index_db), chain_name=deployment)
+    keyring_path = places.keyring(deployment)
+    ident = identity_dirname("custodian", cust_kp.ss58_address)
+    # build_stack keys its placeholder `inventory` handle at build time; give that literal name a throwaway
+    # key and NO default, so every real book must carry its own minted key (key_for raises otherwise).
+    # It is removed from every keyring copy once founding is done.
+    placeholder = cfg.inventory_book_uuid
+    ring = KeyRing({placeholder: os.urandom(32)})
+    # two homes for every minted key from the first mint: the deployment's keyring file, and the KEY vault
+    # (vault_id makes build_stack add $MNEM_VAULT/custodian/<dep>/<identity>/<dep>-keyring.json)
+    stack = build_stack(cfg, chain_client=chain_client, keyring=ring,
+                        keyring_paths=[str(keyring_path)], vault_id=("custodian", deployment, ident),
+                        object_store_client=GcsObjectStoreClient(bucket),
+                        escrow=EscrowConfig.from_signer(cust_kp), auto_sign=True)
+    for who, addr in (("sudo", sudo_kp.ss58_address), ("custodian", cust_kp.ss58_address)):
+        if stack.mnembook.principal_channel_of(addr):
+            raise FoundError(f"the {who} {addr} already has a principal book on this chain, but no founding "
+                             f"is recorded here. {_start_over(deployment, placed_store)}")
+
+    committed_at = _now()
+    places.started.write_text(json.dumps({"deployment": deployment, "genesis": genesis, "at": committed_at,
+                                          "sudo": sudo_kp.ss58_address,
+                                          "custodian": cust_kp.ss58_address}, indent=2) + "\n")
+    say(f"  founding: sudo {sudo_kp.ss58_address}, custodian {cust_kp.ss58_address}")
+    f = found_deployment(stack, sudo=sudo_kp.ss58_address, custodian=cust_kp.ss58_address,
+                         sudo_signer=sudo_kp, custodian_signer=cust_kp, committed_at=committed_at,
+                         sudo_fund=0, custodian_fund=CUSTODIAN_FUND)
+    # RECORD FIRST: from here the chain is founded, whatever fails next
+    record = {
+        "deployment": deployment, "genesis": genesis, "rpc": rpc_ws, "store": f"gs://{bucket}",
+        "committed_at": committed_at, "sudo_addr": sudo_kp.ss58_address,
+        "custodian_addr": cust_kp.ss58_address,
+        "books": {who: {k: f[who][k] for k in ("inv_cid", "inv_book_uuid", "req_cid", "req_book_uuid")}
+                  for who in ("sudo", "custodian")},
+        # NS6: /system and /directory, made first on a namespace chain (the custodian's books sit in /system)
+        "namespaces": f.get("namespaces") or [],
+        "keyring": str(keyring_path),
+        "keyring_locations": [str(p) for p in (f.get("keyring_locations") or [])],
+        "pending_key_backups": f.get("pending_key_backups") or [],
+        "escrow_pending": list(getattr(stack, "escrow_pending", []) or []),
+        "placeholder": placeholder,
+    }
+    places.save(record)
+    places.started.unlink(missing_ok=True)
+    del sudo_kp
+    if record["escrow_pending"]:
+        raise FoundError(f"founded, but {len(record['escrow_pending'])} book key(s) were not escrowed, so the "
+                         f"recovery words could not recover them: {record['escrow_pending']}")
+
+    drop_placeholder(record["keyring_locations"] or [str(keyring_path)], placeholder)
+    finish_vault(places, record, cust_words=cust_words, cust_kp=cust_kp, vault_root=vault_root,
+                 tick_url=tick_url)
+    return places.record()
+
+
+def drop_placeholder(paths: list, placeholder: str) -> None:
+    """Remove the build-time `inventory` placeholder from every keyring copy, so no later tool can build a
+    stack over this keyring that silently points its inventory at nothing."""
+    from content.keyring import KeyRing
+    for p in paths:
+        ring = KeyRing.load(str(p))
+        keys = {u: ring.key_for(u) for u in ring.book_uuids() if u != placeholder}
+        KeyRing(keys).save(str(p))
+        os.chmod(p, 0o600)
+
+
+def finish_vault(places: Places, record: dict, *, cust_words: str, cust_kp: Any, vault_root: str,
+                 tick_url: str = "", merge: bool = False) -> str:
+    """Write (or repair) the vault seat and mark it in the founding record. ORDER MATTERS: the seat is
+    recorded before the watchlist is written, so a watchlist on disk always means the processor can read
+    its key (the watcher waits on the watchlist)."""
+    ident = write_vaults(deployment=record["deployment"], genesis=record["genesis"], rpc_ws=record["rpc"],
+                         cust_words=cust_words, cust_kp=cust_kp, keyring_path=Path(record["keyring"]),
+                         books=record["books"]["custodian"], operator_vault=vault_root, merge=merge)
+    record = places.record()
+    record["vault_identity"] = ident
+    record["operator_vault"] = vault_root
+    places.save(record)
+    write_watchlist(places, record, tick_url or PROCESSOR_TICK)
+    return ident
+
+
+def seat_complete(data: Path) -> bool:
+    """The founding's vault step finished: seat recorded (both fields) and the watchlist written."""
+    record = Places(data).record() or {}
+    return bool(record.get("vault_identity") and record.get("operator_vault")
+                and (Path(data) / "watchlist.json").exists())
+
+
+#: The default only; `arann` passes the processor's tick URL from the manifest (`tick_url_for`).
+PROCESSOR_TICK = "http://127.0.0.1:8070/tick"
+
+
+def write_watchlist(places: Places, record: dict, tick_url: str = PROCESSOR_TICK) -> Path:
+    """The watcher's watchlist: wake the request processor when the custodian's request book changes.
+    Written whole under a temporary name and renamed, so the watcher never reads half a file."""
+    path = places.data / "watchlist.json"
+    tmp = path.with_name(".watchlist.json.tmp")
+    tmp.write_text(json.dumps([{"channel_id": int(record["books"]["custodian"]["req_cid"]),
+                                "label": f"{record['deployment']} custodian requests",
+                                "webhook": tick_url}], indent=2) + "\n")
+    os.replace(tmp, path)
+    return path
+
+
+def merge_keyrings(have: Optional[dict], new: dict) -> dict:
+    """`new` with every key `have` already holds kept: a vault keyring may hold keys the Reading Room merged
+    in. The same book with a DIFFERENT key is refused (one of the two is wrong; neither is dropped)."""
+    def keys_of(d):
+        d = d or {}
+        return dict(d.get("keys") or {}) if ("keys" in d or "default" in d) else dict(d)
+    old_k, new_k = keys_of(have), keys_of(new)
+    clash = sorted(b for b in set(old_k) & set(new_k) if old_k[b].lower() != new_k[b].lower())
+    if clash:
+        raise FoundError(f"the vault already holds a DIFFERENT key for {len(clash)} book(s) ({', '.join(clash[:3])}); "
+                         f"nothing was changed — the two keyrings need a look before either is trusted")
+    merged = {**old_k, **new_k}
+    base = dict(new) if ("keys" in new or "default" in new) else {"default": None, "single": False}
+    base["keys"] = merged
+    return base
+
+
+def write_vaults(*, deployment: str, genesis: str, rpc_ws: str, cust_words: str, cust_kp: Any,
+                 keyring_path: Path, books: dict, operator_vault: str, merge: bool = False) -> str:
+    """The custodian's seat: the KEY vault first (`$MNEM_VAULT`, the mandatory first home), then the
+    operator vault — identity, keys, keyring, deployment endpoints, principal + request books, active
+    identity, and a backup note.
+
+    `merge=True` is for a MOVE onto a machine that may already hold this deployment (a restored vault, or
+    a person already joined to it): the vault keyring is merged, not replaced; the active identity is set
+    only when none is; and the deployment's endpoints are left alone (the switch-over writes them, once
+    the new side is the archive)."""
+    from content import operator_vault as ov
+    from content.escrow import seed_of
+    from content.keywrap import ENC_DERIVATION, derive_recipient_keypair
+    from content.vault import deposit
+
+    enc_priv, enc_pub = derive_recipient_keypair(seed_of(cust_kp))
+    root = operator_vault
+    ident = ov.identity_dirname("custodian", cust_kp.ss58_address)
+    secrets = {"name": deployment, "sr25519_address": cust_kp.ss58_address, "sr25519_mnemonic": cust_words,
+               "enc_public_hex": enc_pub.hex(), "enc_private_hex": enc_priv.hex(),
+               "enc_derivation": ENC_DERIVATION, "profile": {"role": "custodian", "made_by": "arann"}}
+    try:
+        deposit(json.dumps(secrets, indent=2), who="custodian", deployment=deployment, purpose="join-keys",
+                identity=ident)
+    except Exception as exc:  # noqa: BLE001 — VaultCollision: a seat is already there
+        if not merge or not _same_custodian_deposit(deployment, ident, cust_kp.ss58_address):
+            raise
+        del exc
+    ident = ov.init_identity(root, deployment, label="custodian", ss58=cust_kp.ss58_address,
+                             enc_public_hex=enc_pub.hex(), profile={"role": "custodian"})
+    ov.write_join_keys(root, deployment, ident, secrets)
+    ring = json.loads(keyring_path.read_text())
+    if merge:
+        ring = merge_keyrings(ov.read_keyring(root, deployment, ident), ring)
+    ov.write_keyring(root, deployment, ident, ring)
+    if not merge:
+        ov.project_deployment(root, deployment, {"name": deployment, "genesis": genesis, "rpc": rpc_ws},
+                              derived_from="arann found")
+    now = _now()
+    rec = ov.read_identity(root, deployment, ident) or {}
+    rec["principal_book"] = {"channel": books["inv_cid"], "uuid": books["inv_book_uuid"]}
+    rec["role"] = "custodian"
+    ov.write_identity(root, deployment, ident, rec)
+    ov.write_book(root, deployment, ident, books["inv_book_uuid"],
+                  {"channel_id": books["inv_cid"], "purpose": "principal", "role": "custodian",
+                   "source": "arann found", "synced_at": now})
+    ov.write_book(root, deployment, ident, books["req_book_uuid"],
+                  {"channel_id": books["req_cid"], "purpose": "request", "role": "owner",
+                   "source": "arann found", "synced_at": now})
+    if not (ov.read_identity(root, deployment, ident) or {}).get("backed_up"):
+        ov.record_backup(root, deployment, ident, where=BACKUP_NOTE)
+    if not merge or ov.read_active_identity(root, deployment) is None:
+        ov.write_active_identity(root, deployment, ident, set_by="arann found" if not merge else "arann move")
+    return ident
+
+
+def _same_custodian_deposit(deployment: str, ident: str, address: str) -> bool:
+    """The key vault's join-keys for this seat are already this custodian's (a restored vault)."""
+    from content.vault import vault_path
+    try:
+        have = json.loads(Path(vault_path(who="custodian", deployment=deployment, purpose="join-keys",
+                                          ext="json", identity=ident)).read_text())
+    except (OSError, ValueError):
+        return False
+    return have.get("sr25519_address") == address
+
+
+#: Where the room's join response lives in the seat, the name a hosted join files it under.
+JOIN_RESPONSE = "join-response.json"
+
+
+def room_packet(record: dict, *, content_index: str, media: str) -> dict:
+    """The local join response (Packet 2) for the archive's own seat: the same PUBLIC fields a hosted
+    custodian's answer carries, pointing at this machine (docs/arann-local-plan.md §3, A6).
+
+    - `rpc` is the local node. There is NO `relay_url`: the room's chain door then defaults to the node
+      itself, signed with the seat's own key, so arann runs no relay.
+    - `media` is the local media server. A writer there gets an index-minted signed PUT straight into the
+      local bucket (the server's own push routes answer 503 on this target).
+    - `status: accepted` and the principal channel, so the room treats the seat as joined.
+    - NO keys, no token, no keyring: the seat's keys are already in the vault beside it."""
+    books = record["books"]["custodian"]
+    return {"deployment": record["deployment"], "genesis": record["genesis"], "rpc": record["rpc"],
+            "content_index": content_index, "media": media, "ss58_format": 42, "status": "accepted",
+            "principal_channel": int(books["inv_cid"]), "principal_book": books["inv_book_uuid"],
+            "target": "local", "made_by": "arann room"}
+
+
+def write_room_join(*, data: Path, content_index: str, media: str, operator_vault: Optional[str] = None) -> dict:
+    """Write the local Packet 2 into the founded archive's vault seat, and the two endpoints into the
+    vault's `deployment.json`, so the Reading Room joins its own archive the way it joins a hosted one
+    ("Add from vault"). Public facts only; needs no words; safe to run again."""
+    from content import operator_vault as ov
+    record = Places(data).record()
+    if not record:
+        raise FoundError("this archive is not founded yet — run: arann begin")
+    ident = record.get("vault_identity")
+    root = operator_vault or record.get("operator_vault")
+    if not (ident and root):
+        raise FoundError("the vault seat is not written yet — continue with: arann begin --existing")
+    if ov.read_identity_safe(root, record["deployment"], ident) is None:
+        raise FoundError(f"the operator vault at {root} has no seat {ident} for {record['deployment']}")
+    packet = room_packet(record, content_index=content_index, media=media)
+    ov.write_state(root, record["deployment"], ident, JOIN_RESPONSE, packet)
+    ov.project_deployment(root, record["deployment"],
+                          {"name": record["deployment"], "genesis": record["genesis"], "rpc": record["rpc"],
+                           "content_index": content_index, "media": media},
+                          derived_from="arann room")
+    return {"identity": ident, "operator_vault": root, "packet": packet}
+
+
+def repair_vault(*, data: Path, phrase: str, operator_vault: Optional[str] = None, tick_url: str = "") -> str:
+    """Founded, but the vault seat was never written (a failure after founding): write it now."""
+    from substrateinterface import Keypair
+    places = Places(data)
+    record = places.record()
+    cust_words = child_phrase(phrase, "custodian")
+    cust_kp = Keypair.create_from_mnemonic(cust_words, ss58_format=42)
+    if cust_kp.ss58_address != record.get("custodian_addr"):
+        raise FoundError("those words are not this archive's (their custodian differs from the founded one)")
+    if record.get("placeholder"):
+        drop_placeholder(record.get("keyring_locations") or [record["keyring"]], record["placeholder"])
+    root = preflight_vault(operator_vault or record.get("operator_vault"))
+    if _seat_holds_custodian(root, record):
+        # The seat was written and is in use (an archive founded by an older arann records no
+        # operator_vault and has no watchlist). Rewriting it would REPLACE the vault keyring (dropping keys
+        # the Reading Room merged in) and reset the active identity, so only the record and the watchlist
+        # are completed.
+        record["operator_vault"] = root
+        places.save(record)
+        write_watchlist(places, record, tick_url or PROCESSOR_TICK)
+        return record["vault_identity"]
+    return finish_vault(places, record, cust_words=cust_words, cust_kp=cust_kp, vault_root=root,
+                        tick_url=tick_url)
+
+
+def _seat_holds_custodian(root: str, record: dict) -> bool:
+    from content import operator_vault as ov
+    ident = record.get("vault_identity")
+    if not ident:
+        return False
+    try:
+        keys = ov.read_join_keys(root, record["deployment"], ident) or {}
+    except (ov.VaultError, OSError, ValueError):
+        return False
+    return bool(keys.get("sr25519_mnemonic")) and keys.get("sr25519_address") == record.get("custodian_addr")
+
+
+def recovery_check(*, phrase: str, rpc_ws: str, store: str, keyring: Path) -> dict:
+    """K2 recovery drill, from the ROOT words: derive the custodian's words in memory and open every
+    escrowed book key from the anchored chain, comparing each to the keyring by fingerprint. The drill is
+    the existing ops/recovery-drill.py, run in process with the words on its stdin. Passes only when the
+    drill compared against the keyring and opened at least one channel."""
+    words = io.StringIO(child_phrase(phrase, "custodian") + "\n")
+    out = io.StringIO()
+    try:
+        spec = importlib.util.spec_from_file_location("ops_recovery_drill", REPO_ROOT / "ops" / "recovery-drill.py")
+        drill = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(drill)
+        with contextlib.redirect_stdout(out):
+            code = drill.main(["--rpc", rpc_ws, "--store", store.rstrip("/") + "/", "--keyring", str(keyring)],
+                              stdin=words)
+    except SystemExit as e:
+        return {"ok": False, "error": str(e)}
+    except Exception as e:  # noqa: BLE001 — a network or store failure is a failed check, not a traceback
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    return judge_drill(out.getvalue(), code)
+
+
+def judge_drill(output: str, code: int) -> dict:
+    try:
+        report = json.loads(output)
+    except ValueError:
+        return {"ok": False, "raw": output[-2000:]}
+    report["ok"] = (bool(report.get("ok")) and code == 0 and report.get("compared") is True
+                    and bool(report.get("channels")))
+    return report
+
+
+def record_recovery(data: Path, report: dict) -> None:
+    places = Places(data)
+    rec = places.record()
+    if rec:
+        rec["recovery"] = {"ok": bool(report.get("ok")), "at": _now(),
+                           "channels": len(report.get("channels") or [])}
+        places.save(rec)
+
+
+def reset_founding(data: Path, chain_root: Path, chain_id: str) -> list[str]:
+    """Start the chain over (for a founding that cannot finish). The chain SPEC and keys are kept — the
+    spec is the person's, and the same spec gives the same genesis — but the chain's database, the
+    founding state and the founding index are removed; the old keyring is moved aside, never deleted."""
+    places = Places(data)
+    done = []
+    chain_dir = chain_root / "chains" / chain_id
+    for name in ("db", "paritydb", "frontier"):
+        p = chain_dir / name
+        if p.exists():
+            shutil.rmtree(p)
+            done.append(str(p))
+    for p in (places.started, places.founding, places.index_db, data / "watchlist.json"):
+        if p.exists():
+            p.unlink()
+            done.append(str(p))
+    # The A4 services' own state belongs to the old chain:
+    #  - the watcher's and the processor's cursors, state and index caches;
+    #  - the index's Datastore. Its path rows are content-addressed, but its ACL projection (actants, the
+    #    book → channel map) carries a block-number cursor: on a chain restarted at block 0 it would stay
+    #    frozen on the OLD chain until the new one passed the old height, refusing every new book. `up`
+    #    makes a fresh one (the datastore service's init).
+    # The object-store bucket is kept (content-addressed, and the person's bytes), and the media server's
+    # folder is moved aside, never deleted: an older manifest used it as a durable store.
+    for d in (data / "watcher", data / "processor", data / "datastore"):
+        if d.exists():
+            shutil.rmtree(d)
+            done.append(str(d))
+    media = data / "media-store"
+    if media.exists() and any(media.iterdir()):
+        aside = media.with_name(f"media-store.before-reset-{int(time.time())}")
+        media.rename(aside)
+        done.append(f"{media} -> {aside}")
+    if places.keys_dir.exists() and any(places.keys_dir.iterdir()):
+        aside = places.keys_dir.with_name(f"keys.before-reset-{int(time.time())}")
+        places.keys_dir.rename(aside)
+        done.append(f"{places.keys_dir} -> {aside}")
+    return done

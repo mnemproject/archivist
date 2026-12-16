@@ -1,0 +1,58 @@
+/* subtitle_review.css — the subtitle review screen (residents R5).
+   The palette is mnembyte's (services/mnembyte/mnembyte/pages.py STYLE). It is set with zero
+   specificity, so a host page that defines the same variables keeps its own. */
+:where(:root){--bg:#fbfaf7;--fg:#1d1c1a;--muted:#6b6862;--line:#e3e0d8;--accent:#2f5d50;
+  --sr-unclear:#f6ecc9;--sr-current:#e4efe9;--sr-bad:#b3402f}
+@media (prefers-color-scheme:dark){:where(:root){--bg:#161614;--fg:#ece9e2;--muted:#a19d94;--line:#2c2b28;
+  --accent:#8cc4b2;--sr-unclear:#3a3220;--sr-current:#1f2f2a;--sr-bad:#e07a66}}
+
+.sr{color:var(--fg);background:var(--bg);font:16px/1.5 system-ui,sans-serif}
+.sr *{box-sizing:border-box}
+.sr-top{position:sticky;top:0;z-index:2;background:var(--bg)}
+.sr-stage{padding-bottom:.25rem}
+.sr-video{display:block;width:100%;max-height:42vh;background:#000;border-radius:8px}
+.sr-note{color:var(--muted);font-size:.9rem;margin:.25rem 0}
+
+.sr-bar{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;padding:.5rem 0;
+  border-bottom:1px solid var(--line);background:var(--bg)}
+.sr-counts{flex:1 1 16rem;color:var(--muted);font-size:.9rem}
+.sr-status{font-size:.9rem;color:var(--muted)}.sr-status.done{color:var(--accent)}
+.sr-status.failed{color:var(--sr-bad)}
+.sr-btn{font:inherit;font-size:.85rem;background:none;border:1px solid var(--line);border-radius:6px;
+  color:var(--fg);padding:.2rem .6rem;cursor:pointer}
+.sr-btn:hover{border-color:var(--accent)}.sr-btn:disabled{opacity:.5;cursor:default}
+.sr-save{border-color:var(--accent);color:var(--accent)}
+
+.sr-list{display:flex;flex-direction:column}
+.sr-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 9.5rem 7rem;gap:.5rem;
+  padding:.5rem .4rem;border-bottom:1px solid var(--line);border-left:3px solid transparent}
+.sr-head{color:var(--muted);font-size:.85rem;font-weight:600}
+.sr-row.unclear{background:var(--sr-unclear)}
+.sr-row.current{border-left-color:var(--accent);background:var(--sr-current)}
+.sr-row.cursor{outline:2px solid var(--accent);outline-offset:-2px}
+.sr-row.reviewed .sr-num{color:var(--accent)}
+.sr-row.bad{border-left-color:var(--sr-bad)}
+.sr-edit{width:100%;font:inherit;font-size:.95rem;color:var(--fg);background:var(--bg);
+  border:1px solid var(--line);border-radius:6px;padding:.3rem .45rem;resize:vertical}
+.sr-edit:focus{outline:none;border-color:var(--accent)}
+.sr-edit.bad{border-color:var(--sr-bad)}
+.sr-edit[readonly]{border-color:transparent;background:transparent;resize:none}
+.sr-timing{display:flex;flex-direction:column;gap:.15rem;font-size:.8rem;color:var(--muted)}
+.sr-seek{font:inherit;font-variant-numeric:tabular-nums;text-align:left;background:none;border:0;padding:0;
+  color:var(--muted);cursor:pointer}.sr-seek:hover{color:var(--accent)}
+.sr-mark{display:flex;flex-direction:column;align-items:flex-start;gap:.3rem;font-size:.85rem}
+.sr-check{display:flex;gap:.3rem;align-items:center;cursor:pointer}
+.sr-check input{accent-color:var(--accent)}
+.sr-why{grid-column:1/-1;color:var(--sr-bad);font-size:.85rem}.sr-why:empty{display:none}
+.sr-suggest{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:.4rem;align-items:flex-start;
+  padding:.4rem;border:1px dashed var(--accent);border-radius:6px}
+.sr-suggest[hidden]{display:none}
+.sr-suggest .sr-note{flex-basis:100%}.sr-suggest .sr-edit{flex:1 1 20rem}
+.sr-refusal{border:1px solid var(--sr-bad);border-radius:8px;padding:1rem;color:var(--fg)}
+.sr-refusal p{margin:.5rem 0 0;color:var(--muted)}
+
+@media (max-width:40rem){
+  .sr-row{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  .sr-head .sr-cell:nth-child(n+3){display:none}
+  .sr-timing,.sr-mark{flex-direction:row;flex-wrap:wrap;align-items:center}
+}

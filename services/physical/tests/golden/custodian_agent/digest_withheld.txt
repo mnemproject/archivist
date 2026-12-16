@@ -1,0 +1,20 @@
+Custodian digest for films-archive
+Run 2026-12-20T09:00:00Z; last run never recorded
+2 pending items: 1 for you, 1 covered but still pending, 0 matched a reject rule
+
+FOR YOU (no rule covers these)
+- [create_book] aaaaaaaa-0000-4000-8000-0000000000a2 from 5FHneW…M694ty at 2026-12-20T07:00:00Z
+  card: hello
+  no rule: the requester is not the person the rule names
+  open: /inbox/aaaaaaaa-0000-4000-8000-0000000000a2
+
+COVERED BUT STILL PENDING (a rule that is not working)
+- [create_book] aaaaaaaa-0000-4000-8000-0000000000a1 from 5Grwva…GKutQY at 2026-12-20T07:00:00Z
+  card: (text withheld)
+  rule 9ee18717-ba6c-57c4-b4ce-a41023de0b3e (standing)
+  open: /inbox/aaaaaaaa-0000-4000-8000-0000000000a1
+
+WITHHELD BY THE SCRUB
+- aaaaaaaa-0000-4000-8000-0000000000a1: card text withheld by the scrub
+
+Nothing was approved, rejected or signed by this report.

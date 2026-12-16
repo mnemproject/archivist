@@ -1,0 +1,21 @@
+[project]
+name = "mnem-postoffice"
+version = "0.0.1"
+description = "Postoffice: the bearer-authenticated inbound-email ingress + the custodian delivery drain"
+requires-python = ">=3.11"
+
+# Core needs mnem-content (the email record + envelope sealing, which reuses content.mail). The DRAIN also
+# resolves + writes operator principal books, so a live drain run pulls in mnem-physical + mnem-bootstrap
+# (injected — not import-time deps of the endpoint). Live adds the GCS spool; api serves the HTTP surface.
+[project.optional-dependencies]
+# substrate-interface (+ scalecodec): the sr25519 verifier `POST /send` checks an agent's signature with (D3)
+live = ["google-cloud-storage>=2.14", "substrate-interface>=1.7"]
+api = ["fastapi>=0.110", "uvicorn>=0.27"]
+test = ["pytest>=8", "pytest-xdist>=3.5", "fastapi>=0.110", "httpx>=0.27", "jsonschema>=4", "blake3>=0.4", "cryptography>=42", "mnem-core==0.23.0"]  # B10: content re-exports it; from services/_wheels (PIP_FIND_LINKS)
+
+[tool.setuptools]
+packages = ["postoffice"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

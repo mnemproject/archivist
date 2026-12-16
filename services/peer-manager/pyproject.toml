@@ -1,0 +1,23 @@
+[project]
+name = "mnem-peer-manager"
+version = "0.0.1"
+description = "Light-client peer admission manager for the Metarium gateway (access layer)"
+requires-python = ">=3.11"
+
+# Core is stdlib-only (loopback RPC uses urllib). Live extras are needed only to connect
+# to a real node — unit tests run without them via duck-typed fakes.
+# SIBLING RUNTIME DEP — `mnembook`, installed BY PATH, not from a package index.
+# `connect()` dials the chain through `mnembook.client.dial_substrate` (the stale-socket armor) rather than
+# a bare SubstrateInterface, because this client is held for the process lifetime and one idle-dropped
+# websocket would otherwise wedge every later chain read permanently. mnembook is dependency-free; install
+# it alongside this service (`pip install -e ../mnembook`) or the app dies at first connect with
+# ModuleNotFoundError. The containerized services do the same thing with `COPY mnembook` in their
+# Dockerfile; these two have none, so it is a manual step — see ops/deploy-services.md.
+[project.optional-dependencies]
+live = ["substrate-interface>=1.7"]
+api = ["fastapi>=0.110", "uvicorn>=0.27"]
+test = ["pytest>=8", "pytest-xdist>=3.5", "fastapi>=0.110", "httpx>=0.27"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

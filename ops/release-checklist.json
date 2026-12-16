@@ -1,0 +1,138 @@
+{
+  "about": "The release checklist (docs/release-checklist-plan.md section 3). `module` is a Python path under ops/ with run(ctx) -> Outcome. A listed check whose module is not built yet runs as error, never pass.",
+  "checks": [
+    {
+      "id": "src.tests",
+      "stage": "src",
+      "severity": "required",
+      "module": "release_checks.src_tests",
+      "what": "the walled full test gate on exactly the commit being released"
+    },
+    {
+      "id": "src.scan",
+      "stage": "src",
+      "severity": "required",
+      "module": "release_checks.src_scan",
+      "what": "ops/ship.py check --release: classification, secrets, emails, home paths, cloud ids, private IPs, licence"
+    },
+    {
+      "id": "src.deny",
+      "stage": "src",
+      "severity": "required",
+      "module": "release_checks.src_deny",
+      "what": "the private deny list is present (`ops/ship.py check --release` refuses without it; records used, never the entries)"
+    },
+    {
+      "id": "src.licences",
+      "stage": "src",
+      "severity": "required",
+      "module": "release_checks.src_licences",
+      "what": "every third_party licence is on the redistribution allowlist"
+    },
+    {
+      "id": "src.deps",
+      "stage": "src",
+      "severity": "required",
+      "module": "release_checks.src_deps",
+      "what": "a dependency vulnerability audit of every pinned requirement, with the known-ignored list in the repo"
+    },
+    {
+      "id": "src.defaults",
+      "stage": "src",
+      "severity": "required",
+      "module": "release_checks.src_defaults",
+      "what": "no default admin token, debug switch, open route or sample key in the shipped defaults"
+    },
+    {
+      "id": "src.keys",
+      "stage": "src",
+      "severity": "required",
+      "module": "release_checks.src_keys",
+      "what": "no key material, vault, mnemonic or grant in any ship file"
+    },
+    {
+      "id": "src.pins",
+      "stage": "src",
+      "severity": "required",
+      "module": "release_checks.src_pins",
+      "what": "the mnem-core pin, release-pins.json and the vendored copies agree"
+    },
+    {
+      "id": "build.repro",
+      "stage": "build",
+      "severity": "required",
+      "module": "release_checks.build_repro",
+      "what": "the zip is built twice, in two clean trees, to the same sha256"
+    },
+    {
+      "id": "build.audit",
+      "stage": "build",
+      "severity": "required",
+      "module": "release_checks.build_audit",
+      "what": "the room's audit over the finished zip and payload, not just the source tree"
+    },
+    {
+      "id": "build.sign",
+      "stage": "build",
+      "severity": "required",
+      "module": "release_checks.build_sign",
+      "what": "the record verifies under the pinned download key; the key never appears in any member"
+    },
+    {
+      "id": "build.size",
+      "stage": "build",
+      "severity": "advisory",
+      "module": "release_checks.build_size",
+      "what": "size and file count are within the recorded envelope; a jump of more than 20% needs a note"
+    },
+    {
+      "id": "pub.feed",
+      "stage": "pub",
+      "severity": "required",
+      "module": "release_checks.pub_feed",
+      "what": "the public latest.json answers, names this version and verifies"
+    },
+    {
+      "id": "pub.download",
+      "stage": "pub",
+      "severity": "required",
+      "module": "release_checks.pub_download",
+      "what": "the artifact downloads from the signed link; its sha256 and size match the feed"
+    },
+    {
+      "id": "pub.install",
+      "stage": "pub",
+      "severity": "required",
+      "module": "release_checks.pub_install",
+      "what": "the download installs in a clean folder and doctor is green"
+    },
+    {
+      "id": "pub.update",
+      "stage": "pub",
+      "severity": "required",
+      "module": "release_checks.pub_update",
+      "what": "an install of the previous version offers and applies this one"
+    },
+    {
+      "id": "pub.github",
+      "stage": "pub",
+      "severity": "required",
+      "module": "release_checks.pub_github",
+      "what": "the public repo's tag, release and asset match the feed"
+    },
+    {
+      "id": "pub.rollback",
+      "stage": "pub",
+      "severity": "advisory",
+      "module": "release_checks.pub_rollback",
+      "what": "the previous version is still downloadable and the rollback recipe works"
+    },
+    {
+      "id": "self.noop",
+      "stage": "self",
+      "severity": "advisory",
+      "module": "release_checks.self_noop",
+      "what": "built-in check that proves the runner"
+    }
+  ]
+}

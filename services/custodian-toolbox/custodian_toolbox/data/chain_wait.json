@@ -1,0 +1,9 @@
+{
+  "_note": "PROVISIONAL starting figures from docs/design/chain-action-wait-times.md section 4. The wording they feed is an open question for the person (design Q1); nothing user-facing reads this file yet. 'usual' and 'worst' are seconds.",
+  "sync-anchor": { "usual": [20, 60], "worst": 120, "verb": "signs on the chain" },
+  "queued":      { "usual": [30, 120], "worst": 240 },
+  "sync-many":   { "per_item": 10, "worst": 240 },
+  "local-sign":  { "usual": [10, 30], "worst": 60 },
+  "deploy":      { "usual": [180, 360], "worst": 540 },
+  "human-sign":  null
+}

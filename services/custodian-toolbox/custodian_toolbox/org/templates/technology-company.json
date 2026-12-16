@@ -1,0 +1,23 @@
+{
+  "blueprint": 2,
+  "name": "technology-company",
+  "title": "Technology company",
+  "summary": "A company with engineering (platform and product), operations and finance. A starting shape to edit, not a rule.",
+  "org": {"root": "/org", "display": "Organization", "goal": "A technology company: engineering, operations, finance."},
+  "assumptions": [
+    {"id": "A1", "text": "Engineering split into platform and product, plus operations and finance, is a starting guess; rename, remove or add."}
+  ],
+  "namespaces": [
+    {"name": "engineering", "assumption": "A1", "children": [{"name": "platform"}, {"name": "product"}]},
+    {"name": "operations", "assumption": "A1"},
+    {"name": "finance", "assumption": "A1"}
+  ],
+  "books": [
+    {"name": "engineering-code", "namespace": "/org/engineering", "kind": "code", "assumption": "A1"},
+    {"name": "engineering-data", "namespace": "/org/engineering", "kind": "data", "assumption": "A1"},
+    {"name": "finance-ledger", "namespace": "/org/finance", "kind": "finance", "assumption": "A1"}
+  ],
+  "notes": [
+    {"id": "N1", "text": "No people yet: each is added with directory_add_person (a pending person, granted nothing) and given an invite that grants the namespaces the custodian names."}
+  ]
+}

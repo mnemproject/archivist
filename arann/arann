@@ -1,0 +1,8 @@
+#!/usr/bin/env sh
+# arann — run your own mnem. Thin wrapper over services/arann (set up by ops/setup.sh).
+# It runs the venv's console script, which (unlike `python -m`) never puts the current folder on
+# sys.path — so this repo's top-level arann/ folder cannot shadow the package.
+here="$(cd "$(dirname "$0")/.." && pwd)"
+bin="$here/services/arann/.venv/bin/arann"
+[ -x "$bin" ] || { echo "arann is not set up yet — run: ops/setup.sh" >&2; exit 1; }
+exec "$bin" "$@"

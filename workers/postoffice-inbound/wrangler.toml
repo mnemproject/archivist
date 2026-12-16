@@ -1,0 +1,14 @@
+name = "postoffice-inbound"
+main = "src/worker.js"
+compatibility_date = "2026-07-01"
+
+# Non-secret configuration. Placeholders — set the real values per
+# deployment (dev / staging / production) either here per-environment
+# or via `wrangler deploy --var`.
+[vars]
+POSTOFFICE_URL = "https://postoffice.example.com"
+DEPLOYMENT = "example-deployment"
+
+# POSTOFFICE_CAPABILITY is a SECRET — never put it in this file.
+# Set it with:
+#   wrangler secret put POSTOFFICE_CAPABILITY

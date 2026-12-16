@@ -1,0 +1,4 @@
+{
+  "about": "Known dependency vulnerabilities src.deps may ignore. Each entry needs id (the advisory id or an alias), reason and expires (YYYY-MM-DD). An expired entry FAILS the check until it is renewed by a reviewed PR or removed.",
+  "ignores": []
+}

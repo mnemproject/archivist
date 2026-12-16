@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""git-remote-mnem — git's remote helper for codebooks (see services/content/content/git_remote.py).
+
+Put this directory on PATH (or symlink this file into one), then:
+
+    git remote add origin mnem::mnembyte/ch32           # <deployment>/ch<channel>
+    git config remote.origin.mnembook <book-uuid>         # the codebook on that channel
+    git fetch origin && git push origin main
+
+    git remote add scratch mnem::dir:/tmp/scratch-book    # a plain directory (tests, dry runs)
+
+THE NAME FORM, `mnem::<deployment>/<namespace path>/<repo>` (e.g. `mnem::mummai/kilai/mnemproject/mnem-core`),
+is resolved once, by `ops/codebook-remote.py wire --name <remote> --remote <url>`, into
+`remote.<name>.mnemchannel` + `remote.<name>.mnembook` (and the URL it resolved, `remote.<name>.mnemresolved`);
+this helper uses that channel, and refuses a name-form URL without it or whose URL has changed since.
+
+A codebook push signs as the machine's ACTIVE identity for that deployment, read from the operator vault the
+way `ops/kilai-as-operator.py` reads it: the seed goes vault -> memory, never to a file, a command line or the
+terminal. `remote.<name>.mnemidentity` picks another vault identity; `remote.<name>.mnemnorelay=true` dials
+MNEM_RPC instead of the relay (a deployment whose relay token is stale). The kilai worktree each operation
+rebuilds lives in <cache>/<deployment>/ch<N>/ (its content-addressed store/ is kept between runs). <cache> is
+`remote.<name>.mnemcache` or $MNEM_GIT_CACHE, default ~/.cache/mnem-git (an absolute path). `remote.<name>.mnemcachemax`
+or $MNEM_GIT_CACHE_MAX (e.g. 500M, 2G) caps each codebook's store/: over it, the store is cleared before the next clone.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+
+_OPS = os.path.dirname(os.path.realpath(__file__))
+_ROOT = os.path.dirname(_OPS)
+for _s in ("content", "physical", "index", "mnembook", "bootstrap"):
+    sys.path.insert(0, os.path.join(_ROOT, "services", _s))
+sys.path.insert(0, _OPS)
+
+from content.git_remote import (DirPort, KilaiPort, RemoteError, RemoteHelper, cache_dir,  # noqa: E402
+                                cache_settings, channel_for)
+
+
+def _config(remote: str, key: str) -> str:
+    p = subprocess.run(["git", "config", "--get", f"remote.{remote}.{key}"],
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    return p.stdout.strip()
+
+
+def remote_channel(remote: str, address: str) -> tuple[str, int]:
+    """(deployment, channel) of a remote: the channel form carries it; the name form reads the channel
+    `codebook-remote.py wire` resolved into `remote.<remote>.mnemchannel`, and refuses without it or when the
+    URL is no longer the one it was resolved from (`remote.<remote>.mnemresolved`)."""
+    try:
+        return channel_for(address, _config(remote, "mnemchannel"), _config(remote, "mnemresolved"))
+    except RemoteError as e:
+        raise SystemExit(str(e).replace("remote.<r>.", f"remote.{remote}.")) from None
+
+
+def bind_operator(deployment: str, identity, cfg):  # pragma: no cover — live wiring (vault + chain)
+    """Bind the machine's ACTIVE identity for `deployment` (or `identity`) from the operator vault: set the
+    chain/content env and return the signer. `cfg(key)` reads `remote.<r>.<key>` (the archive's public
+    addresses and `mnemnorelay`, as `wire` recorded them; "" when unset)."""
+    import _vault_cli as vc
+    from content import operator_vault as ov
+
+    ctx = ov.choose(ov.vault_root(), deployment, identity or None, follow_active=True, kind=ov.OPERATOR)
+    print(f"mnem: {vc.describe(ctx)}", file=sys.stderr)          # WHICH seat, never the key
+    # THE ARCHIVE'S PUBLIC ADDRESSES, when the vault entry lacks them: `wire --room` records them in the
+    # checkout's git config. The environment still wins, and the vault fills whatever is left.
+    for var, key in (("MNEM_RELAY_URL", "mnemrelayurl"), ("MNEM_RPC", "mnemrpcurl"),
+                     ("MNEM_CLOUD_STORE_REF", "mnemmediaurl"),
+                     ("MNEM_INDEX_URL", "mnemindexurl")):
+        val = cfg(key)
+        if val and not os.environ.get(var):
+            os.environ[var] = val
+    env = vc.env_from_context(ctx, os.environ)
+    # THE SEED NEVER ENTERS THE PROCESS ENVIRONMENT: it becomes a keypair in memory and is passed in, so no
+    # child (git, and through git a hook in the user's repo) can inherit it. git children also get an
+    # environment with every MNEM_* removed (content.git_remote._git_env), which covers the relay token.
+    from substrateinterface import Keypair
+    seed = env.pop("MNEM_OPERATOR_MNEMONIC", None) or os.environ.pop("MNEM_OPERATOR_MNEMONIC", None)
+    if not seed:
+        raise SystemExit(f"the vault holds no seed for {vc.describe(ctx)}")
+    signer = Keypair.create_from_mnemonic(seed, ss58_format=42)
+    del seed
+    os.environ.update(env)
+    if cfg("mnemnorelay") == "true":
+        os.environ.pop("MNEM_RELAY_URL", None)
+        os.environ.pop("MNEM_RELAY_TOKEN", None)
+    return signer
+
+
+def _kilai_port(remote: str, address: str):  # pragma: no cover — live wiring (vault + chain)
+    from datetime import datetime, timezone
+
+    from bootstrap.kilai import build_stacks
+    from content.git_remote import DEFAULT_CACHE_ROOT, claim_cache, fresh_worktree_dir, lock_cache
+    from content.kilai import KilaiLocal
+
+    deployment, channel = remote_channel(remote, address)
+    book = _config(remote, "mnembook") or os.environ.get("MNEM_GIT_BOOK", "")
+    if not book:
+        raise SystemExit(f"set the codebook's uuid: git config remote.{remote}.mnembook <book-uuid>")
+    signer = bind_operator(deployment, _config(remote, "mnemidentity"), lambda key: _config(remote, key))
+    try:
+        root, cap = cache_settings(lambda key: _config(remote, key))
+    except RemoteError as e:
+        raise SystemExit(str(e).replace("remote.<r>.", f"remote.{remote}.")) from None
+    cache = cache_dir(root, deployment, channel)
+    try:
+        claim_cache(cache, root, adopt_root=DEFAULT_CACHE_ROOT)
+    except RemoteError as e:
+        raise SystemExit(f"mnem: {e}") from None
+    _lock = lock_cache(cache)          # held until the process exits: one helper per codebook cache at a time
+
+    def now() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def open_worktree():
+        dep = fresh_worktree_dir(cache, max_store_bytes=cap, log=lambda m: print(f"mnem: {m}", file=sys.stderr))
+        origin_stack, local_stack, key, kp = build_stacks(dep, book, channel, signer=signer)
+        kl = KilaiLocal.clone(origin_book_uuid=book, origin_channel_id=channel, origin_stack=origin_stack,
+                              local_stack=local_stack, key=key,
+                              project_path=os.path.join(dep, "clone-project.json"), signer=kp)
+        return kl, kp
+
+    port = KilaiPort(open_worktree, author=lambda s: {"address": s.ss58_address, "authored_at": now()},
+                     now=now)
+    port.cache_lock = _lock            # keep the lock's file object alive for the whole session
+    port.who = signer.ss58_address     # who pull-request records name (the address that signs the flip)
+    return port
+
+
+def port_for(remote: str, url: str):
+    """The port behind a remote URL (`mnem::…` as configured, or the bare address git hands a helper).
+    `ops/codebook-pr.py` uses this too, so pull requests go through exactly what `git push` uses. Reads
+    `remote.<remote>.*` with git in the CURRENT directory."""
+    address = url
+    for prefix in ("mnem::", "mnem://"):
+        if address.startswith(prefix):
+            address = address[len(prefix):]
+    return DirPort(address[len("dir:"):]) if address.startswith("dir:") else _kilai_port(remote, address)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 3:
+        print("usage: git-remote-mnem <remote> <url>  (git runs this; see the docstring)", file=sys.stderr)
+        return 2
+    remote, url = argv[1], argv[2]
+    git_dir = os.environ.get("GIT_DIR") or ".git"
+    # STDOUT IS THE PROTOCOL: keep the real one for the helper and send every other print (kilai and the
+    # stacks print progress) to stderr, where git shows it instead of parsing it as a ref line
+    protocol = sys.stdout
+    sys.stdout = sys.stderr
+    port = port_for(remote, url)
+    RemoteHelper(port, git_dir, log=sys.stderr).run(sys.stdin, protocol)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

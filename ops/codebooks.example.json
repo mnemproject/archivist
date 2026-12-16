@@ -1,0 +1,15 @@
+{
+  "repos": [
+    {
+      "name": "mnem-archivist",
+      "remote": "github",
+      "github": "https://github.com/mnemproject/mnem-archivist.git",
+      "repo": "mnemproject/mnem-archivist",
+      "release": true,
+      "suite": {
+        "console": "https://github.com/mnemproject/mnem-cloud.git",
+        "sign": true
+      }
+    }
+  ]
+}

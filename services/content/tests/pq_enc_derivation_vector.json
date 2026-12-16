@@ -1,0 +1,12 @@
+{
+ "seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+ "x25519_public_hex": "f2ec3ccc87305745804ad8166f715feb990331d6c41674b793dc3b714c578021",
+ "mlkem_public_sha256": "bb98c4d015c64be9ce39dac7d4cec5ba872c5a8a14186eb7e7baae8485edacdb",
+ "mlkem_public_prefix_hex": "c69619b7b52547f44d10904676f46cf3",
+ "hybrid_public_len": 1600,
+ "private_len": 96,
+ "mlkem_seed_sha256": "ae43bf83587a4dfea2e77df1a21cfc394d81d1625b01a6e0360a57aeaa403b02",
+ "derivation_x25519": "hkdf-sha256(sr25519-mini-secret)/mnem-enc-x25519/v1",
+ "derivation_mlkem": "hkdf-sha256(sr25519-mini-secret)/mnem-enc-mlkem1024/v1",
+ "note": "FROZEN. Shared by the archivist, the room and the provisioner: all three derive from this seed and must match. Test seed only, never a real key."
+}

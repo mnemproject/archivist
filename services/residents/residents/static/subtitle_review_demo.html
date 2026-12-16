@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Subtitle review demo</title>
+<link rel="stylesheet" href="subtitle_review.css">
+<style>
+  body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}
+  main{max-width:72rem;margin:0 auto;padding:1rem}
+  h1{font-size:1.3rem;margin:0 0 .25rem}.hint{color:var(--muted);font-size:.9rem;margin:0 0 1rem;overflow-wrap:anywhere}
+  pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.8rem;border:1px solid var(--line);
+    border-radius:8px;padding:.75rem;color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+  <h1>Subtitle review — demo</h1>
+  <p class="hint">
+    Serve <code>services/residents</code> on 127.0.0.1 (<code>python3 -m http.server -b 127.0.0.1</code>; seeking needs a server that honours Range requests, which that one does not) and open
+    <code>/residents/static/subtitle_review_demo.html</code>. It reviews the synthetic fixtures in
+    <code>tests/fixtures</code>. No video is committed: to play one beside it, put a video of your own
+    under the served folder and add <code>?video=&lt;its same-origin path&gt;</code> (the timings won't match it).
+    "ask Claude" here is a stand-in that answers locally. Save prints what the host would receive.
+  </p>
+  <div id="review"></div>
+  <pre id="saved" hidden></pre>
+</main>
+<script src="subtitle_review.js"></script>
+<script>
+  (function () {
+    var video = new URLSearchParams(location.search).get('video');
+    var saved = document.getElementById('saved');
+    window.SubtitleReview.mount(document.getElementById('review'), {
+      videoUrl: video || null,
+      tracks: [
+        { lang: 'ta', label: 'Tamil (spoken)', url: '../../tests/fixtures/sample.ta.vtt', role: 'spoken' },
+        { lang: 'en', label: 'English', url: '../../tests/fixtures/sample.en.vtt', role: 'english' }
+      ],
+      suggest: function (cue) {
+        // a stand-in: a real host asks Claude; the screen only ever puts the answer in an edit box
+        return new Promise(function (resolve) {
+          setTimeout(function () {
+            resolve(cue.target === cue.english.lang
+              ? cue.english.text.split('[unclear]').join('(suggested word)')
+              : cue.spoken.text);
+          }, 400);
+        });
+      },
+      onSave: function (result) {
+        saved.hidden = false;
+        saved.textContent = JSON.stringify(result, null, 2);
+      }
+    });
+  })();
+</script>
+</body>
+</html>

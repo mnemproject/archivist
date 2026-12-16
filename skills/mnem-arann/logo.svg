@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 160" role="img" aria-label="arann — mnem custodian devOps">
+  <title>arann</title>
+  <desc>Wordmark: a, r, a each its own colour; both n's share one colour.</desc>
+  <!-- colour pattern (operator spec): a · r · a distinct; n n shared -->
+  <text x="210" y="98" text-anchor="middle"
+        font-family="'Avenir Next', 'Segoe UI', Helvetica, Arial, sans-serif"
+        font-size="104" font-weight="800" letter-spacing="-2">
+    <tspan fill="#2A9D8F">a</tspan><tspan fill="#E76F51">r</tspan><tspan fill="#E9C46A">a</tspan><tspan fill="#6A7FDB">n</tspan><tspan fill="#6A7FDB">n</tspan>
+  </text>
+  <text x="212" y="132" text-anchor="middle"
+        font-family="'Avenir Next', 'Segoe UI', Helvetica, Arial, sans-serif"
+        font-size="19" font-weight="600" letter-spacing="1.5" fill="#8A94A6">mnem custodian devOps</text>
+</svg>

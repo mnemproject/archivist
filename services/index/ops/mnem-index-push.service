@@ -1,0 +1,19 @@
+# systemd unit for the on-node index push-watcher. Install to /etc/systemd/system/ (see README-push-watcher.md).
+[Unit]
+Description=mnem index push-watcher (ACL + path->kuri projection to the App Engine index)
+After=network-online.target docker.service mnem-node.service
+Wants=network-online.target
+
+[Service]
+# --name + these two lines guarantee EXACTLY ONE watcher across restarts. ExecStartPre force-removes any
+# leftover/leaked named container before starting; ExecStop stops it cleanly. Without them, `docker run`
+# (no --name) orphaned a container on every restart — three ran concurrently for six weeks (incident
+# 2026-09-03), duplicating projection-events and racing the ACL cursor.
+ExecStartPre=-/usr/bin/docker rm -f mnem-index-push
+ExecStart=/opt/mnem/run-push-watcher.sh
+ExecStop=-/usr/bin/docker stop -t 15 mnem-index-push
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

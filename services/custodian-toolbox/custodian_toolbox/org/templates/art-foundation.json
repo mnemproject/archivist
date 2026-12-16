@@ -1,0 +1,24 @@
+{
+  "blueprint": 2,
+  "name": "art-foundation",
+  "title": "Art foundation",
+  "summary": "A foundation that runs programmes, keeps an archive, does research and has a small office. A starting shape to edit, not a rule.",
+  "org": {"root": "/org", "display": "Organization", "goal": "An art foundation: programmes, an archive, research."},
+  "assumptions": [
+    {"id": "A1", "text": "Four namespaces (programme, archive, research, operations) is a starting guess; rename, remove or add."}
+  ],
+  "namespaces": [
+    {"name": "programme", "assumption": "A1"},
+    {"name": "archive", "assumption": "A1"},
+    {"name": "research", "assumption": "A1"},
+    {"name": "operations", "assumption": "A1"}
+  ],
+  "books": [
+    {"name": "archive-collection", "namespace": "/org/archive", "kind": "archive", "assumption": "A1"},
+    {"name": "research-notes", "namespace": "/org/research", "kind": "research", "assumption": "A1"},
+    {"name": "operations-finance", "namespace": "/org/operations", "kind": "finance", "assumption": "A1"}
+  ],
+  "notes": [
+    {"id": "N1", "text": "No people yet: each is added with directory_add_person (a pending person, granted nothing) and given an invite that grants the namespaces the custodian names."}
+  ]
+}

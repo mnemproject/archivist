@@ -1,0 +1,652 @@
+# arann — the LOCAL target's manifest template (docs/arann-local-plan.md §2.3).
+#
+# The shape follows a Kubernetes object: you declare what should run, and `arann up` makes the machine
+# match it (start what is missing, in dependency order, wait for each health probe). `arann init` copies
+# this file into the deployment folder; edit the copy, never this template.
+#
+# Placeholders, expanded per deployment:
+#   {deployment}    the deployment name
+#   {data}          the deployment's data folder (~/.mnem-archivist/<deployment>/arann)
+#   {logs}          {data}/logs
+#   {tool:NAME}     the binary of toolchain entry NAME, fetched + checksum-verified by `arann fetch`
+#   {port:N}        port N of block 0, moved by spec.portOffset (`arann init` gives each deployment a block
+#                   of its own: arann/ports.py), so several deployments can run on one machine
+#   {project}       spec.project
+#
+# A1 runs the emulated cloud: an object store answering the GCS API and the Datastore emulator. The
+# services that use them (index, media server, custodian pipeline) join in A4.
+apiVersion: arann/v1
+kind: Deployment
+metadata:
+  name: "{deployment}"
+spec:
+  target: local
+  # The GCP project id the emulators answer for. It never leaves this machine.
+  project: arann-local
+
+  toolchain:
+    fake-gcs-server:
+      version: 1.56.1
+      archive: tar.gz
+      bin: fake-gcs-server
+      platforms:
+        darwin-arm64:
+          url: https://github.com/fsouza/fake-gcs-server/releases/download/v1.56.1/fake-gcs-server_1.56.1_Darwin_arm64.tar.gz
+          sha256: 039d7a520869115b9bc1b354f73612d2dad0aa27b22104f111d8c94985007fe1
+        darwin-x86_64:
+          url: https://github.com/fsouza/fake-gcs-server/releases/download/v1.56.1/fake-gcs-server_1.56.1_Darwin_amd64.tar.gz
+          sha256: bbcbb78e57c4a7ad242bc971b70a57f963c8daa616ae649254562fbd7f2bc54d
+        linux-x86_64:
+          url: https://github.com/fsouza/fake-gcs-server/releases/download/v1.56.1/fake-gcs-server_1.56.1_Linux_amd64.tar.gz
+          sha256: 0f2f9f6884417acd5cc27126a9aa237ccc627372a4aa5008b399641de6db9469
+        linux-arm64:
+          url: https://github.com/fsouza/fake-gcs-server/releases/download/v1.56.1/fake-gcs-server_1.56.1_Linux_arm64.tar.gz
+          sha256: 89a4b887a50834ce5844f47f9938a1203a89330e660b2af7851b858fa489fa96
+    cloud-datastore-emulator:
+      # The gcloud component's own archive: the whole Cloud SDK is not needed. Runs on the `java` entry.
+      version: 2.3.1
+      archive: tar.gz
+      bin: platform/cloud-datastore-emulator/cloud_datastore_emulator
+      platforms:
+        any:
+          url: https://dl.google.com/dl/cloudsdk/channels/rapid/components/google-cloud-sdk-cloud-datastore-emulator-20230707144938.tar.gz
+          sha256: 8a04a91169264f831ef8ab01507b505579f9216c223d16f33429c39be5a16ce2
+
+    java:
+      # Eclipse Temurin's Java runtime, for the Datastore emulator. Fetched like the emulators, so the
+      # machine needs no system Java, no Homebrew and no admin rights. GPL-2.0 with Classpath exception.
+      version: 21.0.13.1+2
+      archive: tar.gz
+      bin: jdk-21.0.13.1+2-jre/bin/java
+      platforms:
+        darwin-arm64:
+          url: https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_aarch64_mac_hotspot_21.0.13.1_2.tar.gz
+          sha256: 848feb1906c7de79de4f8391636042193fbd46eff86e26299506c4656f62c260
+          bin: jdk-21.0.13.1+2-jre/Contents/Home/bin/java
+        darwin-x86_64:
+          url: https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_x64_mac_hotspot_21.0.13.1_2.tar.gz
+          sha256: 10cee6ba4cd83fd4613a3f0bb3ef9dddd68c68d5f3ccfcc7e456707c9e1eafe0
+          bin: jdk-21.0.13.1+2-jre/Contents/Home/bin/java
+        linux-x86_64:
+          url: https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_x64_linux_hotspot_21.0.13.1_2.tar.gz
+          sha256: 18f44fab9065217f3ba61d0eef8a7b5f3c3713aa7293001b0d4ac10ede3850f0
+        linux-arm64:
+          url: https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_aarch64_linux_hotspot_21.0.13.1_2.tar.gz
+          sha256: 52bc58323d9266538a6361a3cf8365fc1186dd9510d7f33f623681c4aabb7e72
+
+    metarium-node:
+      # The Metarium solochain node (MetariumProject/Metarium, GPL-3.0). Until the releases repo
+      # publishes signed binaries (plan step M1), it is built locally and adopted by checksum.
+      # Pinned: runtime 109 (pallet-pq-keys, post-quantum key binding), MetariumProject/Metarium#20.
+      # The version names the tools folder, so a node adopted under another version is not used.
+      version: 7c356629dd22e3b54a40d996251e3dac3f86dace
+      archive: none
+      bin: metarium-node
+      localBuild: >-
+        in a MetariumProject/Metarium checkout at 7c356629dd22e3b54a40d996251e3dac3f86dace
+        (git fetch origin 7c356629dd22e3b54a40d996251e3dac3f86dace && git checkout --detach FETCH_HEAD):
+        cargo build --release -p solochain-template-node (needs protoc and LIBCLANG_PATH; on macOS also
+        DYLD_FALLBACK_LIBRARY_PATH to the same libclang folder); the binary is
+        target/release/solochain-template-node, then arann adopt it
+
+    mnem-media-server:
+      # The content gateway (vendor/mnem-media-server). Built locally and adopted until releases exist.
+      version: vendored
+      archive: none
+      bin: mnem-media-server
+      localBuild: >-
+        in this repo: (cd vendor/mnem-media-server && cargo build --release); the binary is
+        vendor/mnem-media-server/target/release/mnem-media-server
+
+  # A throwaway RSA key in service-account form, made once per deployment, so the storage client can mint
+  # V4 signed URLs against the emulator (which does not check them). It has no authority anywhere.
+  localSigner:
+    path: "{data}/secrets/local-signer.json"
+
+  services:
+    - name: object-store
+      where: local
+      run:
+        process:
+          - "{tool:fake-gcs-server}"
+          - -scheme
+          - http
+          - -host
+          - 127.0.0.1
+          - -port
+          - "{port:4443}"
+          - -backend
+          - filesystem
+          - -filesystem-root
+          - "{data}/object-store"
+          - -public-host
+          - 127.0.0.1:{port:4443}
+          - -external-url
+          - http://127.0.0.1:{port:4443}
+          - -log-level
+          - warn
+      ports: ["{port:4443}"]
+      health:
+        http: http://127.0.0.1:{port:4443}/storage/v1/b?project={project}
+
+    - name: datastore
+      where: local
+      env:
+        JAVA: "{tool:java}"      # the emulator's launcher script runs ${JAVA:-java}
+      init:
+        run:
+          - "{tool:cloud-datastore-emulator}"
+          - create
+          - --project_id={project}
+          - "{data}/datastore"
+        creates: "{data}/datastore/WEB-INF"
+      run:
+        process:
+          - "{tool:cloud-datastore-emulator}"
+          - start
+          - --host=127.0.0.1
+          - --port={port:8081}
+          - --store_on_disk=true
+          - --consistency=1.0
+          - "{data}/datastore"
+      ports: ["{port:8081}"]
+      health:
+        http: http://127.0.0.1:{port:8081}/
+
+    - name: chain
+      where: local
+      # A single-validator chain made from YOUR keys by `arann chain init` (no dev accounts). RPC and p2p
+      # listen on this machine only.
+      requires:
+        - path: "{data}/chain/spec.raw.json"
+          hint: "make your chain first: arann chain init {deployment}"
+      run:
+        process:
+          - "{tool:metarium-node}"
+          - --chain
+          - "{data}/chain/spec.raw.json"
+          - --base-path
+          - "{data}/chain"
+          - --validator
+          - --force-authoring
+          - --name
+          - "{deployment}"
+          - --rpc-port
+          - "{port:9944}"
+          - --listen-addr
+          - /ip4/127.0.0.1/tcp/{port:30333}
+          - --no-mdns
+          - --no-prometheus
+          - --no-telemetry
+          # keep every block and every state: this node is the person's only copy of their chain, and
+          # the pruning mode can never be changed on an existing database
+          - --state-pruning
+          - archive
+          - --blocks-pruning
+          - archive
+          # safe RPC only (no author_insertKey, no peer control), callable from this machine's own pages
+          - --rpc-methods
+          - safe
+          - --rpc-cors
+          - http://localhost:*,http://127.0.0.1:*
+      ports: ["{port:9944}", "{port:30333}"]
+      health:
+        tcp: 127.0.0.1:{port:9944}
+
+    # ---- the archive's services (A4). They need the founded archive: `arann found` (or `begin`) first.
+
+    - name: index
+      where: local
+      dependsOn: [datastore, object-store, chain]
+      requires:
+        - path: "{data}/founding.json"
+          hint: "found your archive first: arann begin {deployment} --existing"
+      run:
+        process:
+          - "{python}"
+          - -m
+          - uvicorn
+          - --factory
+          - index.runtime:appengine_app
+          - --host
+          - 127.0.0.1
+          - --port
+          - "{port:8067}"
+      env:
+        INDEX_CAPABILITY_KEY: "{secret:capability-key}"
+        INDEX_DATASTORE_NAMESPACE: "{deployment}"
+        INDEX_CLOUD_STORE_REF: "gs://arann-{deployment}-content"
+      ports: ["{port:8067}"]
+      health:
+        http: http://127.0.0.1:{port:8067}/health
+
+    - name: media
+      where: local
+      dependsOn: [object-store]
+      requires:
+        - path: "{data}/founding.json"
+          hint: "found your archive first: arann begin {deployment} --existing"
+      run:
+        process: ["{tool:mnem-media-server}"]
+      env:
+        MS_CAPABILITY_KEY: "{secret:capability-key}"
+        MS_BIND: 127.0.0.1
+        MS_PORT: "{port:8066}"
+        MS_STORE_ROOT: "{data}/media-store"
+        # No MS_DURABLE_ROOT: the archive's durable copy is the object-store bucket, which the index, the
+        # processor, the watcher and the recovery drill all read. With no durable root the media server's
+        # push routes answer 503, so a writer uses its signed PUT into that bucket instead of leaving bytes
+        # in a folder nothing else reads (content/gateway_backend.py, "unknown kuri").
+        # a local miss is served from the local object store (same <book>/<scheme>/<ab>/<cd>/<hash> layout)
+        MS_REMOTE_BASE: "http://127.0.0.1:{port:4443}/arann-{deployment}-content"
+      ports: ["{port:8066}"]
+      health:
+        tcp: 127.0.0.1:{port:8066}
+
+    - name: intake
+      where: local
+      # The archive's own front door for joiners (docs/local-custodian-plan.md L1): the same intake as
+      # mnem.com's, on loopback. Deposits are kept in {data}/intake (owner-only files), NOT in the content
+      # bucket: joiners' packets are plain JSON, and the local object store answers anyone on this machine.
+      # The console reaches it as http://intake.local:<console port>/join/{deployment}; `arann invite
+      # {deployment}` makes links.
+      requires:
+        - path: "{data}/founding.json"
+          hint: "found your archive first: arann begin {deployment} --existing"
+      run:
+        process:
+          - "{python}"
+          - -m
+          - uvicorn
+          - --factory
+          - intake.app:live_app
+          - --host
+          - 127.0.0.1
+          - --port
+          - "{port:8072}"
+      env:
+        INTAKE_STORE_DIR: "{data}/intake"
+        INTAKE_PREFIX: "intake"
+        INTAKE_CUSTODIAN_TOKEN: "{secret:intake-token}"
+        INTAKE_DEPLOYMENT: "{deployment}"
+        INTAKE_GENESIS: "{founding:genesis}"
+        INTAKE_RPC: ws://127.0.0.1:{port:9944}
+      ports: ["{port:8072}"]
+      health:
+        http: http://127.0.0.1:{port:8072}/healthz
+
+    - name: toolbox
+      where: local
+      # The archive's custodian toolbox (docs/local-custodian-plan.md L2): the tools mnem.com's custodian console
+      # runs, here, for the archivist console. It holds the book keyring; EVERY signature it needs is made in the
+      # person's browser wallet (a signing job the console's open page answers). It gets the key escrow's
+      # recovery PUBLIC key, never the custodian's words.
+      dependsOn: [chain, object-store, index, intake]
+      requires:
+        - path: "{data}/founding.json"
+          hint: "found your archive first: arann begin {deployment} --existing"
+      run:
+        process:
+          - "{python}"
+          - -m
+          - uvicorn
+          - --factory
+          - arann.toolbox:live_app
+          - --host
+          - 127.0.0.1
+          - --port
+          - "{port:8073}"
+      env:
+        TOOLBOX_TOKEN: "{secret:toolbox-token}"
+        # A4b: the key the console and this hand share (made here at first start, 0600 in a 0700 folder; never the bearer)
+        MNEM_CONSOLE_HAND_KEY_FILE: "{data}/hand/console-hand.key"
+        MNEM_RPC: ws://127.0.0.1:{port:9944}
+        MNEM_CLOUD_STORE_REF: "gs://arann-{deployment}-content"
+        MNEM_KEYRING_PATH: "{founding:keyring}"
+        MNEM_SHARED_INDEX_URL: http://127.0.0.1:{port:8067}
+        TOOLBOX_CUSTODIAN: "{founding:custodian_addr}"
+        TOOLBOX_SUDO: "{founding:sudo_addr}"
+        # the custodian's principal book is its ledger (book registrations, projects): what reads like
+        # list_books walk, as on a hosted tenant
+        MNEM_INVENTORY_BOOK_UUID: "{founding:books.custodian.inv_book_uuid}"
+        MNEM_INVENTORY_CHANNEL: "{founding:books.custodian.inv_cid}"
+        # the escrow's recovery PUBLIC key, derived by arann from the stored seat at launch: no word here
+        TOOLBOX_RECOVERY_PUBLIC: "{secret:custodian-recovery-public}"
+        # admissions (L3): the archive's own intake, and what Packet 2 tells a joiner about this archive
+        TOOLBOX_DEPLOYMENT: "{deployment}"
+        TOOLBOX_GENESIS: "{founding:genesis}"
+        TOOLBOX_MEDIA_URL: http://127.0.0.1:{port:8066}
+        TOOLBOX_REQUEST_BOOK_UUID: "{founding:books.custodian.req_book_uuid}"
+        TOOLBOX_REQUEST_CHANNEL: "{founding:books.custodian.req_cid}"
+        TOOLBOX_INTAKE_URL: http://127.0.0.1:{port:8072}
+        TOOLBOX_INTAKE_TOKEN: "{secret:intake-token}"
+        TOOLBOX_STATE_DIR: "{data}/toolbox"
+        TOOLBOX_SUDO_ACTS_DIR: "{data}/sudo/acts"      # parked sudo acts (decision 11): `arann sudo list`
+        # the custodian's top-up payment ledger, SHARED with the request processor below: a top_up approved here is
+        # reserved in it and counted against the automated lane's limits (unset: no top_up is approved here)
+        TOP_UP_LEDGER_PATH: "{data}/top-up-ledger.sqlite"
+        # the request inbox (L5): which requests the processor routed to the custodian; and its seat-terms lane (X3)
+        TOOLBOX_PROCESSOR_URL: http://127.0.0.1:{port:8070}
+        # the archive's ONE-WRITER lock, shared with the processor below: every write here holds it, and the
+        # processor's seat-terms lane takes it for each expire_seat (custodian_toolbox/one_writer.py)
+        MNEM_ONE_WRITER_LOCK: "{data}/one-writer.lock"
+      ports: ["{port:8073}"]
+      health:
+        http: http://127.0.0.1:{port:8073}/healthz
+
+    - name: door
+      where: local
+      # The archive's door to the local network (docs/local-custodian-plan.md D3): the ONE service that listens
+      # beyond this machine, and only once the person opens it (`arann door {deployment} open`; until then it
+      # is OFF, not down). It passes the intake's public routes, the chain's safe RPC, the index's reads and
+      # signature-checked routes, the media server's object routes, and object-store URLs the index signed
+      # through it. Never the console, the toolbox, the processor, the emulators. Its name on the network is
+      # {deployment}-archive.local (mDNS).
+      optional: true
+      dependsOn: [chain, object-store, index, media, intake]
+      requires:
+        - path: "{data}/door/open"
+          hint: "the door to the network is closed; open it with: arann door {deployment} open"
+      run:
+        process:
+          - "{python}"
+          - -m
+          - uvicorn
+          - --factory
+          - arann.door:live_app
+          - --host
+          - 0.0.0.0
+          - --port
+          - "{port:8074}"
+          - --ws-max-size
+          - "4194304"
+          # the client address is the connection's own: no X-Forwarded-For is believed (the door refuses
+          # clients outside the local network by it)
+          - --no-proxy-headers
+          - --limit-concurrency
+          - "200"
+      env:
+        DOOR_DEPLOYMENT: "{deployment}"
+        DOOR_PORT: "{port:8074}"
+        DOOR_INTAKE: http://127.0.0.1:{port:8072}
+        DOOR_INDEX: http://127.0.0.1:{port:8067}
+        DOOR_MEDIA: http://127.0.0.1:{port:8066}
+        DOOR_STORE: http://127.0.0.1:{port:4443}
+        DOOR_RPC: ws://127.0.0.1:{port:9944}
+        DOOR_MARKER: "{data}/door/open"
+      ports: ["{port:8074}"]
+      health:
+        http: http://127.0.0.1:{port:8074}/healthz
+
+    - name: processor
+      where: local
+      dependsOn: [chain, object-store, index, intake]
+      requires:
+        - path: "{data}/founding.json"
+          hint: "found your archive first: arann begin {deployment} --existing"
+      workdir: "{data}/processor"
+      run:
+        process:
+          - "{python}"
+          - -m
+          - uvicorn
+          - --factory
+          - autoapprover.api:live_app
+          - --host
+          - 127.0.0.1
+          - --port
+          - "{port:8070}"
+      env:
+        MNEM_OPERATOR_MNEMONIC: "{secret:custodian-mnemonic}"
+        AUTOAPPROVER_REQUEST_CHANNEL: "{founding:books.custodian.req_cid}"
+        AUTOAPPROVER_REQUEST_BOOK_UUID: "{founding:books.custodian.req_book_uuid}"
+        AUTOAPPROVER_CUSTODY_CHANNEL: "{founding:books.custodian.inv_cid}"
+        AUTOAPPROVER_CUSTODY_BOOK_UUID: "{founding:books.custodian.inv_book_uuid}"
+        # The custodian's ch1 seating record (#1101): key delivery trusts the `operator_seat` filed in this
+        # book, not the chain's principal pointer, and with no registry it delivers nothing automatically.
+        # JSON with the channel as a NUMBER; launch fills each placeholder in place. The processor refuses to
+        # start if the book is not the canonical book of that channel.
+        AUTOAPPROVER_SEAT_REGISTRY: '{"custodian_principal_book":"{founding:books.custodian.inv_book_uuid}","custodian_principal_channel":{founding:books.custodian.inv_cid}}'
+        AUTOAPPROVER_STATE_DIR: "{data}/processor/state"
+        # the automated top-up lane (physical.top_up): the payment ledger its limits are counted from (shared with
+        # the toolbox above). The lane also needs AUTOAPPROVER_TOP_UP_FLOOR, the plancks the custodian keeps for
+        # itself: the custodian's own figure, so it is not set here, and until it is every top_up waits for them.
+        TOP_UP_LEDGER_PATH: "{data}/top-up-ledger.sqlite"
+        # B1d: the people directory, once the toolbox made it (`setup_directory` writes this file), so a standing
+        # rule never seats an agent above its person on grant_read / grant_write. Read on each grant; no file =
+        # no directory yet (nothing lists an agent).
+        AUTOAPPROVER_SEAT_DIRECTORY_FILE: "{data}/toolbox/directory.json"
+        MNEM_CLOUD_STORE_REF: "gs://arann-{deployment}-content"
+        MNEM_INDEX_DB: "{data}/processor/index.db"
+        # The archive's index (the service above), as on a hosted tenant: the processor reads a filing's
+        # row there (its private index has no created_commit for other people's filings, so their
+        # requests could never be bound to them) and pushes each book it writes there too.
+        MNEM_SHARED_INDEX_URL: http://127.0.0.1:{port:8067}
+        MNEM_KEYRING_PATH: "{founding:keyring}"
+        # The address-kind lane (docs/directory.md): the loop answers signed asks the archive's own intake holds, so a
+        # Reading Room can tell people from agents. A read; set AUTOAPPROVER_ADDRESS_KIND=0 to answer "cannot tell".
+        INTAKE_URL: http://127.0.0.1:{port:8072}
+        INTAKE_DEPLOYMENT: "{deployment}"
+        INTAKE_CUSTODIAN_TOKEN: "{secret:intake-token}"
+        # Self-serve stream capabilities: ON for arann (one person, their own archive). The processor
+        # mints only scoped, short-lived tokens sealed to a verified member key; remove this line to have
+        # every stream_capability request wait for the custodian instead.
+        MNEM_CAPABILITY_KEY_HEX: "{secret:capability-key}"
+        # The seat-terms lane (seat expiry X3): each cycle ends each seat whose term the custodian set and that is due,
+        # under the archive's one-writer lock, shared with the toolbox above. Set AUTOAPPROVER_SEAT_TERMS=0 to turn it
+        # off; the custodian's stop switch (the toolbox's pause_seat_terms) pauses it without a restart.
+        MNEM_ONE_WRITER_LOCK: "{data}/one-writer.lock"
+        # the toolbox's token: the lane's /seat-terms routes (its view and the stop switch) answer the toolbox only
+        TOOLBOX_TOKEN: "{secret:toolbox-token}"
+      ports: ["{port:8070}"]
+      health:
+        http: http://127.0.0.1:{port:8070}/healthz
+
+    # The processor's heartbeat (A12 end-to-end run, 2026-12-05): the watcher wakes it when the request book
+    # changes, but it acts only on FINALIZED requests, so one not yet final at that wake waits for the next cycle.
+    # This is that next cycle, every 30 s.
+    - name: ticker
+      where: local
+      dependsOn: [processor]
+      requires:
+        - path: "{data}/founding.json"
+          hint: "found your archive first: arann begin {deployment} --existing"
+      run:
+        process:
+          - "{python}"
+          - -m
+          - arann.ticker
+          - http://127.0.0.1:{port:8070}/tick
+          - "30"
+      workdir: "{data}/processor"
+      health:
+        process: true
+
+    - name: watcher
+      where: local
+      dependsOn: [chain, datastore, processor]
+      requires:
+        - path: "{data}/watchlist.json"
+          hint: "found your archive first: arann begin {deployment} --existing"
+      run:
+        process:
+          - "{python}"
+          - "{repo}/ops/watch-channels.py"
+          - --state
+          - "{data}/watcher/watch-state.sqlite"
+          - --rpc
+          - ws://127.0.0.1:{port:9944}
+          - --custodian
+          - "{founding:custodian_addr}"
+          - --watchlist
+          - "{data}/watchlist.json"
+          - --backend
+          - datastore
+          - --datastore-namespace
+          - "{deployment}"
+          - --store-ref
+          - "gs://arann-{deployment}-content"
+      workdir: "{data}/watcher"
+      health:
+        process: true
+
+    # ---- The custodian console (S4, docs/local-console-and-move-up-plan.md §2): mnem cloud's own console, auth,
+    # custodian session and hand, over this archive. OPTIONAL: off until `arann console <dep> install` points
+    # {data}/console/current at an adopted, pinned mnem-cloud build. Secrets reach them as owner-only *_FILE paths
+    # (never values); the hand signs with the custodian key only and asks for sudo on its queue (`arann sign`).
+    - name: console-auth
+      where: local
+      dependsOn: [datastore]
+      optional: true
+      requires:
+        - path: "{data}/console/current/console.json"
+          hint: "the custodian console is not installed: arann console {deployment} install --owner you@example.org"
+        - path: "{data}/founding.json"
+          hint: "found your archive first: arann begin {deployment} --existing"
+      run:
+        process:
+          - "{data}/console/current/venv/bin/python"
+          - "-m"
+          - "uvicorn"
+          - "auth_service.asgi:app"
+          - "--host"
+          - "127.0.0.1"
+          - "--port"
+          - "{port:8076}"
+      env:
+        SELFHOST: "1"
+        SIGNUP_MODE: "closed"
+        REQUIRE_2FA: "1"
+        ACTIVE_PEPPER_ID: "p1"
+        ACTIVE_PEPPER_FILE: "{data}/secrets/console-pepper"
+        SESSION_SECRET_FILE: "{data}/secrets/console-session-secret"
+        DATASTORE_NAMESPACE: "{deployment}-console-auth"
+        WEB_BASE_URL: "http://127.0.0.1:{port:8075}"
+      ports: ["{port:8076}"]
+      health:
+        tcp: 127.0.0.1:{port:8076}
+
+    - name: console-hand
+      where: local
+      dependsOn: [chain, object-store, index]
+      optional: true
+      requires:
+        - path: "{data}/console/current/console.json"
+          hint: "the custodian console is not installed: arann console {deployment} install --owner you@example.org"
+        - path: "{data}/founding.json"
+          hint: "found your archive first: arann begin {deployment} --existing"
+      run:
+        process:
+          - "{data}/console/current/venv/bin/python"
+          - "-m"
+          - "uvicorn"
+          - "--factory"
+          - "mnem_toolbox.app:app"
+          - "--host"
+          - "127.0.0.1"
+          - "--port"
+          - "{port:8078}"
+      env:
+        MNEM_RPC: "ws://127.0.0.1:{port:9944}"
+        MNEM_CLOUD_STORE_REF: "gs://arann-{deployment}-content"
+        MNEM_INDEX_URL: "http://127.0.0.1:{port:8067}"
+        MNEM_KEYRING_PATH: "{founding:keyring}"
+        MNEM_SUDO_SIGNER: "queue"
+        MNEM_SUDO_ADDRESS: "{founding:sudo_addr}"
+        MNEM_CUSTODIAN_MNEMONIC_FILE: "{data}/secrets/console-custodian-key"
+        MNEM_TOOLBOX_TOKEN_FILE: "{data}/secrets/console-hand-token"
+        MNEM_INVENTORY_BOOK_UUID: "{founding:books.custodian.inv_book_uuid}"
+        MNEM_INVENTORY_CHANNEL: "{founding:books.custodian.inv_cid}"
+      ports: ["{port:8078}"]
+      health:
+        tcp: 127.0.0.1:{port:8078}
+
+    - name: console-session
+      where: local
+      dependsOn: [datastore, index, media, intake, console-hand]
+      optional: true
+      requires:
+        - path: "{data}/console/current/console.json"
+          hint: "the custodian console is not installed: arann console {deployment} install --owner you@example.org"
+        - path: "{data}/founding.json"
+          hint: "found your archive first: arann begin {deployment} --existing"
+      run:
+        process:
+          - "{data}/console/current/venv/bin/python"
+          - "-m"
+          - "uvicorn"
+          - "--factory"
+          - "custodian_session.session_app:app"
+          - "--host"
+          - "127.0.0.1"
+          - "--port"
+          - "{port:8077}"
+      env:
+        MNEM_RPC: "ws://127.0.0.1:{port:9944}"
+        MNEM_CLOUD_STORE_REF: "gs://arann-{deployment}-content"
+        MNEM_INDEX_URL: "http://127.0.0.1:{port:8067}"
+        MNEM_SHARED_INDEX_URL: "http://127.0.0.1:{port:8067}"
+        MNEM_KEYRING_PATH: "{founding:keyring}"
+        MNEM_MEDIA_URL: "http://127.0.0.1:{port:8066}"
+        SESSION_REQUEST_BOOK_UUID: "{founding:books.custodian.req_book_uuid}"
+        SESSION_REQUEST_CHANNEL: "{founding:books.custodian.req_cid}"
+        SESSION_PRINCIPAL_BOOK_UUID: "{founding:books.custodian.inv_book_uuid}"
+        SESSION_PRINCIPAL_CHANNEL: "{founding:books.custodian.inv_cid}"
+        MNEM_OPERATOR_MNEMONIC_FILE: "{data}/secrets/console-custodian-key"
+        MNEM_TOOLBOX_URL: "http://127.0.0.1:{port:8078}"
+        MNEM_TOOLBOX_TOKEN_FILE: "{data}/secrets/console-hand-token"
+        MNEM_CHAIN_GENESIS: "{founding:genesis}"
+        MNEM_CUSTODIAN_SS58: "{founding:custodian_addr}"
+        MNEM_DEPLOYMENT: "{deployment}"
+        MNEM_TENANT_ID: "{deployment}"
+        MNEM_DATASTORE_NAMESPACE: "{deployment}-console-session"
+        INTAKE_URL: "http://127.0.0.1:{port:8072}"
+        INTAKE_DEPLOYMENT: "{deployment}"
+        INTAKE_CUSTODIAN_TOKEN: "{secret:intake-token}"
+      ports: ["{port:8077}"]
+      health:
+        tcp: 127.0.0.1:{port:8077}
+
+    - name: console
+      where: local
+      dependsOn: [console-auth, console-session]
+      optional: true
+      requires:
+        - path: "{data}/console/current/console.json"
+          hint: "the custodian console is not installed: arann console {deployment} install --owner you@example.org"
+        - path: "{data}/founding.json"
+          hint: "found your archive first: arann begin {deployment} --existing"
+      run:
+        process:
+          - "{data}/console/current/venv/bin/python"
+          - "-m"
+          - "uvicorn"
+          - "web_bff.asgi:app"
+          - "--host"
+          - "127.0.0.1"
+          - "--port"
+          - "{port:8075}"
+      env:
+        SELFHOST: "1"
+        SELFHOST_OWNER_EMAILS: "{secret:console-owners}"
+        TENANT_ID: "{deployment}"
+        AUTH_URL: "http://127.0.0.1:{port:8076}"
+        GATEWAY_URL: "http://127.0.0.1:{port:8077}"
+        SESSION_SECRET_FILE: "{data}/secrets/console-session-secret"
+        SPA_DIST: "{data}/console/current/src/services/web/frontend/dist"
+        COOKIE_SECURE: "0"
+      ports: ["{port:8075}"]
+      health:
+        tcp: 127.0.0.1:{port:8075}
+
+  # The environment every service (and `arann env`) gets. The same NAMES are used on every target; only
+  # the values change (docs/arann-local-plan.md §2.2).
+  exports:
+    GOOGLE_CLOUD_PROJECT: "{project}"
+    STORAGE_EMULATOR_HOST: http://127.0.0.1:{port:4443}
+    DATASTORE_EMULATOR_HOST: 127.0.0.1:{port:8081}
+    DATASTORE_PROJECT_ID: "{project}"
+    DATASTORE_DATASET: "{project}"
+    GOOGLE_APPLICATION_CREDENTIALS: "{data}/secrets/local-signer.json"
+    MNEM_RPC: ws://127.0.0.1:{port:9944}
+    MNEM_CHAIN_NAME: "{deployment}"

@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# mnemctl — spin Metarium chain nodes up/down on demand on GCP.
+#
+#   mnemctl up   <name> --role validator|archive|full [opts]
+#   mnemctl down <name>
+#   mnemctl list
+#   mnemctl logs <name> [-f]
+#   mnemctl ssh  <name>
+#
+# `up` options:
+#   --role     validator|archive|full        (default: full)
+#   --ip       <reserved-address-name>        attach a reserved static IP
+#   --bootnodes <multiaddr,multiaddr>         peers to dial on start
+#   --machine  <gce-machine-type>             (default per role)
+#   --disk     <GB>                           boot disk size (default per role)
+#   --zone     <zone>                         (default: $MNEM_ZONE)
+#
+# Requires: gcloud authenticated for your GCP project. Reads the node
+# bootstrap from node.sh next to this script.
+set -euo pipefail
+
+# Required: point these at your own GCP project / zone / node SA / artifacts bucket.
+PROJECT="${MNEM_PROJECT:?set MNEM_PROJECT to your GCP project id}"
+ZONE="${MNEM_ZONE:-asia-southeast1-b}"  # default zone (example region); override with MNEM_ZONE
+IMAGE_FAMILY="ubuntu-2204-lts"
+IMAGE_PROJECT="ubuntu-os-cloud"
+NODE_SA="${MNEM_NODE_SA:?set MNEM_NODE_SA to your node service account email}"
+BUCKET="${MNEM_BUCKET:?set MNEM_BUCKET to your GCS artifacts bucket (node binary + chain spec live here)}"
+BINARY_OBJ="${MNEM_BINARY:-node}"   # object name of the node binary in that bucket
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STARTUP="$HERE/node.sh"
+G=(gcloud --project="$PROJECT")
+
+die() { echo "mnemctl: $*" >&2; exit 1; }
+
+cmd_up() {
+  local name="$1"; shift
+  local role="full" ip="" bootnodes="" machine="" disk="" zone="$ZONE"
+  while [ $# -gt 0 ]; do case "$1" in
+    --role) role="$2"; shift 2;;
+    --ip) ip="$2"; shift 2;;
+    --bootnodes) bootnodes="$2"; shift 2;;
+    --machine) machine="$2"; shift 2;;
+    --disk) disk="$2"; shift 2;;
+    --zone) zone="$2"; shift 2;;
+    *) die "unknown option $1";;
+  esac; done
+
+  case "$role" in
+    validator) machine="${machine:-e2-standard-4}"; disk="${disk:-100}";;
+    archive)   machine="${machine:-e2-standard-4}"; disk="${disk:-500}";;
+    full)      machine="${machine:-e2-standard-4}"; disk="${disk:-200}";;
+    *) die "invalid role: $role";;
+  esac
+
+  local tags="mnem-node"
+  [ "$role" = "full" ] && tags="mnem-node,mnem-public"
+
+  # Bootnode multiaddrs contain commas (and gcloud --metadata splits values on
+  # commas), so they are passed via --metadata-from-file where commas in the
+  # file content are fine.
+  local from_file="startup-script=$STARTUP"
+  local bn_file=""
+  if [ -n "$bootnodes" ]; then
+    bn_file="$(mktemp)"; printf '%s' "$bootnodes" > "$bn_file"
+    from_file="$from_file,mnem-bootnodes=$bn_file"
+  fi
+
+  local args=(compute instances create "$name" --zone="$zone"
+    --machine-type="$machine"
+    --image-family="$IMAGE_FAMILY" --image-project="$IMAGE_PROJECT"
+    --boot-disk-size="${disk}GB" --boot-disk-type=pd-ssd
+    --tags="$tags"
+    --service-account="$NODE_SA" --scopes=cloud-platform
+    --metadata="mnem-role=${role},mnem-node-name=${name},mnem-bucket=${BUCKET},mnem-binary=${BINARY_OBJ}"
+    --metadata-from-file="$from_file")
+  [ -n "$ip" ] && args+=(--address="$ip")
+
+  echo "mnemctl: creating $name (role=$role, machine=$machine, disk=${disk}GB)"
+  "${G[@]}" "${args[@]}"
+  [ -n "$bn_file" ] && rm -f "$bn_file"
+}
+
+cmd_down() { "${G[@]}" compute instances delete "$1" --zone="${2:-$ZONE}" --quiet; }
+cmd_list() { "${G[@]}" compute instances list --filter="tags.items=mnem-node" \
+  --format="table(name,zone.basename(),machineType.basename(),status,networkInterfaces[0].accessConfigs[0].natIP)"; }
+cmd_logs() { "${G[@]}" compute ssh "$1" --zone="$ZONE" --command="sudo journalctl -u mnem-node --no-pager ${2:-} -n 200"; }
+cmd_ssh()  { "${G[@]}" compute ssh "$1" --zone="$ZONE"; }
+
+sub="${1:-}"; shift || true
+case "$sub" in
+  up)   [ $# -ge 1 ] || die "usage: mnemctl up <name> [opts]"; cmd_up "$@";;
+  down) [ $# -ge 1 ] || die "usage: mnemctl down <name>"; cmd_down "$@";;
+  list) cmd_list;;
+  logs) [ $# -ge 1 ] || die "usage: mnemctl logs <name> [-f]"; cmd_logs "$@";;
+  ssh)  [ $# -ge 1 ] || die "usage: mnemctl ssh <name>"; cmd_ssh "$@";;
+  *) die "usage: mnemctl {up|down|list|logs|ssh} ...";;
+esac

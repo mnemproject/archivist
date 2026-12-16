@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mnem-mnembyte"
+version = "0.1.0"
+description = "mnembyte (SRV-7), the mnem drive: a link that is a folder — upload into, or read from, one path of one book"
+requires-python = ">=3.11"
+
+# Core needs mnem-content (content.drive_link, content.distributable, content.record_dest, kilai). `api`
+# serves the HTTP surface; `live` wires a shallow kilai worktree per served book + the GCS draft bucket.
+# Tests run offline over a real shallow KilaiLocal on a local origin (the bootstrap test fixtures).
+[project.optional-dependencies]
+api = ["fastapi>=0.110", "uvicorn>=0.27", "argon2-cffi>=23.1"]
+live = ["substrate-interface>=1.7", "google-cloud-storage>=2.14", "google-crc32c>=1.5", "google-auth>=2.26",
+        "requests>=2.31"]
+test = ["pytest>=8", "pytest-xdist>=3.5", "fastapi>=0.110", "httpx>=0.27", "blake3>=0.4", "cryptography>=42", "argon2-cffi>=23.1", "mnem-core==0.23.0",
+        "jsonschema>=4.0", "pillow>=10"]  # jsonschema: bootstrap/physical import it (the real Stack the suite builds); pillow: the viewer thumbnail tests (else they skip). B10: content re-exports it; from services/_wheels (PIP_FIND_LINKS)
+
+[tool.setuptools]
+packages = ["mnembyte"]
+
+[tool.setuptools.package-data]
+mnembyte = ["static/*.css"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

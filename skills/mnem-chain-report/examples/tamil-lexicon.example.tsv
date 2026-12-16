@@ -1,0 +1,23 @@
+# A Tamil diction lexicon for the chain report (language: ta). Copy it OUT of the skill, next to the deployment's
+# brand kit, and add the deployment's own names: the chain, its projects, its places, its people.
+# written<TAB>spoken (Tamil script)<TAB>kind<TAB>note
+# kind: abbr = abbreviation, name = proper name, loan = English word said in Tamil. Latin entries match whole words in
+# any case; entries with dots or spaces match literally, longest first. An all-caps word that is not listed is read
+# letter by letter (ABC -> ஏபிசி). Agree each name's spoken form with the person BY EAR, as with the IPA lexicon.
+written	spoken	kind	note
+<chain name>	<the chain's name in Tamil script>	name	agreed by ear
+<project>	<the project's name in Tamil script>	name
+Dr.	டாக்டர்	abbr
+No.	எண்	abbr
+G.O.	அரசாணை	abbr	Government Order
+km	கிலோமீட்டர்	abbr
+kg	கிலோ	abbr
+data book	தரவுப் புத்தகம்	loan	book labels as the Reading Room writes them
+code book	குறியீட்டுப் புத்தகம்	loan
+data	தரவு	loan
+code	குறியீடு	loan
+chain	சங்கிலி	loan
+app	ஆப்	loan
+online	ஆன்லைன்	loan
+website	வெப்சைட்	loan
+video	வீடியோ	loan

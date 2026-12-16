@@ -1,0 +1,232 @@
+"""`seat_status` (SR2 of docs/design/seat-answer-resend.md): did this seat land? A READ: it writes nothing, signs
+nothing, mints nothing. It answers from the chain, the custodian's ch1 book and the joiner's new book:
+
+    state:   landed | not_landed | partial | unknown
+    steps:   [{step, done: True|False|None, evidence}]      None = could not be read, never guessed
+    book:    {channel_id, book_uuid} | None
+    answer:  none | kept | kept_delivered | rebuildable
+    intake:  pending | accepted | unknown                   (as the caller read it; this tool has no intake)
+    next:    resend | re_approve | finish | wait | ask_a_person | none
+    words:   one plain sentence for the person at the console
+
+WHAT A STEP'S EVIDENCE IS. Only reads this repo's own code already makes: the on-chain ACL of the request channel
+and of the new book (`mnembook.channel_actants` / `channel_listeners`), the joiner's principal pointer
+(`principal_channel_of`), the book's anchored root (`channel_custodian_metadata`), the leaves of the new book and of
+ch1 (opened with the custodian's own key and LOADED to the anchored root, `onboarding._open_loaded`: a freshly
+opened Databook answers every read as empty until it is loaded), and the index projection (`verify_projection`).
+`scribe` and `fund` have no direct read in the toolbox's chain surface: a joiner who holds an ACL seat IS a
+scribe (the pallet refuses the seat otherwise), so that step is reported done by that evidence, and `fund` is
+reported `None` ("not read"), which never blocks `landed`. The directory step is NOT read here (it is a follow-up
+of a seat, not part of `landed`): it is listed `None`.
+
+HOLDS THE CUSTODIAN'S BOOK KEYS to open the books, so it is not for the lock-free read lane (design 4/7.4).
+"""
+from __future__ import annotations
+
+from typing import Any, Optional
+
+from ..registry import tool
+from .. import seat_answer as sa
+from .onboarding import _open_loaded
+from .reads import _principal_book_uuid, _raw
+
+_REQUIRED = ("request_seat", "book", "whoami", "principal", "anchored")
+_SOURCES = ("ch1", "operator_seat", "principal_pointer", "stored_answer")   # reads that can name a candidate book
+
+
+def _chan(v: Any) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _safe(fn: Any, default: Any = None) -> tuple[Any, Optional[str]]:
+    """(value, error-type). A read that raises is `unknown`, never a guess."""
+    try:
+        return fn(), None
+    except Exception as exc:  # noqa: BLE001 — a failed read is an answer ("unknown"), not a crash
+        return default, type(exc).__name__
+
+
+def _words(state: str, nxt: str, missing: list[str], answer: str, intake: str, ambiguous: bool = False) -> str:
+    if state == "landed":
+        if intake == "accepted" or answer == "kept_delivered":
+            return "The seat is complete and the answer has already been delivered. Nothing to do."
+        return "The seat is complete. Only the answer to this person did not arrive."
+    if state == "not_landed":
+        return "Nothing was made for this person yet. Approving again is safe."
+    if state == "partial":
+        return ("Some steps of the seat are done and some are not (" + ", ".join(missing)
+                + "). Finishing the seat adopts the book that exists and makes nothing twice.")
+    if nxt == "ask_a_person" and not ambiguous:
+        return ("The seat was started (this person is on the request book) but no record names the book made for "
+                "them, so it may exist and may not. Nothing was changed. Do not approve again until a person has "
+                "looked: that could make a second book.")
+    if nxt == "ask_a_person":
+        return "More than one book could be this person's. Nothing was changed; a person must pick one."
+    return "We could not read the chain just now. Nothing was changed."
+
+
+def seat_status_in(ctx: Any, *, request_uuid: str, joiner: str, deployment: dict, intake_pending: Optional[bool] = None,
+                   packet_available: bool = False, index_url: Optional[str] = None) -> dict:
+    stack = _raw(ctx)
+    mb = stack.mnembook
+    ch1_book, ch1_channel = deployment.get("custodian_principal_book"), _chan(deployment.get("custodian_principal_channel"))
+    rb_channel = _chan(deployment.get("custodian_request_channel"))
+    steps: list[dict] = []
+    errors: list[str] = []
+
+    def step(name: str, done: Optional[bool], evidence: str) -> None:
+        steps.append({"step": name, "done": done, "evidence": evidence})
+
+    intake = "unknown" if intake_pending is None else ("pending" if intake_pending else "accepted")
+
+    # request-book seat (2a): actant AND listener on the request channel
+    if rb_channel > 0:
+        acts, e1 = _safe(lambda: list(mb.channel_actants(rb_channel)))
+        lis, e2 = _safe(lambda: list(mb.channel_listeners(rb_channel)))
+        if e1 or e2:
+            errors.append("request_seat")
+            step("request_seat", None, f"read failed ({e1 or e2})")
+        else:
+            ok = joiner in acts and joiner in lis
+            step("request_seat", ok, "actant and listener on the request channel" if ok else "not seated on the request channel")
+    else:
+        step("request_seat", None, "the deployment names no request channel")
+
+    # candidate books for this joiner, from every source that can name one
+    cands: dict[int, set] = {}
+    stored = None
+    ch1 = None
+    if ch1_book and ch1_channel > 0:
+        ch1, err = _safe(lambda: _open_loaded(stack, ch1_book, ch1_channel, key=stack.key_for(ch1_book)))
+        if err:
+            errors.append("ch1")
+        else:
+            stored, serr = _safe(lambda: sa.SeatAnswerStore(ch1, signer=None).read(request_uuid))
+            if serr:
+                errors.append("stored_answer")
+            if stored and stored.get("joiner") == joiner:
+                cands.setdefault(_chan(stored["book"]["channel_id"]), set()).add("stored coordinates")
+            else:
+                stored = None
+            from physical.app_role import MEMBERS_FOLDER, operator_seat_uuid  # noqa: PLC0415
+            from physical.inventory import _uuid_shard  # noqa: PLC0415
+            path = _uuid_shard(f"{MEMBERS_FOLDER}/active", operator_seat_uuid(joiner))
+            seat, err = _safe(lambda: ch1.read_record(path) if ch1.has_path(path) else None)
+            if err:
+                errors.append("operator_seat")
+            elif seat and _chan(seat.get("principal_channel")) > 0:
+                cands.setdefault(_chan(seat["principal_channel"]), set()).add("operator_seat in ch1")
+            step("registry", bool(seat) if not err else None,
+                 "operator_seat is filed in ch1" if seat else ("ch1 could not be read" if err else "no operator_seat in ch1"))
+    else:
+        step("registry", None, "the deployment names no ch1 book")
+    if ch1 is None and ch1_book and ch1_channel > 0:
+        step("registry", None, "ch1 could not be read")
+    ptr, err = _safe(lambda: mb.principal_channel_of(joiner))
+    if err:
+        errors.append("principal_pointer")
+    elif ptr:
+        cands.setdefault(_chan(ptr), set()).add("chain principal pointer")
+
+    # the kept answer, as the console should say it
+    if stored and stored.get("status") == sa.STATUS_ANSWERED:
+        answer = "kept_delivered" if stored.get("delivered") else "kept"
+    else:
+        answer = "none"
+
+    book = None
+    missing: list[str] = []
+    if len(cands) > 1:
+        out = {"state": "unknown", "steps": steps, "book": None, "answer": answer, "intake": intake,
+               "next": "ask_a_person", "errors": sorted(set(errors)), "candidates": [{"channel_id": c, "found_by": sorted(w)} for c, w in sorted(cands.items())]}
+        out["words"] = _words("unknown", "ask_a_person", [], answer, intake, ambiguous=True)
+        return {"tool": "seat_status", **out}
+
+    if not cands:
+        step("book", False, "no book names this joiner")
+    else:
+        (channel, found_by), = cands.items()
+        bu, err = _safe(lambda: stored["book"]["book_uuid"] if stored and _chan(stored["book"]["channel_id"]) == channel
+                        else _principal_book_uuid(mb, channel))
+        if err:
+            errors.append("book_uuid")
+            step("book", None, f"book id could not be worked out ({err})")
+        else:
+            book = {"channel_id": channel, "book_uuid": bu}
+            acts, e1 = _safe(lambda: list(mb.channel_actants(channel)))
+            lis, e2 = _safe(lambda: list(mb.channel_listeners(channel)))
+            if e1 or e2:
+                errors.append("book_acl")
+                step("book", None, f"ACL read failed ({e1 or e2})")
+            else:
+                ok = joiner in acts and joiner in lis
+                step("book", ok, f"found by {', '.join(sorted(found_by))}; joiner is actant and listener" if ok
+                     else f"found by {', '.join(sorted(found_by))}; joiner lacks a seat on it")
+            root, err = _safe(lambda: mb.channel_custodian_metadata(channel))
+            step("anchored", None if err else bool(root), "the book has an anchored root on the chain" if root
+                 else ("root could not be read" if err else "the book has no anchored root"))
+            if err:
+                errors.append("root")
+            db, err = _safe(lambda: _open_loaded(stack, bu, channel, key=stack.key_for(bu)))
+            if err:
+                errors.append("open_book")
+                step("whoami", None, f"the book could not be opened ({err})")
+                step("principal", None, "the book could not be opened")
+            else:
+                who, e = _safe(lambda: db.has_path("/whoami.yobj"))
+                step("whoami", None if e else bool(who), "/whoami.yobj is in the book" if who else "/whoami.yobj is missing")
+                lm, e = _safe(lambda: db.leaf_map())
+                has_p = None if e else any(p.startswith("/principals/") for p in lm)
+                step("principal", has_p, "a principal record is in the book" if has_p else "no principal record in the book")
+            vp = getattr(getattr(ctx, "stack", None), "verify_projection", None)
+            if callable(vp) and index_url:
+                landed, e = _safe(lambda: bool(vp(bu, channel, index_url)))
+                step("projection", None if e else landed,
+                     "the index holds the book at its anchored root" if landed
+                     else "the index does not hold it yet (the cascade reconciles; not a failure)")
+            else:
+                step("projection", None, "not read (no index to ask)")
+    step("scribe", True if any(s["step"] in ("request_seat", "book") and s["done"] for s in steps) else None,
+         "implied: the pallet seats only a scribe" if any(s["step"] in ("request_seat", "book") and s["done"] for s in steps)
+         else "no seat to imply it")
+    step("fund", None, "not read (a seated joiner needs no more)")
+    step("directory", None, "not read here (a follow-up of a seat, not part of landed)")
+
+    done = {s["step"]: s["done"] for s in steps}
+    # a read that could have NAMED a candidate book failed: a second book may exist that we cannot see
+    source_errors = [e for e in errors if e in _SOURCES]
+    if source_errors:
+        state, nxt = "unknown", "wait"
+    elif errors and not (book and all(done.get(r) for r in _REQUIRED)):
+        state, nxt = "unknown", "wait"
+    elif not cands:
+        if done.get("request_seat") is False:
+            # the request-book seat (2a) comes BEFORE provision (3), so no book can exist yet: nothing to adopt
+            state, nxt = "not_landed", "re_approve"
+        else:
+            # request_seat is done and no source names a book: the seat may have died between provision and the
+            # operator_seat filing (6b), and the chain offers no channel scan (the purpose is not written on-chain).
+            # Approving again would provision a SECOND principal book, so a person must look.
+            state, nxt = "unknown", "ask_a_person"
+    elif all(done.get(r) for r in _REQUIRED):
+        state, nxt = "landed", ("none" if (intake == "accepted" or answer == "kept_delivered") else "resend")
+    else:
+        state, nxt = "partial", "finish"
+        missing = [r for r in _REQUIRED if not done.get(r)]
+    if state == "landed" and answer == "none" and packet_available:
+        answer = "rebuildable"
+    return {"tool": "seat_status", "state": state, "steps": steps, "book": book, "answer": answer, "intake": intake,
+            "next": nxt, "errors": sorted(set(errors)), "words": _words(state, nxt, missing, answer, intake)}
+
+
+@tool("seat_status")
+def _seat_status_tool(ctx: Any, *, request_uuid: str, joiner: str, deployment: dict, intake_pending: Optional[bool] = None,
+                      packet_available: bool = False, index_url: Optional[str] = None) -> dict:
+    """Dispatch adapter. `{request_uuid, joiner, deployment: {custodian_principal_book, custodian_principal_channel,
+    custodian_request_channel}, intake_pending?, packet_available?, index_url?}`. Writes nothing."""
+    return seat_status_in(ctx, request_uuid=request_uuid, joiner=joiner, deployment=deployment or {},
+                          intake_pending=intake_pending, packet_available=packet_available,
+                          index_url=index_url or (deployment or {}).get("index_url"))

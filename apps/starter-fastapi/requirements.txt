@@ -1,0 +1,6 @@
+# starter-fastapi deps — deliberately minimal (no chain client): the starter is a reachable HTTP shell the
+# owner grows into. Add substrate-interface + other 3rd-party deps here when the app needs the chain; the
+# pinned-0.0.1 mnem service wheels go through the Dockerfile's bundled-wheels block (force-reinstall), NOT
+# here — a plain requirement can pin-freeze on 0.0.1 and never pick up a rebuilt wheel.
+fastapi
+uvicorn[standard]

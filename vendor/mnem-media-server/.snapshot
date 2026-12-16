@@ -1,0 +1,4 @@
+repo=https://github.com/mnemproject/mnem-media-server.git
+commit=34bba7001abf3c80f9a99bd3442608aee0da6b53
+date=2026-09-28
+note=Vendored SNAPSHOT, not a live checkout. Develop on the canonical repo above; refresh with vendor/refresh.sh once per mnem-archivist release. A new deployment forks FROM this snapshot into its own repo (prime directive 6).

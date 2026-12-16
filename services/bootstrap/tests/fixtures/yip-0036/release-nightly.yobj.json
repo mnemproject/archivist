@@ -1,0 +1,51 @@
+{
+  "ytype": "/ytypes/release/",
+  "ytype_label": "Release",
+  "ytype_version": "1.1.0",
+  "name": "2026.11.30-1",
+  "label": "Reading Room nightly 2026.11.30-1",
+  "description": "The Reading Room desktop app, built from source each night.",
+  "uuid": "6f1d2c3b-4a5e-5f60-8172-93a4b5c6d7e8",
+  "graph": [],
+  "version": "2026.11.30-1",
+  "kuri": "blake3://9b1e3c0a7d4f5e6b8c2a1d0f3e4b5c6d7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d",
+  "product": "mnem-reading-room",
+  "channel": "nightly",
+  "released_at": "2026-11-30T03:30:00Z",
+  "expires_at": "2026-12-07T03:30:00Z",
+  "min_host_version": "1",
+  "artifacts": [
+    {
+      "name": "reading-room-2026.11.30-1.zip",
+      "kuri": "blake3://9b1e3c0a7d4f5e6b8c2a1d0f3e4b5c6d7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d",
+      "size": 48213377,
+      "sha256": "3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b",
+      "media_type": "application/zip",
+      "platform": "any",
+      "files_sha256": "c0535e4be2b79ffd93291305436bf889314e4a3faec05ecffcbb7df31ad9e51a"
+    }
+  ],
+  "source_revision": "a46e190",
+  "install_instructions": "Unzip, then run ./setup.sh (macOS, Linux) or setup.ps1 (Windows).",
+  "outcome": {
+    "mode": "install",
+    "genre": "desktop-app"
+  },
+  "publisher": "fddd8db9f38d80771543464f3071ad67eb8069b20ba43e65a4bc918577c204f8",
+  "signature_scheme": "ed25519",
+  "signed_fields": [
+    "product",
+    "channel",
+    "version",
+    "released_at",
+    "kuri",
+    "artifacts",
+    "source_revision",
+    "install_instructions",
+    "publisher",
+    "signature_scheme",
+    "expires_at",
+    "min_host_version"
+  ],
+  "signature": "18ee2b0bf289c81d8b437e3e7e17cbb5f33a2016085263ab6ca256a8a32d59f27371473768faff26a34b4c00e04cf1026a1947e97b0ab8edb7d7bf60e114df02"
+}

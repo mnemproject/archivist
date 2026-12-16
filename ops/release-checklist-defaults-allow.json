@@ -1,0 +1,10 @@
+{
+  "about": "Findings src.defaults may accept in shipped defaults, each with a reason. path + rule; the line is not part of the key. Add one only by a reviewed PR.",
+  "allow": [
+    {
+      "path": "ops/canvas-site-entrypoint.py",
+      "rule": "bind-all-no-auth",
+      "reason": "The canvas site container serves a book's published site publicly on Cloud Run by design (stateless, read-only, never signs); it has no login to bypass. Needs the owner's confirmation."
+    }
+  ]
+}

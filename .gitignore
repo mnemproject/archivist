@@ -1,0 +1,59 @@
+/target
+*.log
+.DS_Store
+node_modules/
+__pycache__/
+.venv/
+.venv.rebuild-*/
+.venv.old-*/
+.pytest_cache/
+*.egg-info/
+
+# internal build-loop journal — kept locally, excluded from the hand-off
+PROGRESS.md
+
+# builds inside vendored snapshots
+vendor/*/target/
+
+# python build artifacts (setuptools) — generated, never tracked
+services/*/build/
+
+# operator run transcripts — LOCAL ONLY (real deployment/operator names; never hand-off)
+_transcripts/
+
+# autoapprover runtime artifacts (cursor db + local state dir) — never code
+autoapprover-cursor.sqlite
+autoapprover-state/
+
+# **LOCAL INDEX PROJECTIONS, WHICH THIS ESTATE DOES NOT USE.** The index is a SERVICE — the tenant's
+# App Engine deployment — and every read surface queries it over HTTP. Nothing here is meant to keep
+# a sqlite projection beside the source.
+#
+# They appear anyway: several ops scripts default `index_db_path` to a RELATIVE path when
+# MNEM_INDEX_DB is unset (`./inv-index.db` in ops/services.py, ops/timeline.py,
+# ops/bootstrap_inventory.py, ops/save-conversation.py; `./index.db` in ops/sync-index-projection.py),
+# so running one from the repo root schema-creates an empty database here. One did, on 2026-09-15,
+# and the six files sat untracked for nine days holding zero rows.
+#
+# Untracked is not harmless: kilai's cleanliness gate counts untracked files — a stray module under
+# `services/` is on sys.path exactly like a modified one — so these made it refuse a source push to
+# ch20 until overridden. Ignored here so a stray relative default cannot block an anchor again.
+# ANCHORED: the rationale above is "running one from the repo ROOT creates it here", and an
+# unanchored `index.db` matches at any depth — it already swallowed `services/index/index.db`.
+/index.db
+/index.db-*
+/inv-index.db
+/inv-index.db-*
+
+# ops/update.py: where the last update started, for --rollback
+.mnem-update/
+
+# Licence-restricted Anthropic skills: never vendored (see ops/sync-anthropic-skills.sh)
+/third_party/anthropic-skills/skills/docx/
+/third_party/anthropic-skills/skills/pdf/
+/third_party/anthropic-skills/skills/pptx/
+/third_party/anthropic-skills/skills/xlsx/
+
+# what build a tree is (content.build_info): written by builds and installs, never tracked
+/BUILD.json
+services/content/content/BUILD.json

@@ -1,0 +1,42 @@
+# App Engine Standard — the index's permanent home (docs/app-engine-port.md).
+# Chain-free (no substrate RPC), Datastore-backed, bounded handlers → wildly scalable, short timeout.
+# Deploy from an assembled dir that vendors the `content` + `index` packages FLAT beside this file — NOT
+# under pkgs/: App Engine puts only the app root on sys.path, so a pkgs/ layout builds green and boots into
+# `ModuleNotFoundError: No module named 'index'`. Stage requirements-appengine.txt AS `requirements.txt`
+# (the buildpack reads exactly that name; otherwise it installs nothing → `exec: gunicorn: not found`).
+# `google-cloud-datastore` + `substrate-interface` (sr25519 verify only) come from requirements. The
+# resident chain-watcher is NOT here — it runs on a node VM and feeds the projection this service reads.
+runtime: python312
+entrypoint: gunicorn -w 2 -k uvicorn.workers.UvicornWorker -b :$PORT 'index.runtime:appengine_app()'
+
+instance_class: F2
+automatic_scaling:
+  # DELIBERATE cost tradeoff, not an oversight: scale to zero when idle (a page-bounded, chain-free read
+  # tier), so an idle tenant bills nothing and every cold read pays a start. Raise this for a tenant that
+  # is actually in use — the media server's counterpart knob is `--min-instances` on its Cloud Run deploy.
+  min_instances: 0
+  max_instances: 20
+  target_cpu_utilization: 0.65
+  max_concurrent_requests: 40
+
+env_variables:
+  INDEX_METRICS: "1"
+  # Set at deploy time (never commit secrets). Because these live ONLY on the deployed version, a redeploy
+  # that does not re-add them silently ships an index with no channels and no store ref — it boots healthy
+  # and serves wrong. READ THEM OFF THE SERVING VERSION FIRST:
+  #   gcloud app versions describe <version> --service=default --project=<project> \
+  #     --format="json(envVariables)"
+  #   INDEX_CAPABILITY_KEY        hex — the shared capability-mint key (dev; prefer the SECRET name below)
+  #   INDEX_CAPABILITY_KEY_SECRET Secret Manager NAME of the capability key (App Engine has no secret mount,
+  #                               so the key resolves by name at RUNTIME — never inline the hex)
+  #   INDEX_BOOK_CHANNELS         DO NOT SET on App Engine. Every book resolves from the projected
+  #                               BookUuidToChannel map; this static override is consulted first and
+  #                               only shadows the projection for what it lists
+  #   INDEX_DATASTORE_NAMESPACE   the per-tenant Datastore namespace (isolates tenants in one project, or omit)
+  #   INDEX_CLOUD_STORE_REF       gs://<bucket>[/<prefix>] — private content bucket for signed-URL reads
+  #   INDEX_TRUSTED_PUSHERS       the keyless sr25519 pushers allowed on the watcher routes
+  #   INDEX_TASKS_QUEUE           the projection-cascade Cloud Tasks queue …
+  #   INDEX_TASKS_LOCATION        … and its location
+  #   INDEX_PUBLIC_ENDPOINT       this index's advertised origin (multi-index only; omit for single-index)
+
+# Note: NO INDEX_CHAIN_RPC, NO VPC connector — the index never talks to the chain. The watcher does.

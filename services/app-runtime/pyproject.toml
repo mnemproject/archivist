@@ -1,0 +1,24 @@
+[project]
+name = "mnem-app-runtime"
+version = "0.0.1"
+description = "The mnem application-runtime harness: the enforced §4/§6 sanitization + replay + effect-outbox backbone for book-as-CODE app servers"
+requires-python = ">=3.11"
+
+# Core (params/nonce/effects) is stdlib-only. The gate lazy-imports the sibling `content` (reqauth /
+# api_participant) and `physical` (app_runtime descriptor) at auth/authorize time — offline tests wire those
+# on sys.path via conftest, no install needed. `api` adds the (future) FastAPI serving surface.
+#
+# "No install needed" applies to the sibling PACKAGES, not to their third-party deps: sys.path makes
+# `physical`/`content` importable but does not supply jsonschema / blake3 / cryptography, so `test` carries
+# them (as services/physical and services/bootstrap already do). Without them tests/test_gate.py errors at
+# COLLECTION — a fresh `pip install -e '.[test]'` reported "1 skipped, 1 error", never running the gate.
+[project.optional-dependencies]
+api = ["fastapi>=0.110", "uvicorn>=0.27"]
+test = ["pytest>=8", "pytest-xdist>=3.5", "jsonschema>=4.0", "blake3>=0.4", "cryptography>=42", "mnem-core==0.23.0"]  # B10: content re-exports it; from services/_wheels (PIP_FIND_LINKS)
+
+[tool.setuptools]
+packages = ["app_runtime"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

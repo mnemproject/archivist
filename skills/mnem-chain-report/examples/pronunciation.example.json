@@ -1,0 +1,4 @@
+{
+ "_note": "How the deployment's names are SPOKEN (IPA for the Kokoro voice). Each entry is agreed BY EAR with the person: render numbered variants, they pick one, it is locked in here with the date and round. Captions keep the written names.",
+ "<name>": {"ipa": "<IPA, agreed by ear>", "say": "<how it sounds, for people: syllables, which one is stressed>", "respell": "<optional: a spelling the macOS fallback voice says right>"}
+}

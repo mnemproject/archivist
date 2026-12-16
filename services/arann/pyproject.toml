@@ -1,0 +1,41 @@
+[project]
+name = "mnem-arann"
+version = "0.1.0"
+description = "arann — run your own mnem: a Kubernetes-shaped manifest, a small process controller, and the local cloud emulators (docs/arann-local-plan.md)"
+requires-python = ">=3.11"
+# keys + chain RPC (A2): xxhash and py-bip39-bindings are imported directly, so they are declared too
+dependencies = ["pyyaml>=6", "cryptography>=42", "substrate-interface>=1.7", "xxhash>=3", "py-bip39-bindings>=0.1.11", "mnemonic>=0.21"]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-xdist>=3.5", "mnem-core==0.23.0"]  # B10: content re-exports it; from services/_wheels (PIP_FIND_LINKS)
+# `live` — the checks that run the REAL cloud clients against the local emulators (A1): the GCS client
+# through `content.cloud_store`, and the index's Datastore repository contract suite. `ops/setup.sh`
+# installs this extra and the sibling `content` package into this venv; the index suite runs from its own
+# folder (its pytest config puts the index and its siblings on the path).
+live = [
+    "google-cloud-storage>=2.14",
+    "google-cloud-datastore>=2.19",
+    "httpx>=0.27",
+    "jsonschema>=4.0",
+    "blake3>=0.4",
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.30",
+    "requests>=2.31",
+]
+
+[project.scripts]
+arann = "arann.cli:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["arann"]
+
+[tool.setuptools.package-data]
+arann = ["*.yaml"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

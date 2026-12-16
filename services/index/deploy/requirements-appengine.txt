@@ -1,0 +1,15 @@
+# App Engine deploy deps for the index (docs/app-engine-port.md). The `content` + `index` packages (and `mnem_core`, from the hash-pinned wheel in services/_wheels) are
+# vendored FLAT at the deploy dir's root (never pkgs/: App Engine puts only the root on sys.path), not
+# installed from PyPI — this covers only the third-party deps. Staged AS requirements.txt.
+fastapi>=0.110
+uvicorn[standard]>=0.30
+gunicorn>=21
+google-cloud-datastore>=2.16         # IX2 recent(): the keyset is a composite OR (query.Or / And / PropertyFilter)
+google-cloud-storage>=2          # signed-URL minting for the private content bucket (INDEX_CLOUD_STORE_REF)
+google-cloud-tasks>=2            # the projection cascade's CloudTasksEnqueuer (INDEX_TASKS_QUEUE) — imported
+#                                  at boot in appengine_app when a queue is configured; boot-crashes without it
+substrate-interface>=1.7         # sr25519 verify ONLY (connection-free crypto; NO node connection)
+blake3>=0.4                      # content-address checks
+google-cloud-secret-manager>=2   # resolve INDEX_CAPABILITY_KEY_SECRET at runtime (App Engine has no secret mount)
+cryptography>=50                 # mnem_core/reqauth.py imports it at module level (boot path); named, not left to google-auth
+certifi>=2024                    # mnem_core http_pool / mnembook (the TLS roots); mnem_core is vendored flat beside content (arann.gcpbuild)

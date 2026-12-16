@@ -1,0 +1,67 @@
+{
+ "_note": "A chain-report config. Every value here is a PLACEHOLDER: copy this file OUT of the skill (next to the deployment's own brand kit), and fill it from the deployment's founding record. Relative paths are taken from the config file's folder; ~ is expanded.",
+ "chain_name": "<chain name, as it is written>",
+ "chain_name_ta": "<the chain's name in Tamil script; only for language ta>",
+ "timezone": "UTC",
+ "language": "en",
+ "index_url": "https://<the content index's host>",
+ "room": {"base_url": "http://127.0.0.1:8377", "archive": "<archive name in the Reading Room>"},
+ "genesis": "0x<genesis hash>",
+ "target_block_seconds": 6,
+ "runtime_label": "<runtime name> <spec version>",
+ "slow_factor": 1.25,
+ "checkin_every_s": 300,
+ "checkin_log": "state/chain-checkins.jsonl",
+ "out_dir": "reports",
+ "keep": 6,
+ "channels": [
+  {"channel": "<n>", "name": "Inventory", "what": "custodian inventory · key-custody records", "book_uuid": "<uuid>"},
+  {"channel": "<n>", "name": "Request book", "what": "requests to the custodian", "book_uuid": "<uuid>"},
+  {"channel": "<n>", "name": "<project> · code", "what": "project code book", "book_uuid": "<uuid>"},
+  {"channel": "<n>", "name": "<project> · data", "what": "what the project keeps", "book_uuid": "<uuid>"}
+ ],
+ "brand": {
+  "title": "chain report",
+  "end_card": "back at the top of the hour",
+  "logo_png": "brand/logo/<chain>-mark.png",
+  "mark_png": "brand/logo/<chain>-mark.png",
+  "fonts": {"dir": "brand/fonts", "display": "<Display>-SemiBold.otf", "text": "<Text>-VF.ttf", "mono": "<Mono>-SemiBold.ttf"},
+  "palette": {
+   "six": ["#ff2ec4", "#00f0ff", "#b8ff2e", "#ffc800", "#a06eff", "#ff6e40"],
+   "ink": "#efe6ff",
+   "dim": "#a993d6",
+   "stop": "#ff5a7a",
+   "night": ["#100026", "#3a0c6e"],
+   "field": "#3a1e6e",
+   "panel": "#0d041d",
+   "track": "#22123f"
+  },
+  "music_bed": "music/<bed>.m4a",
+  "music_volume": 0.13
+ },
+ "voice": {
+  "engine": "kokoro",
+  "voice": "af_bella",
+  "lang": "en-us",
+  "speed": 1.0,
+  "kokoro_python": "~/.venvs/kokoro/bin/python",
+  "kokoro_model_dir": "~/.models/kokoro",
+  "say_voices": ["Ava (Premium)", "Zoe (Premium)", "Ava (Enhanced)", "Samantha"],
+  "say_rate": 172,
+  "speaker": "female",
+  "indictts_python": "~/.venvs/indictts/bin/python",
+  "indictts_model_dir": "~/.models/indictts/ta"
+ },
+ "lexicon": "brand/pronunciation.json",
+ "tamil_lexicon": "brand/tamil-lexicon.tsv",
+ "sign_off": "That's the chain for now. Back with the archive at the top of the hour.",
+ "sign_off_ta": "<the closing sentence in Tamil; only for language ta>",
+ "catalogue": {
+  "command": ["python3", "<path to the deployment's catalogue hook>.py"],
+  "noun": "videos",
+  "latest_said": "Latest watched",
+  "noun_ta": "காணொளிகள்",
+  "latest_said_ta": "கடைசியாகப் பார்த்தது",
+  "timeout_s": 120
+ }
+}

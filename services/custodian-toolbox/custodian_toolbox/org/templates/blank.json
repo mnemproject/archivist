@@ -1,0 +1,7 @@
+{
+  "blueprint": 2,
+  "name": "blank",
+  "title": "Blank",
+  "summary": "Just the org root. Namespaces, people and books are added later, one at a time, each on the person's yes.",
+  "org": {"root": "/org", "display": "Organization"}
+}

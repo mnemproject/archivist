@@ -1,0 +1,7 @@
+{
+  "name": "archivist-cards",
+  "version": "0.1.0",
+  "description": "Cards for what waits in your own archive: requests and people asking to join, from the Archivist console on this machine",
+  "types": "./types/index.d.ts",
+  "license": "LicenseRef-Portkey-Proprietary"
+}

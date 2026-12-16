@@ -1,0 +1,19 @@
+[project]
+name = "mnem-getmnem"
+version = "0.0.1"
+description = "get.mnem.com: link-only downloads of mnem's private code releases (latest.json + zip by signed URL)"
+requires-python = ">=3.11"
+
+# Core is stdlib-only (links, prompt, the app over an injected store). Live adds the GCS store and the IAM
+# signBlob path for V4 signed URLs; api serves the HTTP surface. Tests run offline over MemoryStore.
+[project.optional-dependencies]
+live = ["google-cloud-storage>=2.14", "google-auth>=2.23", "cryptography>=42", "blake3>=0.4"]
+api = ["fastapi>=0.110", "uvicorn>=0.27"]
+test = ["pytest>=8", "pytest-xdist>=3.5", "fastapi>=0.110", "httpx>=0.27", "cryptography>=42", "blake3>=0.4"]
+
+[tool.setuptools]
+packages = ["getmnem"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

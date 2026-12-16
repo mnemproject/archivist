@@ -1,0 +1,38 @@
+[project]
+name = "mnem-autoapprover"
+version = "0.0.1"
+description = "Custodian request-loop auto-approver: a local service the custodian runs on their own machine, holding the real configurator/custodian keys, that runs the request-loop cycle on an HTTP trigger and auto-fulfils only under operator-authored decision_policy rules"
+requires-python = ">=3.11"
+
+# Core (decision.py, state.py) is stdlib-only so the judge + cursor run offline. The `live` extra
+# wires the real stack (local node + the custodian's signing key + sr25519 verify for key delivery);
+# `api` serves the HTTP trigger surface. Unit tests run without either via duck-typed fakes (exactly
+# like services/coordinator).
+#
+# SIBLING RUNTIME DEPS (bootstrap / content / physical / mnembook / index and now custodian-toolbox):
+# NOT declared here — like every other archivist service, the siblings are made importable by path, not
+# by a package index. Tests put them on sys.path (tests/conftest.py); the image vendors them via
+# Dockerfile COPY + `pip install`. `custodian-toolbox` is the newest: execute._create_book delegates
+# create_book to its shared registry (`from custodian_toolbox import dispatch`). Its module load is
+# stdlib-only (heavy archivist imports stay lazy in the tool bodies).
+#
+# ...but the siblings' OWN third-party deps (jsonschema / blake3 via `physical`, cryptography via
+# `content.crypto`) are a different matter: putting a sibling on sys.path does not put its dependencies in
+# the venv. Those belong in `test`, exactly as services/physical and services/bootstrap already declare
+# them. This is NOT the "deliberately undeclared optional dep" case documented in tests/pyproject.toml —
+# those are `importorskip`'d, so a suite without them is merely DEGRADED. These fail at COLLECTION: on a
+# fresh `pip install -e '.[test]'` all 8 test modules error out and the suite reports 0 passed, which
+# silently includes the non-delegable-governance pins in tests/test_decision.py.
+[project.optional-dependencies]
+live = ["substrate-interface>=1.7", "requests>=2.31"]
+api = ["fastapi>=0.110", "uvicorn>=0.27"]
+test = ["pytest>=8", "pytest-xdist>=3.5", "fastapi>=0.110", "httpx>=0.27", "jsonschema>=4.0", "blake3>=0.4", "cryptography>=42", "mnem-core==0.23.0"]  # B10: content re-exports it; from services/_wheels (PIP_FIND_LINKS)
+
+# The `ops/` deploy scripts live beside the package but are NOT part of the distribution — pin the
+# package explicitly so setuptools' flat-layout autodiscovery doesn't try to ship `ops` as a package.
+[tool.setuptools]
+packages = ["autoapprover"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

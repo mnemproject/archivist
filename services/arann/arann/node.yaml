@@ -1,0 +1,73 @@
+# arann — a NODE of someone else's chain, and nothing else (docs/chain-console-plan.md F2.2b).
+#
+# `arann node join <deployment> --spec … --rpc … --bootnode …` copies this file into the deployment folder
+# and prepares the node's folder from the chain's RAW spec, byte for byte (arann/joinnode.py, the same
+# path a move's prepare step takes). The node syncs from their network over p2p. It is never a validator
+# here: joinnode.node_args takes `--validator` and `--force-authoring` out of a joined node's command line
+# until a keystore is written for it (joining as a validator is console F3).
+#
+# Placeholders as in local.yaml; every port is {port:N}, moved by spec.portOffset (arann/ports.py).
+apiVersion: arann/v1
+kind: Deployment
+metadata:
+  name: "{deployment}"
+spec:
+  target: local
+  project: arann-local
+
+  toolchain:
+    metarium-node:
+      # The Metarium solochain node, shared with every deployment on this machine ($ARANN_HOME/_arann/tools).
+      # Pinned: runtime 109 (pallet-pq-keys, post-quantum key binding), MetariumProject/Metarium#20.
+      # The version names the tools folder, so a node adopted under another version is not used.
+      version: 7c356629dd22e3b54a40d996251e3dac3f86dace
+      archive: none
+      bin: metarium-node
+      localBuild: >-
+        in a MetariumProject/Metarium checkout at 7c356629dd22e3b54a40d996251e3dac3f86dace
+        (git fetch origin 7c356629dd22e3b54a40d996251e3dac3f86dace && git checkout --detach FETCH_HEAD):
+        cargo build --release -p solochain-template-node (needs protoc and LIBCLANG_PATH; on macOS also
+        DYLD_FALLBACK_LIBRARY_PATH to the same libclang folder); the binary is
+        target/release/solochain-template-node, then arann adopt it
+
+  services:
+    - name: chain
+      where: local
+      requires:
+        - path: "{data}/chain/node.json"
+          hint: "prepare the node first: arann node join {deployment} --spec … --rpc … --bootnode …"
+      run:
+        process:
+          - "{tool:metarium-node}"
+          - --chain
+          - "{data}/chain/spec.raw.json"
+          - --base-path
+          - "{data}/chain"
+          - --name
+          - "{deployment}"
+          # it dials out to its bootnodes and peers; it listens on this machine only (nothing here is
+          # reachable from outside, which is what the rest of arann promises too)
+          - --rpc-port
+          - "{port:9944}"
+          - --listen-addr
+          - /ip4/127.0.0.1/tcp/{port:30333}
+          - --no-mdns
+          - --no-prometheus
+          - --no-telemetry
+          # ARCHIVE: every block and every state (`arann node join --full` takes these four lines out;
+          # the pruning mode can never be changed on an existing database)
+          - --state-pruning
+          - archive
+          - --blocks-pruning
+          - archive
+          # safe RPC only, on this machine only
+          - --rpc-methods
+          - safe
+          - --rpc-cors
+          - http://localhost:*,http://127.0.0.1:*
+      ports: ["{port:9944}", "{port:30333}"]
+      health:
+        tcp: 127.0.0.1:{port:9944}
+
+  exports:
+    MNEM_RPC: ws://127.0.0.1:{port:9944}
