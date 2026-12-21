@@ -207,7 +207,7 @@ def test_A_RENEWING_HOLDER_IS_NOT_TAKEN_OVER_DURING_A_COMMIT_LONGER_THAN_ITS_TTL
                 progress(s, None)
             return SimpleNamespace(landed=True, root_kuri="R", commit_kuri="C", rejected=[])
 
-    stop, taken, busy = threading.Event(), [], []
+    stop, taken, busy = threading.Event(), [], []     # busy: when the rival was told busy (monotonic)
 
     def rival():
         while not stop.is_set():
@@ -217,7 +217,7 @@ def test_A_RENEWING_HOLDER_IS_NOT_TAKEN_OVER_DURING_A_COMMIT_LONGER_THAN_ITS_TTL
                     taken.append(got)
                 return
             except WindowBusy:
-                busy.append(1)
+                busy.append(time.monotonic())
             time.sleep(0.05)
     t = threading.Thread(target=rival)
     t.start()
@@ -228,7 +228,9 @@ def test_A_RENEWING_HOLDER_IS_NOT_TAKEN_OVER_DURING_A_COMMIT_LONGER_THAN_ITS_TTL
         t.join(JOIN)
     assert out["done"] and out["commit_kuri"] == "C"
     assert taken == [], "a live, renewing holder's window was taken over"
-    assert len(busy) >= 20
+    # the rival kept asking, and kept being told busy, for well past the TTL (a count of its tries was a timing
+    # proxy: 18 of 20 under the nightly's load, 2026-12-21, with the holder never taken over)
+    assert len(busy) >= 5 and busy[-1] - busy[0] > 2 * TTL, (len(busy), busy[-1] - busy[0] if busy else None)
     gens = [json.loads(store.get(lease_key(W, g)))["by"] for g in range(prep.lease.gen + 1)]
     assert len(gens) >= 3 and set(gens) == {"holder"}, gens
 

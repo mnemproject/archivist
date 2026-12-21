@@ -256,13 +256,16 @@ def answer_ask(ctx: Any, *, deployment: dict, asker: str, deposits: list, now: s
 
 
 def asker_sealer(ctx: Any, *, verify: Callable[[str, bytes, str], bool]) -> Callable[[str, str, bytes], Optional[str]]:
-    """`seal(asker, uuid, payload) -> hex | None`: `payload` sealed to the asker's VERIFIED `enc_key`, read from the
-    asker's own principal book (the same gate every correspondence delivery uses: the principal verifies, the asker is
-    one of its co-signed addresses, it carries an `enc_key`). None when any step fails (never sealed to an unverified
-    key, never in clear). The context binds the seal to the ask's uuid."""
+    """`seal(asker, uuid, payload) -> hex | None`: `payload` sealed to the asker's VERIFIED principal record, read from
+    the asker's own principal book (the same gate every correspondence delivery uses: the principal verifies, the
+    asker is one of its co-signed addresses, it carries an `enc_key`). v2 (X25519 + ML-KEM-1024) to its PQ-seed hybrid
+    key, and NEVER v1 when it carries a PQ-seed entry (build plan N3b, `content.recipient_seal`); else the tier rule.
+    None when any step fails (never sealed to an unverified key, never in clear, never v1 to a PQ-native asker). The
+    context binds the seal to the ask's uuid. The envelope is self-describing (a v2 blob starts with the hybrid
+    magic): the Reading Room opens it with `keywrap.unwrap_key_any`, so the closed answer shape is unchanged."""
     from bootstrap.correspondence_delivery import _open_principal_book  # noqa: PLC0415
     from content.keydelivery import deliverable_enc_key  # noqa: PLC0415
-    from content.keywrap import seal_key_to  # noqa: PLC0415
+    from content.recipient_seal import seal_to  # noqa: PLC0415
 
     from content.machinerequestpackets import seal_context  # noqa: PLC0415
     from .tools import invites as inv  # noqa: PLC0415
@@ -273,7 +276,9 @@ def asker_sealer(ctx: Any, *, verify: Callable[[str, bytes, str], bool]) -> Call
             enc_key = deliverable_enc_key(principal, asker, verify=verify) if principal else None
             if not enc_key:
                 return None
-            return seal_key_to(payload, bytes.fromhex(enc_key), context=seal_context(uuid)).hex()
+            sealed, _scheme = seal_to(payload, principal, context=seal_context(uuid),
+                                      what=f"the machine-requests answer {uuid}")
+            return sealed.hex()
         except Exception:  # noqa: BLE001 — undelivered, never a traceback carrying the rows
             return None
     return seal

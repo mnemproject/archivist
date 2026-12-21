@@ -80,14 +80,53 @@ def intake_token(data: Path) -> str:
 
 def custodian_recovery_public(m: Manifest) -> str:
     """The key escrow's recovery PUBLIC key (hex), derived here from the custodian's stored seat, so the toolbox
-    gets the public key and never the words. The stored seat must be this archive's custodian."""
+    gets the public key and never the words. The stored seat must be this archive's custodian. For a custodian
+    founded post-quantum native it is the X25519 half of its PQ seed's hybrid key (the key its v2 home grant is
+    keyed by; `custodian_recovery_hybrid_public` is the whole hybrid key)."""
     from substrateinterface import Keypair
 
     from content.escrow import recovery_public_from_seed, seed_of
     kp = Keypair.create_from_mnemonic(custodian_mnemonic(m), ss58_format=42)
     if kp.ss58_address != founding_record(m.data).get("custodian_addr"):
         raise LaunchError("the stored custodian seat is not this archive's custodian")
+    hybrid = custodian_recovery_hybrid_public(m)
+    if hybrid:
+        return hybrid[:64]
     return recovery_public_from_seed(seed_of(kp)).hex()
+
+
+def custodian_pq_words(m: Manifest) -> str:
+    """The PQ words of a custodian founded post-quantum native (its vault seat's `keys/pq-words.json`), else "".
+    Refuses a post-quantum founding whose seat holds no PQ words: its escrow must never fall back to v1."""
+    from content import operator_vault as ov
+    rec = founding_record(m.data)
+    if not rec.get("pq_native_since"):
+        return ""
+    ident, root = rec.get("vault_identity"), rec.get("operator_vault")
+    try:
+        held = ov.read_pq_words(root, m.deployment, ident) if ident and root else None
+    except (ov.VaultError, OSError, ValueError) as e:
+        raise LaunchError(f"cannot read the custodian's PQ words in the operator vault ({type(e).__name__})") from None
+    words = " ".join(str((held or {}).get("pq_mnemonic") or "").split())
+    if not words:
+        raise LaunchError("this archive's custodian is post-quantum native, but its vault seat holds no PQ words; "
+                          "run: arann begin <dep> --existing (it re-derives them from the root words)")
+    return words
+
+
+def custodian_pq_native_since(m: Manifest) -> str:
+    """The custodian's born-native marker (`pq_native_since` in founding.json), or "" for an older founding."""
+    return str(founding_record(m.data).get("pq_native_since") or "")
+
+
+def custodian_recovery_hybrid_public(m: Manifest) -> str:
+    """The escrow's recovery HYBRID public key (1600 bytes, hex) of a post-quantum native custodian, from its PQ
+    words, else "" (no hybrid key: an older founding keeps its v1 recovery key)."""
+    words = custodian_pq_words(m)
+    if not words:
+        return ""
+    from content.escrow import recovery_hybrid_public_from_pq_seed
+    return recovery_hybrid_public_from_pq_seed(words).hex()
 
 
 def toolbox_token(data: Path) -> str:
@@ -179,6 +218,12 @@ def _secret(m: Manifest, name: str) -> str:
         return toolbox_token(m.data)
     if name == "custodian-recovery-public":
         return custodian_recovery_public(m)
+    if name == "custodian-recovery-hybrid-public":
+        return custodian_recovery_hybrid_public(m)
+    if name == "custodian-pq-words":
+        return custodian_pq_words(m)
+    if name == "custodian-pq-native-since":
+        return custodian_pq_native_since(m)
     from .secretstore import FileStore, SecretError
     try:
         return FileStore(m.data).get(name)

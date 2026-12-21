@@ -140,3 +140,40 @@ def test_the_done_message_is_these_exact_bytes():
                    b'"command_id":"f167e407-e5de-5fbf-912a-c69618e12346","dropped":2,"outcome":"done",'
                    b'"target":"' + GOLDEN_TARGET.encode() + b'"}')
     assert hashlib.sha256(msg).hexdigest() == "4a2713223753ac2ef25e67db59a74584858539a83e85a0ae905247baa6b93c5f"
+
+
+# ---- N3b: the command is sealed to the target's RECORD (v2 to a PQ-native target, never v1) --------------------
+
+def test_the_envelope_is_v2_to_a_pq_native_target_and_opens_from_its_pq_seed():
+    from _pq_recipients import pq_recipient
+    from content.keywrap import WRAP_SCHEME_V2
+    record, bundle = pq_recipient()
+    c = _cmd()
+    leaf = kc.envelope(c, record)
+    assert leaf["scheme"] == WRAP_SCHEME_V2
+    assert kc.open_envelope(leaf, bundle) == c
+    with pytest.raises(KeyUnwrapError):                      # the recorded scheme is the authority
+        kc.open_envelope({k: v for k, v in leaf.items() if k != "scheme"}, bundle)
+
+
+def test_a_v1_target_record_keeps_the_v1_shape():
+    from _pq_recipients import v1_recipient
+    record, priv = v1_recipient()
+    leaf = kc.envelope(_cmd(), record)
+    assert "scheme" not in leaf and kc.open_envelope(leaf, priv)["seq"] == 1
+
+
+def test_a_pq_native_target_is_never_sealed_v1(monkeypatch):
+    from _pq_recipients import no_mlkem, pq_recipient
+    from content.keydelivery import KeyDeliveryError
+    record, _ = pq_recipient()
+    with pytest.raises(KeyDeliveryError, match="never sealed v1"):
+        kc.envelope(_cmd(), record, hybrid=False)
+    no_mlkem(monkeypatch)
+    with pytest.raises(KeyDeliveryError):
+        kc.envelope(_cmd(), record)
+
+
+def test_the_cleanup_type_carries_the_scheme():
+    assert kc.KEY_CLEANUP_TYPE_DOC["$version"] == "1.1.0"
+    assert "scheme" in kc.KEY_CLEANUP_TYPE_DOC["schema"]["properties"]

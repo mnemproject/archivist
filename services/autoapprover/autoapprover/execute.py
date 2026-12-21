@@ -347,7 +347,8 @@ class Executor:
                  balance_of: Optional[Callable[[str], int]] = None,
                  clock: Optional[Callable[[], Any]] = None,
                  top_up_ledger: Any = None, top_up_floor: Optional[int] = None,
-                 request_book: Any = None, machine_invite_minter: Optional[Callable[..., dict]] = None) -> None:
+                 request_book: Any = None, machine_invite_minter: Optional[Callable[..., dict]] = None,
+                 seat_channel: Optional[int] = None) -> None:
         self._submitter = submitter
         self._granter = granter
         self._state = state
@@ -398,6 +399,9 @@ class Executor:
         # the machine-invite narrow rules: `mint_link(deployment=, ttl_seconds=)`, the intake's door (the custodian's
         # capability). Unwired → `invite_machine` / `invite_actant` route even with the flag on.
         self._machine_invite_minter = machine_invite_minter
+        # the custodian's ch1 (AUTOAPPROVER_SEAT_REGISTRY), printed in every seal_task's note as the real
+        # `--seat-channel`, so the human sealing by hand never types a channel number. None → the CLI's default.
+        self._seat_channel = seat_channel
 
     def execute(self, request: dict, *, at: str, top_up: Optional[dict] = None) -> ExecResult:
         kind = request.get("kind")
@@ -927,7 +931,8 @@ class Executor:
         # in_progress: on-chain grant done, key seal deferred — queue the human seal exactly like the old
         # _queue_seal did (identical build_seal_task shape), from the tool's `seal` descriptor.
         task = build_seal_task(request, book_uuid=book_uuid, tier="writer", grant_block=None,
-                               key_custody_ref=result.get("custody_ref"), at=at)
+                               key_custody_ref=result.get("custody_ref"), at=at,
+                               seat_channel=self._seat_channel)
         self._state.append_seal_task(task)
         return ExecResult(ExecStatus.IN_PROGRESS, result["reason"], book_uuid=book_uuid, seal_task=task,
                           result=window)
@@ -1109,7 +1114,7 @@ class Executor:
                                       f"stream capability minted (ttl={ttl}s) + sealed to verified principal "
                                       f"{requester} for {book_uuid}",
                                       book_uuid=book_uuid, result=result_window)
-                deferred = "no verified enc_key on file"
+                deferred = "no verified enc_key on file, or a post-quantum recipient not sealable v2"
             except Exception as e:  # noqa: BLE001 — best-effort auto; fall back to the human seal path
                 deferred = f"delivery errored ({type(e).__name__})"
         else:
@@ -1119,7 +1124,8 @@ class Executor:
         # leave the request in_progress — mirroring the book-grant defer path. The seal_task carries no
         # token bytes (build_seal_task never does); the human re-mints/seals out of band.
         task = build_seal_task(request, book_uuid=book_uuid, tier="stream_capability",
-                               grant_block=None, key_custody_ref=None, at=at)
+                               grant_block=None, key_custody_ref=None, at=at,
+                               seat_channel=self._seat_channel)
         self._state.append_seal_task(task)
         return ExecResult(ExecStatus.IN_PROGRESS,
                           f"stream capability minted (ttl={ttl}s); sealed delivery deferred ({deferred}) — "
@@ -1168,7 +1174,7 @@ class Executor:
                     return ExecResult(ExecStatus.DELIVERED,
                                       f"{what}; key auto-delivered to verified principal {requester}",
                                       block_hash=grant_block, book_uuid=book_uuid)
-                deferred = "no verified enc_key on file"
+                deferred = "no verified enc_key on file, or a post-quantum recipient not sealable v2"
             except Exception as e:  # noqa: BLE001 — best-effort auto; always fall back to the human seal
                 deferred = f"delivery errored ({type(e).__name__})"
         else:
@@ -1183,7 +1189,8 @@ class Executor:
         # THE SEAL IS NEVER AUTOMATED. File a seal_task for a human to complete via
         # ops/seal-content-key.py; the request stays in_progress (not done) until they do.
         task = build_seal_task(request, book_uuid=book_uuid, tier=tier, grant_block=grant_block,
-                               key_custody_ref=custody_ref, at=at)
+                               key_custody_ref=custody_ref, at=at,
+                               seat_channel=self._seat_channel)
         self._state.append_seal_task(task)
         return ExecResult(ExecStatus.IN_PROGRESS, reason, block_hash=grant_block,
                           book_uuid=book_uuid, seal_task=task)

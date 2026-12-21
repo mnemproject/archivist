@@ -312,6 +312,9 @@ spec:
         MNEM_INVENTORY_CHANNEL: "{founding:books.custodian.inv_cid}"
         # the escrow's recovery PUBLIC key, derived by arann from the stored seat at launch: no word here
         TOOLBOX_RECOVERY_PUBLIC: "{secret:custodian-recovery-public}"
+        # a post-quantum native custodian's whole hybrid recovery key (empty for an older founding): the home grant
+        # is then v2 (build plan N3b)
+        TOOLBOX_RECOVERY_HYBRID_PUBLIC: "{secret:custodian-recovery-hybrid-public}"
         # admissions (L3): the archive's own intake, and what Packet 2 tells a joiner about this archive
         TOOLBOX_DEPLOYMENT: "{deployment}"
         TOOLBOX_GENESIS: "{founding:genesis}"
@@ -398,6 +401,10 @@ spec:
           - "{port:8070}"
       env:
         MNEM_OPERATOR_MNEMONIC: "{secret:custodian-mnemonic}"
+        # build plan N3b: a post-quantum native custodian's PQ words and born-native marker (both empty for an older
+        # founding), so the processor's escrow is EscrowConfig.from_pq_seed (content.custodian_escrow_from_env)
+        MNEM_OPERATOR_PQ_WORDS: "{secret:custodian-pq-words}"
+        MNEM_OPERATOR_PQ_NATIVE_SINCE: "{secret:custodian-pq-native-since}"
         AUTOAPPROVER_REQUEST_CHANNEL: "{founding:books.custodian.req_cid}"
         AUTOAPPROVER_REQUEST_BOOK_UUID: "{founding:books.custodian.req_book_uuid}"
         AUTOAPPROVER_CUSTODY_CHANNEL: "{founding:books.custodian.inv_cid}"

@@ -75,9 +75,10 @@ def _verifier() -> Any:
 
 
 def _cleanup_deliverer(ctx: Any) -> Deliverer:
-    """`deliver(cmd) -> bool`: seal `cmd` to the target's VERIFIED enc_key and file it PUBLIC into the target's own
-    principal book, then anchor. False (nothing filed) when there is no principal book, no verified enc_key, or the
-    write fails. A seam: tests swap it."""
+    """`deliver(cmd) -> bool`: seal `cmd` to the target's VERIFIED principal record (v2 to its PQ-seed hybrid key,
+    never v1 when it carries one) and file it PUBLIC into the target's own principal book, then anchor. False
+    (nothing filed) when there is no principal book, no verified enc_key, a refused seal, or the write fails. A
+    seam: tests swap it."""
     from bootstrap.correspondence_delivery import _open_principal_book  # noqa: PLC0415
     from content import key_cleanup as kc  # noqa: PLC0415
     from content.keydelivery import deliverable_enc_key  # noqa: PLC0415
@@ -93,7 +94,7 @@ def _cleanup_deliverer(ctx: Any) -> Deliverer:
             enc = deliverable_enc_key(principal, cmd["target"], verify=verify)
             if not enc:
                 return False
-            leaf = kc.envelope(cmd, bytes.fromhex(enc))
+            leaf = kc.envelope(cmd, principal)   # the verified record: v2 to a PQ-native target, never v1
             book.define_type(kc.KEY_CLEANUP_TYPE_DOC, signer=ctx.signer)
             book.file_record(leaf, kc.command_path(cmd["issued_at"], cmd["command_id"]), signer=ctx.signer,
                              ytype=kc.KEY_CLEANUP_YTYPE, public=True)

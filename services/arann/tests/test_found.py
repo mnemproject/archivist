@@ -8,6 +8,7 @@ from arann import cli, found
 from arann.found import child_phrase
 
 DEV = "bottom drive obey lake curtain smoke basket hold race lonely fit walk"
+ROOT24 = " ".join(["abandon"] * 23 + ["art"])    # a public BIP-39 test vector: a founding needs a 24-word root (PD6a)
 
 
 def test_child_phrases_are_valid_deterministic_and_distinct():
@@ -171,7 +172,7 @@ def test_a_synced_vault_is_refused_before_anything_on_chain(tmp_path, monkeypatc
     monkeypatch.setenv("STORAGE_EMULATOR_HOST", "http://127.0.0.1:4443")
     synced = os.path.expanduser("~/Desktop/arann-test-vault-never-created")
     with pytest.raises(found.FoundError, match="cloud-synced"):
-        found.found(deployment="home", data=tmp_path, rpc_ws="ws://127.0.0.1:9944", genesis="0xabc", phrase=DEV,
+        found.found(deployment="home", data=tmp_path, rpc_ws="ws://127.0.0.1:9944", genesis="0xabc", phrase=ROOT24,
                     operator_vault=synced)
     assert not os.path.exists(synced)
 

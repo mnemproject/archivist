@@ -1010,6 +1010,28 @@ def mask_email(email: str) -> str:
     return f"{name[:1]}***@{host}"
 
 
+def cloud_console_login_card(dep: str) -> str:
+    """The logins of a console on the person's own Google Cloud project (docs/cloud-console-owner-design.md): what the
+    guided `arann cloud-console` step does, in the same plain words it prints, and the one line that starts it. The step
+    runs in the person's own terminal because it asks for their password there and shows the authenticator key once."""
+    d = e(dep)
+    cmd = lambda a: f'<code>arann cloud-console {a} {d} --email you@example.org</code>'  # noqa: E731
+    return (
+        '<div class="console-card"><h3>Console login</h3>'
+        '<p class="opt">Nobody can sign up to this console; you make the logins here. The guided step shows this sheet '
+        'again, asks for your yes, and does the rest (it finds or fetches a Python itself).</p>'
+        '<ul class="sheet">'
+        '<li><b>What it does:</b> makes one login for this archive\'s custodian console, or resets its password or authenticator.</li>'
+        '<li><b>Access it uses:</b> your own Google login on this computer. It writes one account record in this '
+        'archive\'s project and reads the password pepper. Nothing else.</li>'
+        '<li><b>What the login can do:</b> sign in, and act through custodian-session, which can sign on the chain for this archive.</li>'
+        '<li><b>Isolation:</b> every archive has its own Google project, accounts, secrets and database.</li>'
+        '<li><b>Risks:</b> your password and authenticator are the keys; recovery codes are shown once; the Google login '
+        'file lets programs on this computer use your cloud access until revoked (the step offers to revoke it at the end).</li></ul>'
+        f'<p>In your terminal: first owner {cmd("create-owner")}<br>forgot the password {cmd("reset-password")}'
+        f'<br>lost the phone {cmd("reset-2fa")}</p></div>')
+
+
 def local_console_card(dep: str, info: Optional[dict], *, csrf: str = "") -> str:
     """The Overview's card for the custodian console that runs on this machine (S4d, plan §2.6): its state, the way
     in, its owners and "Show my console password". `info` is {"card": arann's view, "state": ...}."""
@@ -1102,7 +1124,7 @@ def home_page(rows: list[dict], *, available: bool, consoles: dict, csrf: str = 
         ok = all(x["running"] and x["healthy"] for x in local) if local else placed
         console = consoles.get(dep)
         go = (f'<p><a class="button" href="{e(console)}" target="_blank" rel="noopener">Open the custodian console ↗</a></p>'
-              if console else
+              + cloud_console_login_card(dep) if console else
               ('<p class="opt">The custodian console is paused with the cloud side: App Engine is switched off on '
                'purpose, and Start brings it back.</p>' if g.get("paused") else
               ('<p class="opt">No custodian console answers for this archive yet: the <code>mnem-selfhost</code> skill '

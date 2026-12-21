@@ -38,10 +38,16 @@ _log = logging.getLogger(__name__)
 
 #: Runtime switch for mnem-core 0.21.0's v2-by-default grants (docs/design/mnem-core-0-21-deploy-order.md, Rollback).
 #: Unset, empty, 1/true/yes/on: hybrid (the default). 0/false/no/off: `deliver_key(hybrid=False)`, so NEW grants are
-#: sealed v1. A value that is none of these is treated as ON (the default) and logged: a typo must not turn the
-#: post-quantum default off silently, and must not stop deliveries either. Read at every delivery, so a restart of
-#: the writer with the variable changed is the whole rollback. It does not re-wrap grants already written, but a
-#: re-delivery to the SAME recipient while it is off rewrites that recipient's grant as v1.
+#: sealed v1 to a recipient WITHOUT a PQ-seed encryption entry. A value that is none of these is treated as ON (the
+#: default) and logged: a typo must not turn the post-quantum default off silently, and must not stop deliveries
+#: either. Read at every delivery, so a restart of the writer with the variable changed is the whole rollback. It
+#: does not re-wrap grants already written, but a re-delivery to the SAME recipient while it is off rewrites that
+#: recipient's grant as v1.
+#: FAIL CLOSED (design PD1, build plan N2; mnem-core 0.24 `deliver_key`): the switch never applies to a recipient whose
+#: principal carries a PQ-seed entry (`keydelivery.carries_pq_seed_entry`). For such a recipient, with the switch off
+#: (or when no single PQ-seed key qualifies, or the v2 seal fails) core raises `KeyDeliveryError` and nothing is
+#: written; `try_deliver` returns False, the delivery DEFERS to the human seal queue exactly as for an unverified
+#: principal, and its grant is never rewritten as v1.
 HYBRID_ENV = "MNEM_KEY_DELIVERY_HYBRID"
 
 
@@ -251,7 +257,7 @@ class KeyDeliverer:
         return None if unreadable else False
 
     def try_deliver(self, book_uuid: str, requester_address: str) -> bool:
-        from content.keydelivery import deliver_key
+        from content.keydelivery import KeyDeliveryError, deliver_key
         from content.keygrants import KEYGRANTS_TYPE_DOC
 
         if self._is_escrow_home(book_uuid, requester_address):
@@ -273,9 +279,15 @@ class KeyDeliverer:
         # the key unreadable).
         path = self._leaf_path(book_uuid, requester_address)
         existing = self._existing_grants(book, book_uuid)
-        grants = deliver_key(book_uuid, self._stack.key_for(book_uuid), principal,
-                             requester_address, verify=self._verify, grants_yobj=existing,
-                             hybrid=hybrid_delivery_enabled())
+        try:
+            grants = deliver_key(book_uuid, self._stack.key_for(book_uuid), principal,
+                                 requester_address, verify=self._verify, grants_yobj=existing,
+                                 hybrid=hybrid_delivery_enabled())
+        except KeyDeliveryError as exc:
+            # FAIL CLOSED (design PD1): a PQ-seed recipient that cannot be sealed v2 is DEFERRED, never sealed v1;
+            # nothing was written. The reason names no key.
+            _log.warning("deferring book %s's key to %s: %s", book_uuid, requester_address, exc)
+            return False
 
         # PUBLIC leaf: the grants payload is ALREADY per-recipient sealed to the requester's enc_key, so the
         # outer book-key seal is pure harm — it would lock out the very guest we're delivering to (a guest

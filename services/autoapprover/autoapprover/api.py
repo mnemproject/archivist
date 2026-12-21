@@ -349,11 +349,13 @@ def live_app(intelligence_endpoint: Optional[str] = None,
     index_pusher = pusher_from_env(chain_sign=lambda m: signer.sign(m).hex(), address=configurator_addr)
     if keyring_path:
         from content.keyring import KeyRing
-        from content.escrow import EscrowConfig
+        from content.custodian_escrow import custodian_escrow_from_env
         # K2: the loop MINTS per-book keys (create_book / join_project) — escrow each under the custodian's
-        # principal-book key, on chain, as it is minted. The signer is the custodian, built from its words.
+        # principal-book key, on chain, as it is minted. The signer is the custodian, built from its words; the
+        # home grant goes v2 to its PQ seed when it was born post-quantum native (MNEM_OPERATOR_PQ_NATIVE_SINCE +
+        # MNEM_OPERATOR_PQ_WORDS[_FILE]), else v1 to its words as before [transition: PQ4] (build plan N2).
         stack = build_stack(cfg, chain_client=si, keyring=KeyRing.load(keyring_path),
-                            index_pusher=index_pusher, escrow=EscrowConfig.from_signer(signer))
+                            index_pusher=index_pusher, escrow=custodian_escrow_from_env(signer))
     else:
         key = bytes.fromhex(os.environ["MNEM_CONTENT_KEY_HEX"]) if os.environ.get("MNEM_CONTENT_KEY_HEX") \
             else generate_key()
@@ -531,7 +533,9 @@ def live_app(intelligence_endpoint: Optional[str] = None,
                         top_up_floor=_plancks_env("AUTOAPPROVER_TOP_UP_FLOOR"),
                         # self-published profiles: the toolbox's update_whoami settles the leaf through THIS book
                         # (the loop's one writer); the directory is AUTOAPPROVER_PLACEMENT_DEPLOYMENT's
-                        request_book=request_book)
+                        request_book=request_book,
+                        # the real ch1 for the seal-task note (`--seat-channel`), never a placeholder
+                        seat_channel=(seat_registry or {}).get("custodian_principal_channel"))
     # ---- the ADDRESS-KIND lane (docs/directory.md; off unless the intake and a people directory are configured) ----
     address_kind_lane = None
     if os.environ.get("INTAKE_URL") and os.environ.get("INTAKE_CUSTODIAN_TOKEN") and os.environ.get(

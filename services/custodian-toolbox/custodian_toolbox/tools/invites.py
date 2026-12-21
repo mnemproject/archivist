@@ -768,6 +768,7 @@ def _book_signer(ctx: Any, mb: Any, channel_id: int) -> Any:
 
 def apply_invite_grants(ctx: Any, *, invite: dict, joiner: str, custodian: str, enc_key: str,
                         principal_book: str, principal_channel: int, principal_key: Any, now: str,
+                        recipient: Optional[dict] = None,
                         deployment: Optional[dict] = None, inventory_book_uuid: Optional[str] = None,
                         inventory_channel: Any = None, confirmation: Any = None, verify: Any = None,
                         headless_actant: bool = False, listener_only: bool = False) -> dict:
@@ -785,6 +786,9 @@ def apply_invite_grants(ctx: Any, *, invite: dict, joiner: str, custodian: str, 
     `listener_only` is the narrow listener rule's seat (§10 row G, `seat_records.listener_only_refusal`): every
     namespace is seated at LISTENER whatever the invite names, and anything else the invite grants (a project, a book)
     is `failed`, never applied; it never goes with `headless_actant`.
+    `recipient` is the joiner's VERIFIED record (the seat's principal from Packet 1): every key is sealed by it (build
+    plan N3b, `onboarding.seal_book_key_entry`), v2 to a PQ-native joiner and never v1 (a refusal is a `failed` row).
+    Without it the keys are sealed v1 to `enc_key` [transition].
     NEVER raises — a grant that fails is reported, and the seat stands."""
     from content import invites as iv  # noqa: PLC0415
 
@@ -812,7 +816,7 @@ def apply_invite_grants(ctx: Any, *, invite: dict, joiner: str, custodian: str, 
             return why
         try:
             keyring.append(seal_book_key_entry(book_uuid, channel, enc_key, keys.key_for(book_uuid),
-                                               book_label=label))
+                                               book_label=label, recipient=recipient))
             sealed.add(book_uuid)
             return None
         except Exception as exc:  # noqa: BLE001

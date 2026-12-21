@@ -19,6 +19,9 @@ Generic for any Metarium solochain; one chain's values are shown as the worked e
 - **Confirm the live `Sudo::key` is a plain account, not a multisig.** A single seed can sign
   `sudo.sudo` only if sudo is a plain account; if it's a `pallet-multisig` account (this runtime ships
   multisig at pallet index 12), the submit is a k-of-n `as_multi` flow, not one seed. Query it first.
+- **You know the chain's DATA book** (its channel and uuid) and can write to it. Every chain-specific
+  file of this upgrade is filed there before enactment (step 3a); `ops/chain-set-code.py` refuses to sign
+  until it is. A chain with no data book yet is the only exception (its very first runtime).
 - **Pre-flight:** at least one **fully-synced** archive/RPC node + a healthy validator are up, and you
   do this in a **low-traffic window** so a stall is observable and recoverable. Have the rollback plan
   (step 8) in hand *before* you submit.
@@ -82,6 +85,38 @@ integrity — build from a clean checkout at the merged commit, and ideally have
 the same hash. *(spec-101 build: commit `27d45b1` on `chore/runtime-v101`, blake2-256
 `0x809e47fa…425f76126c`, 660 KB. spec-102: commit `61bd48b` on `chore/runtime-v102`, blake2-256 `0xcdb103633dbdfae287bfcc979d299a8f1969fdf4ef3775ef763b9ecbb11b461f`, 681 KB — the C1/C2 mnem-archivist lookup upgrade [BookUuidToChannel/ChannelBookUuid + channel_book_uuid_set; the ChannelMembership reverse-index double map + a migrate_to_v4 backfill], devnet-rehearsed, applied live in block `0x4acfb635…`, finalized healthy.)*
 
+## 3a. File the runtime in the chain's DATA book — BEFORE `set_code` (hard rule)
+**Every chain-specific file goes into that chain's own DATA book before a runtime is enacted.** The build
+VM is torn down, branches move and scratch directories are cleaned; the data book is the one place the
+chain's runtime can be rebuilt and audited from. A runtime enacted with nothing filed leaves the book's
+manifest at the old spec and the enacted Wasm stored nowhere. So, after the rehearsal (step 4a) and before
+step 5, push to the chain's data book, in one push:
+
+| Path in the data book | What |
+|---|---|
+| `/runtime/manifest.toml` | the Metarium chain manifest this runtime was built from; `spec_version = <N>`; its header comment names the Metarium commit |
+| `/runtime/upgrades/<YYYY-MM-DD>-spec-<N>.compact.compressed.wasm` | the exact compressed Wasm you will enact (its blake2-256 is the `:code` hash from step 3) |
+| `/runtime/upgrades/<YYYY-MM-DD>-spec-<N>.md` | the pre-upgrade record, with the SAME date stem as the Wasm: build commit, manifest, the blake2-256 code hash written as `0x` + 64 hex, size, change class, rehearsal result |
+
+Filing through the Reading Room is fine: each file becomes a document record at `<path>.yobj` that names
+its sealed content, and the check reads that content (never the record JSON). A raw leaf at the path works
+too.
+
+Check it with `ops/chain-runtime-filed.py --book <uuid> --channel <n> --chain <spec_name> <N> <blake2>`
+(it reads through the operator vault and writes nothing). `ops/chain-set-code.py` runs the same check
+(`--data-book <channel> --data-book-uuid <uuid>`) after its Wasm-hash and spec checks and, after dialling
+the chain, refuses unless the data book's host chain has the same genesis as the chain being upgraded,
+all before the sudo key is read. It refuses, naming what is missing, when the manifest is not at spec `<N>`
+or names another `spec_name`, the Wasm is absent or has a different blake2-256, or the record beside it
+(same date stem) is absent or does not name the code hash. `--no-data-book-check` skips it, with a warning,
+and is only for the very first runtime of a chain that has no data book yet; file the same files once the
+book exists.
+
+**After enactment (step 6)**, append to the same `.md` and push: the enactment block (number + hash), the
+on-chain `:code` blake2-256 read back from the chain and that it equals the filed Wasm's, and the
+post-upgrade read-back (`specVersion`, finality advancing). Any other upgrade path (a node-side script, a
+browser submit) follows the same rule: file first, enact second, append the read-back third.
+
 ## 4. Safety gate (before touching production)
 - **Additive** change → low risk: confirm no existing storage layout changed and there's no new
   migration. A pre-existing migration that guards on a storage version (e.g. metarium `migrate_to_v3`,
@@ -126,6 +161,12 @@ passed with mode:1 Ledger-style signing.)*
 
 ## 5. Submit `system.setCode` as sudo
 The call is `sudo.sudo(system.setCode(0x<wasm-bytes>))`, signed by the sudo account.
+- **First, the data-book check (step 3a), whichever surface you then use:** run
+  `ops/chain-runtime-filed.py --book <uuid> --channel <n> --chain <spec_name> <N> <blake2>` and get
+  "all present". Do not submit without it.
+- **Recommended surface: `ops/chain-set-code.py`** (`--data-book <channel> --data-book-uuid <uuid>`). It
+  repeats that check, refuses a data book that lives on another chain (genesis compare), checks the Wasm's
+  hash and embedded spec, matches the secret against the live `Sudo::key`, and asks once before signing.
 - **Prefer `system.setCode`** (runs the version/compat checks) over `setCodeWithoutChecks`.
 - **The weight is fine — don't reach for `sudoUncheckedWeight`.** `setCode` is an `Operational` call
   with a declared weight (~0.16 s ref-time) well under the Operational per-extrinsic limit, and
@@ -135,7 +176,7 @@ The call is `sudo.sudo(system.setCode(0x<wasm-bytes>))`, signed by the sudo acco
   transcript (prime directive #4 / `rpc-playground.md`). If `Sudo::key` is a multisig (step 0), this is
   a co-signed `as_multi` over the same `sudo.sudo(setCode)` call, not a single-seed submit.
 - Two surfaces:
-  - **Polkadot-JS Apps** (recommended for the human-in-the-loop submit): `#/sudo` → `system.setCode`,
+  - **Polkadot-JS Apps** (only after the data-book check above; it runs no check of its own): `#/sudo` → `system.setCode`,
     toggle the `code` arg to *file upload*, upload the `.compact.compressed.wasm`, submit with the
     sudo account (added locally from its JSON/seed in the browser).
   - **Signing script** (`@polkadot/api` or substrate-interface): read the sudo seed from the secrets

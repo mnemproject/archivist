@@ -315,3 +315,21 @@ def test_a_MULTI_LEAF_drain_counts_the_commits_own_rows_and_claims_no_category(t
     assert "requests:" not in title, f"a batch of plain writes titled as requests: {title!r}"
     assert str(len(rows)) in title, (
         f"the subject's count does not match the {len(rows)} rows the commit carries: {title!r}")
+
+
+def test_documents_attest_a_superseded_mail_typedef_once(tmp_path):
+    """mnem-core 0.25 `mail_filer` reports `typedef: {path, kuri, change}` when a mail 1.2.0 leaf superseded the
+    mailbox's older `mail` type doc. That type leaf rides the batch's ONE anchor, so the commit's `documents[]`
+    attests it beside the mail leaf (with the filer's `change`), once per path however many mails upgraded it."""
+    ingest = _load_ops_ingest()
+    k1, k2 = "blake3://" + "a" * 64, "blake3://" + "b" * 64
+    td = {"path": "/ytypes/mail/v1/type.yobj", "kuri": k2, "change": "modified"}
+    records = [{"status": "done", "path": "/mail/2026-12/18/u1.yobj", "kuri": k1, "typedef": td},
+               {"status": "done", "path": "/mail/2026-12/18/u2.yobj", "kuri": k1, "typedef": dict(td)},
+               {"status": "failed", "path": "/mail/2026-12/18/u3.yobj", "typedef": {"path": "/other"}},
+               {"status": "done", "path": "/notes/a.txt"}]
+    docs = ingest._documents_from(records)
+    assert docs == [{"path": "/mail/2026-12/18/u1.yobj", "change": "added", "kuri": k1},
+                    {"path": td["path"], "change": "modified", "kuri": k2},
+                    {"path": "/mail/2026-12/18/u2.yobj", "change": "added", "kuri": k1},
+                    {"path": "/notes/a.txt", "change": "added"}]

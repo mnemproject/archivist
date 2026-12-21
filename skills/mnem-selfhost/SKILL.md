@@ -134,15 +134,18 @@ and a chain runtime are not moved by an upgrade.
       export folder.
    5. `arann doctor <dep> --target gcp --project <project> --console` (you may): the console's services, its private
       session, closed signup, the armed key secret.
-6. **The first login — theirs.** The plan's last lines print the exact `python -m auth_service.admin create-user <email>
-   --password-stdin` command and the environment it needs. They run it, scan the authenticator key into Google
-   Authenticator (or any TOTP app), and sign in at the console's App Engine URL with email, password and the six digits.
-   A lost phone is `reset-2fa` (theirs: it prints the new authenticator key). A forgotten password you MAY reset for them,
-   only when they ask for it in this chat, ONLY with `--to-clipboard` (mnem-cloud #462; "Hard rules"): `python -m auth_service.admin reset-password <email>
-   --to-clipboard` in the same environment as `create-user`. If that flag is refused (an older mnem-cloud), STOP and give
-   them the command to run in their own terminal: never run `reset-password` without `--to-clipboard`, because it prints
-   the new password into this chat. The new password goes to their clipboard and is never printed; never read the clipboard (`pbpaste`
-   and the like). Tell them to paste it into their password manager, then sign in with it and the six digits. There is no mail.
+6. **The first login — theirs, guided.** Do NOT hand them the venv recipe or the environment variables the deploy prints. Give
+   them one line for their OWN terminal: `arann cloud-console create-owner <dep> --email <email>` (design:
+   `docs/cloud-console-owner-design.md`). It prints a plain sheet (what it does, the access it uses: their own Google login; what
+   the login can do; isolation; risks), asks their yes, finds or fetches a Python 3.12 itself (through `uv`), asks for their
+   password with no echo (on stdin: never argv or env), shows the authenticator key and recovery codes once, and offers to
+   revoke the Google login at the end. They scan the key into Google Authenticator and sign in at the console's App Engine
+   URL with email, password and the six digits. Do not run it for them: it prints one-time secrets (it refuses when an agent's
+   marker is set). A lost phone is `arann cloud-console reset-2fa <dep> --email <email>` (theirs). A forgotten password is
+   `reset-password`: theirs to type, or you MAY run `arann cloud-console reset-password <dep> --email <email> --to-clipboard --yes`
+   only when they ask for it in this chat (the new password goes to their clipboard and is never printed; never read the
+   clipboard, `pbpaste` and the like, because nobody sees the password until they paste it, and if the clipboard is overwritten first you reset again; it also revokes every AI connection that login approved; tell them to paste it into their password manager, then sign in with it and the six
+   digits). There is no mail.
 7. **A domain (optional).** Follow `mnem-domains` with their Cloudflare token in an environment variable in their terminal.
 8. **Done when** they are signed in to the console with the second factor and it shows their archive's namespaces and
    books. Say plainly which custodian acts are proved and which are not (table). Cost, as measured on 2026-12-07: about

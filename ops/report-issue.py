@@ -29,8 +29,9 @@ HARD RULES, each pinned by tests/test_report_issue.py:
 SCRUBBED / NOT CAUGHT: see services/content/content/issue_scrub.py, the ONE scrub this tool shares with the
 Reading Room's `readingroom issue` (its docstring lists every rule, in order, and what is not caught). It also
 supplies `gh_env()`: every gh call here runs without GH_TOKEN, GITHUB_TOKEN, the enterprise tokens, GH_HOST,
-GH_REPO or GH_CONFIG_DIR, names the repo as `github.com/OWNER/NAME`, and the confirmation names the signed-in
-account (`gh api user`), so an issue is always filed by the person's own login.
+GH_REPO, or an inherited GH_CONFIG_DIR / XDG_CONFIG_HOME (GH_CONFIG_DIR is pinned to the passwd home's ~/.config/gh),
+names the repo as `github.com/OWNER/NAME`, and the confirmation names the signed-in account (`gh api user`), so an
+issue is always filed by the person's own login.
 
 Stdlib only (the shared scrub is loaded by path); runs on Python 3.9+.
 """

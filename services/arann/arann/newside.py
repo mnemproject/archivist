@@ -83,8 +83,20 @@ def adopt_record(*, data: Path, deployment: str, old: dict, genesis: str, rpc_ws
         same = all(current.get(k) == old.get(k) for k in RECORD_FIELDS) and current.get("books") == books
         if not same:
             raise NewSideError(f"{deployment} already holds the founding record of another archive")
+        # the born-native marker travels with the record: without it the move opens the escrow with the account words
+        # (which never open a v2 home grant) and a seat would be written with no PQ words. A record adopted before this
+        # was carried is upgraded in place (every other field matches); two different markers are two archives.
+        old_marker, cur_marker = old.get("pq_native_since"), current.get("pq_native_since")
+        if old_marker and not cur_marker:
+            current = {**current, "pq_native_since": old_marker}
+            places.save(current)
+        elif old_marker != cur_marker:
+            raise NewSideError(f"{deployment}'s founding record disagrees with the old side's about being born "
+                               f"post-quantum native; it is not this archive's record")
         return current
     record = {k: old.get(k) for k in RECORD_FIELDS}
+    if old.get("pq_native_since"):
+        record["pq_native_since"] = old["pq_native_since"]
     record.update({
         "deployment": deployment, "rpc": rpc_ws, "store": f"gs://{fnd.bucket_for(deployment)}",
         "books": books,
@@ -151,12 +163,15 @@ def _report(out: str) -> Optional[dict]:
 
 
 def _open_all(record: dict, cust_words: str, dest: Path, *, exports: dict, drill: Callable) -> int:
-    """Open every book key from the escrow into a NEW keyring at `dest`. Returns how many channels."""
+    """Open every book key from the escrow into a NEW keyring at `dest`. Returns how many channels.
+    For a post-quantum native custodian (`pq_native_since` in the record) `cust_words` are its PQ words and the drill
+    runs `--pq-words` (its home grant is v2, and the drill requires it)."""
+    pq_args = (["--pq-words", "--custodian", record["custodian_addr"]] if record.get("pq_native_since") else [])
     with fnd.exported(dict(exports)):
         fnd.require_local_object_store()        # never the real GCS bucket of that name
         try:
             code, out = drill(["--rpc", record["rpc"], "--store", record["store"].rstrip("/") + "/",
-                               "--write-keyring", str(dest)], cust_words)
+                               "--write-keyring", str(dest), *pq_args], cust_words)
         except Exception as e:  # noqa: BLE001 — a network or store failure: say what kind, never more
             raise NewSideError(f"the recovery drill failed ({type(e).__name__}); is the new node up and the "
                                f"content here?") from None
@@ -233,7 +248,11 @@ def rekey(*, data: Path, exports: dict, phrase: str, node: int, validators: list
     say(f"  keystore: validator node {node}")
     ks = joinnode.write_keystore(Path(data) / "chain", phrase=phrase, node=node, validators=validators)
     say("  keyring: opening every book key from its escrow on chain")
-    kr = rebuild_keyring(record, cust_words, exports=exports, drill=drill)
+    # the escrow opens with the PQ words for a post-quantum native custodian (build plan N3b), else the account words
+    # only the FIRST PQ seed comes from the root: refused when the seat (if this machine has it) holds a rotated one
+    pq_words = (fnd.first_pq_seed(record, phrase, vault_root=record.get("operator_vault"))
+                if record.get("pq_native_since") else None)
+    kr = rebuild_keyring(record, pq_words or cust_words, exports=exports, drill=drill)
     vault_root = fnd.preflight_vault(record.get("operator_vault"))
     if not fnd.seat_complete(Path(data)):
         say("  vault seat: the custodian, merged into what the vault already holds")
@@ -241,7 +260,7 @@ def rekey(*, data: Path, exports: dict, phrase: str, node: int, validators: list
             record["keyring_locations"] = [record["keyring"]]
             places.save(record)
         fnd.finish_vault(places, record, cust_words=cust_words, cust_kp=cust_kp, vault_root=vault_root,
-                         tick_url=tick_url, merge=True)
+                         tick_url=tick_url, merge=True, pq_words=pq_words)
     record = places.record()
     homes = _sync_vault_keyrings(record, record["vault_identity"], vault_root)
     locations = [record["keyring"]] + [h for h in homes if h != record["keyring"]]

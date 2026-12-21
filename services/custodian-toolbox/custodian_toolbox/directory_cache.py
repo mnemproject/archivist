@@ -2,7 +2,7 @@
 
 WHY. Every directory read used to open the book from nothing: load the tree (one store read per folder node),
 then walk it again for each `list_records` and resolve each record's path through the store once more. On a live
-tenant that is thousands of object-store reads per call, and `list_actant_machines` opened the whole book again
+tenant that is thousands of object-store reads per call, and `list_person_machines` opened the whole book again
 for every person. This module keeps the part that costs, the loaded book, for as long as the chain says the book
 is the same book.
 
@@ -47,7 +47,7 @@ same bytes.
 
 ONE ROOT PER CALL. Inside `pinned()`, the first open of a book reads its root and every later open of the same
 book in that call reuses the same snapshot without reading the chain again, so a tool that opens the directory
-once per person (`list_actant_machines`) reads one root, not one per person, and sees one book throughout.
+once per person (`list_person_machines`) reads one root, not one per person, and sees one book throughout.
 
 Personal data (names, emails) sits in the memo, in this process's memory only, as it does in every read's own
 book for the length of the call. Nothing here logs or returns a value."""

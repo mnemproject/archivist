@@ -43,6 +43,22 @@ def make_resolve_enc_key(*, principal_channel_of: Callable[[str], "Optional[int]
     return resolve
 
 
+def make_resolve_recipient(*, principal_channel_of: Callable[[str], "Optional[int]"],
+                           read_principal: Callable[[int], "Optional[dict]"],
+                           verify: Callable[[str, Any, str], bool]) -> Callable[[str], "Optional[dict]"]:
+    """address → `{enc_key, enc_keys[]}` from its VERIFIED principal (the same resolver as `make_resolve_enc_key`),
+    or None. `enc_keys` is what lets a member seal v2 to a post-quantum recipient (build plan N3b)."""
+    def resolve(address: str) -> "Optional[dict]":
+        p = _principal.find_principal(address, principal_channel_of=principal_channel_of,
+                                      read_principal=read_principal, verify=verify)
+        if not p or not p.get("enc_key"):
+            return None
+        # `enc_keys` is ALWAYS a list ([] for a classical member), so a client can tell "no hybrid key" from a
+        # service that does not say
+        return {"enc_key": p["enc_key"], "enc_keys": list(p["enc_keys"]) if isinstance(p.get("enc_keys"), list) else []}
+    return resolve
+
+
 def make_anchor(stack: Any, book: Any, book_uuid: str, channel_id: int, signer: Any) -> Callable[[str], bool]:
     """file-then-anchor: anchor the book's new root ONCE and confirm the live chain root advanced to it
     (`done ⟺ landed`). Returns False if the anchor did not land OR the chain root does not match the book
@@ -92,9 +108,12 @@ def build_app(stack: Any, *, book: Any, key: bytes, book_uuid: str, channel_id: 
                           is_whitelisted=mnembook.is_node_in_scribe_set, now=now)
     resolve_enc_key = make_resolve_enc_key(principal_channel_of=mnembook.principal_channel_of,
                                            read_principal=stack.inventory.read_principal, verify=verify)
+    resolve_recipient = make_resolve_recipient(principal_channel_of=mnembook.principal_channel_of,
+                                               read_principal=stack.inventory.read_principal, verify=verify)
     anchor = make_anchor(stack, book, book_uuid, channel_id, signer)
     return create_app(book, key=key, signer=signer, roster=roster, verify=verify,
-                      resolve_enc_key=resolve_enc_key, anchor=anchor, notify=notify, now=now)
+                      resolve_enc_key=resolve_enc_key, anchor=anchor, notify=notify, now=now,
+                      resolve_recipient=resolve_recipient)
 
 
 def live_app():

@@ -135,13 +135,16 @@ def _keyring_section(books: list[str], keyring: list[dict], *, enc_key: str | No
     ]
     if inventory_channel:
         lines.append(f"> ops/seal-content-key.py --book-uuid <bookUUID> --channel {inventory_channel} "
-                     f"--enc-key {ek} --key-file <the joiner's principal-book key>   # their OWN principal book")
+                     f"--enc-key {ek} --recipient-json <the joiner's Packet 1 JSON> "
+                     f"--key-file <the joiner's principal-book key>   # their OWN principal book")
     for b in (books or ["<channel>"]):
         lines.append(f"> ops/seal-content-key.py --book-uuid <bookUUID> --channel {b} "
-                     f"--enc-key {ek} --key-file <that book's key>")
+                     f"--enc-key {ek} --recipient-json <the joiner's Packet 1 JSON> "
+                     f"--key-file <that book's key>")
     if request_book:
         lines.append(f"> ops/seal-content-key.py --book-uuid <bookUUID> --channel {request_book} "
-                     f"--enc-key {ek} --key-file <YOUR request book's key>   # REQUIRED to file requests up")
+                     f"--enc-key {ek} --recipient-json <the joiner's Packet 1 JSON> "
+                     f"--key-file <YOUR request book's key>   # REQUIRED to file requests up")
     lines += ["> ```", "> then paste each JSON entry's sealed key + sha256 here, one block per book."]
     return lines
 

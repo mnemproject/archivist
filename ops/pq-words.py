@@ -8,6 +8,9 @@ with `ops/pq-bind.py`. This tool only mints and stores; the words are never prin
   ops/pq-words.py mint   --deployment <d> --identity <i>        # an operator identity in the vault:
                                                                  #   keys/pq-words.json (0600), next to join-keys.json
   ops/pq-words.py public --deployment <d> --identity <i>        # its public half (ML-DSA-87 key hash), no secret
+  ops/pq-words.py entry  --deployment <d> --identity <i>        # a BORN-NATIVE identity's PQ-seed encryption entry
+                                                                 #   (enc_key + the enc_keys[] entry), public only;
+                                                                 #   refused for an identity without the marker
   ops/pq-words.py mint-secret --secret <name>-pq-words --project <gcp-project> --for-address <ss58>
                                                                  # a cloud identity (the custodian): a NEW Secret
                                                                  #   Manager secret, written through gcloud's stdin
@@ -90,6 +93,37 @@ def cmd_public(a) -> dict:
             "minted_at": rec.get("minted_at")}
 
 
+def cmd_entry(a) -> dict:
+    """The PUBLIC encryption entry a BORN-NATIVE identity publishes (design PD1/PD2, build plan N2): its PQ-seed
+    X25519 `enc_key` and the one `enc_keys[]` entry (scheme, 1,600-byte key, PQ-seed label), derived from its PQ
+    words in process; no word, private key or seed is printed. Keyed on the born-native marker of the identity
+    record, never on whether PQ words exist: an operator identity holding PQ words for a bound signing key is not
+    born-native, its `enc_key` stays where it is until its migration (PQ2m), and this refuses it."""
+    root = ov.vault_root()
+    rec = ov.read_identity(root, a.deployment, a.identity)
+    if not rec or not rec.get("ss58"):
+        raise SystemExit(f"pq-words: no identity {a.identity!r} in deployment {a.deployment!r}")
+    if not ov.is_pq_native(rec):
+        raise SystemExit(f"pq-words: REFUSED {a.deployment}/{a.identity} was not born PQ-native (no "
+                         f"{ov.PQ_NATIVE_FIELD} marker); its encryption keys move only at its migration (PQ2m)")
+    pq = ov.read_pq_words(root, a.deployment, a.identity) or {}
+    keys = ov.read_join_keys(root, a.deployment, a.identity) or {}
+    enc_key = str(keys.get("enc_public_hex") or rec.get("enc_public_hex") or "").lower()
+    entry = None
+    try:
+        from scalecodec.utils.ss58 import ss58_decode  # noqa: PLC0415
+        from mnem_core.pq_seed import pq_seed_enc_key_entry  # noqa: PLC0415
+        entry = pq_seed_enc_key_entry(str(pq.get("pq_mnemonic") or ""), account_public=bytes.fromhex(
+            ss58_decode(rec["ss58"])), enc_key_hex=enc_key)
+    except Exception:  # noqa: BLE001 — never echo the reason, which may quote the words
+        entry = None
+    if entry is None:
+        raise SystemExit(f"pq-words: REFUSED {a.deployment}/{a.identity}'s PQ words are missing or do not give its "
+                         f"enc_key; nothing to publish")
+    return {"for_address": rec["ss58"], "enc_key": enc_key, "enc_keys": [entry],
+            "pq_native": ov.read_pq_native(root, a.deployment, a.identity)}
+
+
 def cmd_mint_secret(a, *, run=subprocess.run) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9_-]+" + re.escape(ov.PQ_WORDS_SECRET_SUFFIX) + r"(-[0-9]+)?", a.secret):
         raise SystemExit(f"pq-words: the secret name must end in {ov.PQ_WORDS_SECRET_SUFFIX!r} or "
@@ -119,7 +153,7 @@ def cmd_mint_secret(a, *, run=subprocess.run) -> dict:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="pq-words.py", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("mint", "public", "mint-next", "promote"):
+    for name in ("mint", "public", "entry", "mint-next", "promote"):
         p = sub.add_parser(name)
         p.add_argument("--deployment", required=True)
         p.add_argument("--identity", required=True)
@@ -132,7 +166,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--for-address", required=True)
     a = ap.parse_args(argv)
     try:
-        out = {"mint": cmd_mint, "public": cmd_public, "mint-next": cmd_mint_next, "promote": cmd_promote,
+        out = {"mint": cmd_mint, "public": cmd_public, "entry": cmd_entry, "mint-next": cmd_mint_next,
+               "promote": cmd_promote,
                "mint-secret": cmd_mint_secret}[a.cmd](a)
     except (ov.VaultError, pqbind.PqBindError) as e:
         print(f"pq-words: REFUSED {e}", file=sys.stderr)

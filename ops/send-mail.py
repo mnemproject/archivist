@@ -14,11 +14,11 @@ The relay hosts what it CANNOT read. It rides the same generic ingress wire a go
 
   # substrate lane
   ops/send-mail.py --index https://index…:8067 --inbox-book <uuid> --sender <your-ss58> \
-      --to <recipient-addr>:<their-x25519-pub-hex> [--to …] [--subject "hi"] --body "hello" \
+      --to <recipient-addr>:@<their-principal.json> [--to …] [--subject "hi"] --body "hello" \
       --keyfile ~/.mnem-archivist/<name>/join-keys.json [--poll 0]
   # API lane
   ops/send-mail.py --index … --inbox-book <uuid> --sender api:newsletter-bot \
-      --to <addr>:<hex> --body-file note.txt --api-key <key_id>:<secret>
+      --to <addr>:@<their-principal.json> --body-file note.txt --api-key <key_id>:<secret>
 
 POST OFFICE lane (`--post-office URL`, organization plan D3): a message to a PERSON's inbox, through the
 post office, where the recipient's inbox policy applies (deliver, hold for the custodian, or drop). The send is
@@ -28,13 +28,28 @@ operator vault (`--deployment` / `--identity`, or the machine's active identity 
 `--keyfile`; it is held in memory to sign, never printed or copied:
 
   ops/send-mail.py --post-office https://postoffice…/ --post-office-deployment <name> \
-      --to <recipient-ss58>:<their-x25519-pub-hex> --subject "hi" --body "hello" [--deployment D --identity I]
+      --to <recipient-ss58>:@<their-principal.json> --subject "hi" --body "hello" [--deployment D --identity I]
 
 The book lanes below deposit into a MAILBOX book whose own ACL (an on-chain actant seat, or a book-level API key
 the owner minted) admits the sender; they do not pass any inbox policy, and are left as they were.
 
-`--to ADDR:ENCKEYHEX` is repeatable (ADDR = recipient address; ENCKEYHEX = its X25519 public key hex,
-from that recipient's principal `enc_key`). No infra, no content key on this side — the recipient's
+`--to ADDR:@PRINCIPAL.json` is repeatable (ADDR = recipient address; the file is that recipient's principal yObj
+AS FILED in their principal book). The principal must verify (sr25519) with ADDR among its co-signed addresses, and
+the message key is wrapped by mnem-core's rule (post-quantum build plan N3b): v2 (X25519 + ML-KEM-1024) to its
+PQ-seed hybrid key, and NEVER v1 to a recipient carrying a PQ-seed entry (the send is refused instead).
+
+WHAT THE PRINCIPAL'S SIGNATURE DOES NOT COVER. It covers `mnem-principal:<id>` only, NOT `enc_key` or `enc_keys[]`
+(as ops/seal-content-key.py says). So the file must come from the recipient's principal book itself (read it there,
+or have them send the leaf through a channel you trust), not from a loose copy: this script cannot tell a copy whose
+keys were swapped from the real one. A sender has no resolver for the principal book here (only a custodian's stack
+reads it: `ops/seal-content-key.py --principal-of`). What it CAN refuse, it refuses, by seal-content-key's rule:
+  * a principal with NO PQ-seed entry is refused unless `--classical` (a stripped entry looks exactly like a
+    classical identity, and a v1 seal to a post-quantum native recipient is what this rule exists to stop);
+  * a bare key, `--to ADDR:ENCKEYHEX`, is refused unless `--classical` (it cannot show whether its owner is post-
+    quantum native); with it, the message is sealed v1 and a warning says so.
+On the post-office lane the post office cannot read the recipient's principal at send time, so a v1 send that slips
+through (`--classical` to a recipient who is post-quantum native) is accepted (202) and then refused by its drain,
+never delivered; the sender is not told after the 202. No infra, no content key on this side — the recipient's
 custodian drain rebuilds + files the sealed leaf; only a recipient can open it.
 """
 from __future__ import annotations
@@ -82,21 +97,78 @@ def _misdirect_hint(out: dict) -> None:
           f"retry with --index {endpoint}", file=sys.stderr)
 
 
-def _parse_recipients(to_args: list) -> dict:
-    """`--to ADDR:ENCKEYHEX` (repeatable) → {addr: x25519_pub_bytes}. The last ':' splits addr from hex
-    (an ss58 address has no ':'; be lenient anyway and split once from the right)."""
+def _sr25519_verify(address: str, msg: bytes, sig_hex: str) -> bool:
+    try:
+        from substrateinterface import Keypair
+        return Keypair(ss58_address=address).verify(msg, bytes.fromhex(str(sig_hex).removeprefix("0x")))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _recipient_record(addr: str, path: str, *, verify=_sr25519_verify) -> dict:
+    """The recipient's principal yObj from `path`, VERIFIED: its signature checks and `addr` is one of its co-signed
+    addresses (`keydelivery.deliverable_enc_key`, the gate every custodian deliverer uses). Returns the record
+    `seal_mail` seals by; SystemExit otherwise."""
+    from content.keydelivery import deliverable_enc_key
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as fh:
+            record = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"--to {addr}:@{path}: cannot read the principal ({type(exc).__name__})")
+    if not isinstance(record, dict) or record.get("ytype") != "/ytypes/principal/":
+        raise SystemExit(f"--to {addr}:@{path}: not a principal yObj")
+    if deliverable_enc_key(record, addr, verify=verify) is None:
+        raise SystemExit(f"--to {addr}:@{path}: the principal does not verify for {addr} (or carries no enc_key); "
+                         f"refusing to seal to it")
+    return record
+
+
+def _parse_recipients(to_args: list, *, verify=_sr25519_verify, classical: bool = False) -> dict:
+    """`--to ADDR:@PRINCIPAL.json` or `--to ADDR:ENCKEYHEX` (repeatable) → {addr: record | x25519_pub_bytes}. The
+    last ':' splits addr from the value (an ss58 address has no ':'; be lenient anyway and split once from the
+    right). A record is sealed by mnem-core's rule (v2 to a PQ-native recipient, never v1). A record with no PQ-seed
+    entry, or a bare key, is refused unless `classical` (seal-content-key's `--classical` rule), then sealed v1."""
+    from content.keydelivery import carries_pq_seed_entry
     out: dict = {}
     for spec in to_args:
         if ":" not in spec:
-            raise SystemExit(f"--to {spec!r} must be ADDR:ENCKEYHEX (recipient address : X25519 public key hex)")
-        addr, hexkey = spec.rsplit(":", 1)
-        if not addr or not hexkey:
-            raise SystemExit(f"--to {spec!r} must be ADDR:ENCKEYHEX")
+            raise SystemExit(f"--to {spec!r} must be ADDR:@PRINCIPAL.json or ADDR:ENCKEYHEX")
+        addr, value = spec.rsplit(":", 1)
+        if not addr or not value:
+            raise SystemExit(f"--to {spec!r} must be ADDR:@PRINCIPAL.json or ADDR:ENCKEYHEX")
+        if value.startswith("@"):
+            record = _recipient_record(addr, value[1:], verify=verify)
+            if not carries_pq_seed_entry(record):
+                if not classical:
+                    raise SystemExit(
+                        f"--to {addr}:@{value[1:]}: refused: the principal carries no PQ-seed encryption entry, and its "
+                        f"signature does not cover its enc keys, so a stripped entry cannot be told from a classical "
+                        f"identity. Pass --classical only if {addr} publishes no hybrid key (it is then sealed v1)")
+                print(f"warning: {addr} is sealed v1 (--classical: its principal publishes no hybrid key)",
+                      file=sys.stderr)
+            out[addr] = record
+            continue
         try:
-            out[addr] = bytes.fromhex(hexkey)
+            key = bytes.fromhex(value)
         except ValueError:
-            raise SystemExit(f"--to {spec!r}: {hexkey!r} is not valid hex")
+            raise SystemExit(f"--to {spec!r}: {value!r} is not valid hex (or @path to the recipient's principal)")
+        if not classical:
+            raise SystemExit(f"--to {addr}:<hex>: refused: a bare X25519 key cannot show whether {addr} is post-quantum "
+                             f"native, and a v1 seal to one is refused. Pass --to {addr}:@<their principal.json>, or "
+                             f"--classical if they publish no hybrid key (sealed v1)")
+        print(f"warning: {addr} is sealed v1 to a bare X25519 key (--classical); pass --to {addr}:@<their "
+              f"principal.json> to seal v2 to a post-quantum recipient", file=sys.stderr)
+        out[addr] = key
     return out
+
+
+def _seal_or_exit(seal):
+    """Run a seal; a refusal (a PQ-native recipient that cannot be sealed v2, never v1) exits with its reason."""
+    from content.keydelivery import KeyDeliveryError
+    try:
+        return seal()
+    except KeyDeliveryError as exc:
+        raise SystemExit(f"refused: {exc}")
 
 
 def _read_body(args) -> bytes:
@@ -132,7 +204,7 @@ def _post_office_send(args, ap, recipient_enc_keys: dict, body_bytes: bytes) -> 
 
     from postoffice.agent import build_send
     if len(recipient_enc_keys) != 1:
-        ap.error("the post-office lane sends to exactly ONE recipient (--to ADDR:ENCKEYHEX)")
+        ap.error("the post-office lane sends to exactly ONE recipient (--to ADDR:@PRINCIPAL.json)")
     if args.created_at:
         ap.error("--created-at has no meaning on the post-office lane: a send is signed at the current time (the "
                  "post office refuses one more than 5 minutes off)")
@@ -142,10 +214,11 @@ def _post_office_send(args, ap, recipient_enc_keys: dict, body_bytes: bytes) -> 
     kp = Keypair.create_from_mnemonic(_signing_mnemonic(args, ap), ss58_format=42)
     if args.sender and args.sender != kp.ss58_address:
         ap.error(f"--sender {args.sender!r} is not the signing key's address {kp.ss58_address!r}")
-    wire = build_send(deployment=args.post_office_deployment, sender=kp.ss58_address, recipient=recipient,
-                      recipient_enc_key=enc_key, body=body_bytes, subject=args.subject,
-                      sign=lambda b: "0x" + kp.sign(b).hex(), nonce=os.urandom(16).hex(),
-                      sent_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    wire = _seal_or_exit(lambda: build_send(
+        deployment=args.post_office_deployment, sender=kp.ss58_address, recipient=recipient,
+        recipient_enc_key=enc_key, body=body_bytes, subject=args.subject,
+        sign=lambda b: "0x" + kp.sign(b).hex(), nonce=os.urandom(16).hex(),
+        sent_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
     status, out = _post(f"{args.post_office.rstrip('/')}/send/{args.post_office_deployment}", wire)
     if status != 202:
         print(f"REFUSED ({status}): {out.get('detail')}", file=sys.stderr)
@@ -166,8 +239,14 @@ def main(argv=None) -> int:  # pragma: no cover — env-wired entrypoint (POSTs 
     ap.add_argument("--sender", default=None,
                     help="the sender identity stamped on the message — your ss58 (substrate lane) "
                          "or api:<participant-id> (API lane)")
-    ap.add_argument("--to", action="append", required=True, metavar="ADDR:ENCKEYHEX",
-                    help="a recipient as ADDR:X25519PUBHEX (repeatable)")
+    ap.add_argument("--to", action="append", required=True, metavar="ADDR:@PRINCIPAL.json",
+                    help="a recipient as ADDR:@<their principal.json, read from their principal book> (sealed by "
+                         "its keys: v2 to a post-quantum recipient) or ADDR:X25519PUBHEX (v1, needs --classical) "
+                         "(repeatable). The principal's signature does NOT cover its enc keys: use the leaf from "
+                         "their principal book, not a loose copy")
+    ap.add_argument("--classical", action="store_true",
+                    help="the recipient publishes no hybrid key: allow a v1 seal to a bare key or to a principal "
+                         "with no PQ-seed entry (refused otherwise)")
     ap.add_argument("--subject", default=None, help="optional cleartext subject line")
     ap.add_argument("--body", default=None, help="the message body (plaintext)")
     ap.add_argument("--body-file", default=None, help="read the body bytes from this file instead")
@@ -184,13 +263,13 @@ def main(argv=None) -> int:  # pragma: no cover — env-wired entrypoint (POSTs 
     if args.post_office:
         if args.api_key or args.index or args.inbox_book:
             ap.error("--post-office is its own lane: no --api-key, --index or --inbox-book")
-        return _post_office_send(args, ap, _parse_recipients(args.to), _read_body(args))
+        return _post_office_send(args, ap, _parse_recipients(args.to, classical=args.classical), _read_body(args))
     if not (args.index and args.inbox_book and args.sender):
         ap.error("the book lanes need --index, --inbox-book and --sender")
     if bool(args.keyfile) == bool(args.api_key):
         ap.error("pass EXACTLY one auth lane: --keyfile (substrate) OR --api-key KEY_ID:SECRET (book-level)")
 
-    recipient_enc_keys = _parse_recipients(args.to)
+    recipient_enc_keys = _parse_recipients(args.to, classical=args.classical)
     recipients = list(recipient_enc_keys.keys())
     body_bytes = _read_body(args)
     created_at = args.created_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -201,7 +280,9 @@ def main(argv=None) -> int:  # pragma: no cover — env-wired entrypoint (POSTs 
     nonce = os.urandom(16).hex()
     uuid = mail.mail_uuid(args.sender, recipients, created_at, args.subject, nonce)
     ctx = mail.mail_context(uuid)
-    env = mail.seal_mail(body_bytes, recipient_enc_keys, context=ctx)   # {sealed_body, wrapped_keys}, base64
+    # {sealed_body, wrapped_keys[, schemes]}, base64: `schemes` names each v2 wrap (mail 1.2.0); the drain's
+    # mail_filer carries it through and upgrades the mailbox's mail type when it must
+    env = _seal_or_exit(lambda: mail.seal_mail(body_bytes, recipient_enc_keys, context=ctx))
 
     fields = {"sender": args.sender, "recipients": recipients, "created_at": created_at, "nonce": nonce,
               **({"subject": args.subject} if args.subject else {}), **env}

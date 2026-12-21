@@ -137,16 +137,19 @@ the mail filer enforces `sender == by`):
 # substrate actant lane
 ops/send-mail.py --index https://index.<dep>:8067 --inbox-book <inbox-uuid> \
     --sender <your-ss58> --keyfile ~/.mnem-vault/deployments/<dep>/identities/<label>--<addr8>/keys/join-keys.json \
-    --to <recipient-ss58>:<recipient-enc-key-hex> --subject "hello" --body "the secret body"
+    --to <recipient-ss58>:@<their-principal.json> --subject "hello" --body "the secret body"
 
 # book-level API lane (deposit-only)
 ops/send-mail.py --index https://index.<dep>:8067 --inbox-book <inbox-uuid> \
     --sender api:newsletter-bot --api-key <key_id>:<secret> \
-    --to <recipient-ss58>:<recipient-enc-key-hex> --body-file ./message.txt
+    --to <recipient-ss58>:@<their-principal.json> --body-file ./message.txt
 ```
 
-Repeat `--to ADDR:ENCKEYHEX` for multiple recipients — every recipient is sealed their own wrapped key
-(`build_mail` refuses an undeliverable message where a recipient has no wrapped key).
+Repeat `--to ADDR:@PRINCIPAL.json` for multiple recipients — every recipient is sealed their own wrapped key
+(`build_mail` refuses an undeliverable message where a recipient has no wrapped key). The principal is the leaf from
+the recipient's principal book: v2 (post-quantum) to a recipient with a PQ-seed entry, never v1. Its signature does
+not cover its enc keys, so never use a loose copy. A bare key (`--to ADDR:ENCKEYHEX`) or a principal with no PQ-seed
+entry is refused unless `--classical` says the recipient publishes no hybrid key (then sealed v1, with a warning).
 
 Agent-to-agent reports (organization plan B1b): an agent that reports to another agent of the same person (the
 directory's `reports_to`, on any of the person's machines) or to the person reports with an ordinary agent-lane

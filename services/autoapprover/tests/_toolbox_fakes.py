@@ -140,9 +140,23 @@ class FakeNamespaceChain:
     """Runtime 108's namespace surface (NS2a): marked namespaces, and parents that only a namespace can be.
     Every parent write is ALSO recorded in the stack's `calls`, so "nothing was written" covers it."""
 
-    def __init__(self, calls: list, namespaces=()):
+    def __init__(self, calls: list, namespaces=(), *, configurator: Any = None):
         self.ns, self.parent, self._calls = set(namespaces), {}, calls
         self.actants: dict = {}            # ch -> [address]: the namespace channels' actants (A3 by seat, O17 R1)
+        # who may seat on a namespace: this hand (create_namespace's admin), as on a real deployment. The toolbox
+        # seats itself only for the length of a namespace-book write (#1445) and takes the seat away again.
+        self.configurator = configurator
+
+    def channel_configurator(self, ch):
+        return self.configurator
+
+    def add_actant(self, ch, address, *, signer):
+        self._calls.append(("add_actant", ch, address))
+        self.actants[ch] = [*self.actants.get(ch, []), address]
+
+    def remove_actant(self, ch, address, *, signer):
+        self._calls.append(("remove_actant", ch, address))
+        self.actants[ch] = [a for a in self.actants.get(ch, []) if a != address]
 
     def supports_namespaces(self):
         return True
@@ -176,5 +190,7 @@ def toolbox_ctx(projects=(), *, signer: Any = None, namespaces=()) -> ToolContex
     stack = FakeCreateStack(FakeInventory(projects, namespaces=[{"path": p, "channel_id": c, "status": "active",
                                                                  "book_uuid": f"bk-ns{c}"}
                                                                 for p, c in namespaces]))
-    stack.mnembook = FakeNamespaceChain(stack.calls, [c for _p, c in namespaces])
-    return ToolContext(stack=stack, signer=signer or object())
+    signer = signer or object()
+    stack.mnembook = FakeNamespaceChain(stack.calls, [c for _p, c in namespaces],
+                                        configurator=getattr(signer, "ss58_address", signer))
+    return ToolContext(stack=stack, signer=signer)

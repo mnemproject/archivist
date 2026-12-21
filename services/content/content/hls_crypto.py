@@ -8,9 +8,12 @@ natively in the browser — no custom player. The flow:
   - `ops/stream.py go-live` encrypts each segment before PUT (`encrypt_segment`) and the playlist carries
     an `#EXT-X-KEY` line (`ext_x_key_line`) — the media server serves the CIPHERTEXT segments capless
     (public GET, unchanged), but they are useless without the key;
-  - the key is SEALED to each granted listener's X25519 enc_key (`content.keywrap.seal_key_to`) and
-    delivered through the book (like any content key) — NOT over a URL. The listener unwraps it and hands
-    it to hls.js via a key-loader, so the key never transits a fetchable endpoint.
+  - the key is DERIVED from the book's content key and the session id (`hls_key_from_content_key`), so a
+    granted listener, who already holds the content key through its read grant (v2 to a PQ-native reader,
+    build plan N2), derives the same key; nothing is sealed or sent per stream, and the key never transits a
+    fetchable endpoint. The listener hands it to hls.js via a key-loader. A random key (`new_hls_key`) would
+    have to be sealed to each listener's principal RECORD (`content.recipient_seal.seal_to`: v2 to a PQ-native
+    listener, never v1), never to a bare X25519 key; no caller does that today.
 
 A PUBLIC stream is unchanged — plaintext segments, no `#EXT-X-KEY` (EP-3). Only `granted` streams encrypt.
 
@@ -33,7 +36,8 @@ _HLS_KDF_CONTEXT = "mnem live hls key v1"
 
 def new_hls_key() -> bytes:
     """A fresh RANDOM 16-byte AES-128 key (when you want a key independent of the book content key — then
-    it must be delivered via `keywrap`). For the key-delivery-FREE path, prefer `hls_key_from_content_key`."""
+    it must be sealed to each listener's record with `content.recipient_seal.seal_to`). For the key-delivery-FREE
+    path, prefer `hls_key_from_content_key`."""
     return os.urandom(HLS_KEY_LEN)
 
 

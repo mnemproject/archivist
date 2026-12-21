@@ -125,3 +125,64 @@ def test_deliver_defers_when_principal_does_not_verify():
 def test_helpers():
     assert grant_path(BOOK) == f"/capabilities/{BOOK}.yobj"
     assert capability_context(BOOK) == f"mnem-stream-capability:{BOOK}".encode()
+
+
+# ---- N3b: sealed to the requester's RECORD (v2 to a PQ-native requester, never v1) -------------------------------
+
+def _pq_principal():
+    from _pq_recipients import pq_recipient
+    record, bundle = pq_recipient()
+    p = _principal(record["enc_key"])
+    p["enc_keys"] = record["enc_keys"]
+    return p, bundle
+
+
+def test_a_pq_native_requester_gets_a_v2_grant_that_opens_from_its_pq_seed():
+    from content.keywrap import WRAP_SCHEME_V2
+    tok, exp = _minted_token()
+    principal, bundle = _pq_principal()
+    grant = deliver_capability(tok, BOOK, principal, STREAMER, exp=exp, verify=_verify)
+    assert grant["scheme"] == WRAP_SCHEME_V2 and grant["recipient_public"] == principal["enc_key"]
+    assert unwrap_capability(grant, bundle) == tok
+
+
+def test_a_v1_requester_keeps_the_v1_shape():
+    tok, exp = _minted_token()
+    enc_priv, enc_pub = generate_recipient_keypair()
+    grant = deliver_capability(tok, BOOK, _principal(enc_pub.hex()), STREAMER, exp=exp, verify=_verify)
+    assert "scheme" not in grant and unwrap_capability(grant, enc_priv) == tok
+
+
+def test_a_pq_native_requester_is_never_sealed_v1_it_defers(monkeypatch):
+    from _pq_recipients import no_mlkem
+    tok, exp = _minted_token()
+    principal, _ = _pq_principal()
+    no_mlkem(monkeypatch)
+    with pytest.raises(CapabilityDeliveryError, match="never sealed v1|not sealed v1"):
+        deliver_capability(tok, BOOK, principal, STREAMER, exp=exp, verify=_verify)
+
+
+def test_a_book_holding_the_1_0_0_grant_type_is_upgraded_before_a_v2_grant(tmp_path):
+    """A principal book registered at 1.0.0 must learn `scheme` (else strict validation refuses the v2 grant)."""
+    import copy
+
+    from content.archiver import Archiver
+    from content.book_local_types import define_local_type
+    from content.capdelivery import CAPABILITY_GRANT_TYPE_DOC, validate_capability_grant
+    from content.store import ContentStore, LocalDirBackend
+    from content.treebook import TreeBook
+
+    class _Mb:
+        def add_arikuri(self, kuri, channel_id, *, signer):
+            pass
+
+    book = TreeBook(Archiver(ContentStore(LocalDirBackend(tmp_path)), _Mb()), channel_id=9)
+    old = copy.deepcopy(CAPABILITY_GRANT_TYPE_DOC)
+    old["$version"] = "1.0.0"
+    old["schema"]["properties"].pop("scheme")
+    define_local_type(book, old, key=KEY, signer="s")
+    tok, exp = _minted_token()
+    principal, _ = _pq_principal()
+    grant = deliver_capability(tok, BOOK, principal, STREAMER, exp=exp, verify=_verify)
+    typedef = validate_capability_grant(book, grant, key=KEY, signer="s")
+    assert typedef and typedef["change"] == "modified"

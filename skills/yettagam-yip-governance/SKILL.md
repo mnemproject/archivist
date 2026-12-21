@@ -1,7 +1,7 @@
 ---
 name: yettagam-yip-governance
 expose: custodian
-description: Propose, validate, merge, and deploy a YIP (Yettagam Improvement Proposal) — the unit of change for the open yettagam.net schema. Use whenever adding a new global yType, publishing a new version of an existing type, changing the meta-schema/yObj template, or editing ytypes/index.json — and for the full merge lifecycle (PR → Final → deploy → re-mirror into consuming apps). Pairs with yettagam-software-design (which designs the schemas this process publishes).
+description: Propose, validate, review, merge, and deploy a YIP (Yettagam Improvement Proposal) — the unit of change for the open yettagam.net schema. Use whenever adding a new global yType, publishing a new version of an existing type, changing the meta-schema/yObj template, or editing ytypes/index.json — and for the full YIP-0039 lifecycle (draft PR → number → Review → Last Call → approval → Final → deploy → re-mirror into consuming apps). Pairs with yettagam-software-design (which designs the schemas this process publishes).
 ---
 
 # Yettagam YIP Governance
@@ -24,9 +24,13 @@ to *design* the types; use this to *publish* them.
   [ -n "$YETTAGAM_REPO" ] || { echo "clone MetariumProject/yettagam-net-website first"; }
   ```
   (If it's not checked out, `gh repo clone MetariumProject/yettagam-net-website`.)
-- **Maintainer = the repo owner** (the maintainer's git user). The submitter
-  opens the PR; the maintainer decides and merges. When you are the maintainer this is a
-  **self-merge** — you may fast-track Draft → Final (as YIP-0001 did via PR #2).
+- **The process is YIP-0039** (`yips/yip-0039.md`, Final; it superseded YIP-0000). Read
+  it when a case isn't covered here; where this skill and YIP-0039 differ, YIP-0039 wins.
+- **Roles (YIP-0039 §2).** An **author** opens the YIP's PR and answers for it. An
+  **editor** is any account with write access: editors assign numbers, move statuses,
+  merge and deploy. An **approver** is an editor who is not an author of that YIP. An
+  author **never merges their own YIP on the strength of their own review**, and there is
+  no fast-track from Draft to Final: every YIP goes through Review and Last Call.
 - **Live site**: served by **App Engine project `yetttagam-net`** (note the triple
   `t`), NOT by GitHub. Merging to `main` does NOT make the new URLs serve — a deploy
   does.
@@ -49,7 +53,7 @@ deliberately whether a type is graduating to the shared schema or staying privat
 
 Render this map inline in chat when the skill first triggers in a session, when routing is ambiguous, or
 when the user asks what's happening; mark the active phase with `▶`. The full lifecycle is shown; the
-boxed region is THIS skill's (maintainer) side.
+boxed region is THIS skill's (editor) side.
 
 ```
   propose → generalize → validate → open PR (Draft)   (yettagam-yip-submission — contributor)
@@ -61,13 +65,13 @@ boxed region is THIS skill's (maintainer) side.
 │ └────────────┬─────────────┘  generalized? number assigned│
 │              ▼                                            │
 │ ┌──────────────────────────┐    rejected / withdrawn      │
-│ │ 2 · Draft→Review→Last    │───────────▶ close            │
-│ │     Call→FINAL           │                              │
+│ │ 2 · number→Review→Last   │───────────▶ close            │
+│ │     Call (≥7/14d)→approve│   (Withdrawn / Rejected)     │
 │ └────────────┬─────────────┘                              │
 │              ▼                                            │
 │ ┌──────────────┐   ┌──────────────┐   ┌────────────────┐  │
-│ │ 3 · Merge to │──▶│ 4 · DEPLOY   │──▶│ 5 · Re-mirror  │  │
-│ │     main     │   │  the site    │   │   consumers    │  │
+│ │ 3 · Final in │──▶│ 4 · DEPLOY   │──▶│ 5 · Re-mirror  │  │
+│ │  merge + tag │   │  the site    │   │   consumers    │  │
 │ └──────────────┘   └──────────────┘   └────────────────┘  │
 │   merge alone does NOT serve — the deploy is the step     │
 └───────────────────────────────────────────────────────────┘
@@ -79,18 +83,19 @@ the whole block at each milestone, stable step numbers — see `skills/README.md
 
 ```
 Govern YIP-XXXX "recipe-card"                             [4/6]
-  ✅ 1  reviewed — widening-only, validates vs meta-schema
-  ✅ 2  status → Final (yip frontmatter + yips/index.json)
-  ✅ 3  merged to main
+  ✅ 1  numbered, Review — check-yips.py green, widening-only
+  ✅ 2  Last Call closed (7d) + approving review from a non-author editor
+  ✅ 3  merged with status Final; tagged schema-vX.Y.Z
   ▶️ 4  deploy — confirming with the user, then gcloud app deploy…
   ⬜ 5  live URLs return 200; index version bumped
   ⬜ 6  consumers re-mirrored + their tests green
 ```
 
-## Versioning contract (widening-only)
+## Versioning contract (YIP-0039 §7)
 
 Two independent axes: your **application version** and the **schema version** (the
-`version` field of `ytypes/index.json`, bumped by each Final YIP).
+`version` field of `ytypes/index.json`, moved by each Final YIP that changes the published
+set; a Meta or Informational YIP that publishes no type leaves it where it is).
 
 - **Within a major version, every YIP is widening-only** — additive, backward
   compatible: new types, new *optional* fields, new enum values, loosened constraints.
@@ -102,6 +107,17 @@ Two independent axes: your **application version** and the **schema version** (t
   `inherits_from` — is **breaking** and needs a **new MAJOR version** of that type
   (`{name}/{X+1}.0.0/`). Old permalinks are immutable and served forever.
 - A **brand-new type** starts at `1.0.0`.
+- A change that leaves the runnable `schema` identical (descriptions, examples,
+  `definition`, a `$schema` re-point) is a **patch** bump — still a new version under a
+  new YIP.
+- **Published files never change.** Once Final and deployed, a versioned file is never
+  edited or deleted — no errata in place, however small. `latest.ytype` is the only file
+  that moves (a byte-identical copy of the highest version). The validators' SHA-256 pins
+  catch any edit.
+- **The manifest version** (`version` in `ytypes/index.json`) moves once per Final YIP
+  that changes the published set: major if any type goes major or leaves the manifest,
+  else minor if a type is added or goes minor, else patch. A Meta/Informational YIP that
+  publishes no type does not move it.
 
 Enums: prefer `x:enum` (UI-hint, not enforced) over a real `enum` in the runnable
 schema, so future values never invalidate a yObj. Keep new fields OPTIONAL (do not
@@ -136,14 +152,14 @@ the type that owns it**, not copied across the whole inheritance branch.
   (hints don't invalidate future values; see the enum rule above).
 
 Full rationale: [`docs/yettagam-schema-freeze-recommendations.md`](../../docs/yettagam-schema-freeze-recommendations.md).
-The current live schema is **4.2.0** (yettagam.net, 39 types) — 4.1.0 widened `principal` (self-declared
-profile + device host facts), 4.2.0 added the project-mode base library (`north_star`, `milestone`, `skill`).
-(Meta-schema is **1.0.1**; the own-fields-only convention has held across all of it.)
+Don't quote the live schema version from memory: read it
+(`curl -s https://yettagam.net/ytypes/index.json`, field `version`). The meta-schema is **1.0.1**, and the
+own-fields-only convention has held since 4.0.0.
 
 ## Author + validate (script-driven)
 
-Generate the files with a small Python script rather than by hand (see prior builders
-`/tmp/build_yip0002.py`, `/tmp/build_graduation.py` for YIP-0001). Per the own-fields-only convention, the
+Generate the files with a small Python script rather than by hand (keep the builder out
+of the commit: a scratch or gitignored path). Per the own-fields-only convention, the
 script declares **only the type's own new field specs** (base's required six + the predicate vocab resolve
 through `inherits_from`), stubs `definition` to `{predicateGroups:{}}`, writes each `<name>.ytype` +
 identical `latest.ytype`, updates `index.json`, then VALIDATEs. A YIP is not done until:
@@ -154,9 +170,29 @@ identical `latest.ytype`, updates `index.json`, then VALIDATEs. A YIP is not don
 2. each `schema` section is a runnable JSON Schema (Draft 2020-12 `check_schema`);
 3. each concrete type has a demo yObj that validates against its schema;
 4. for a widening change, an OLD yObj **without** the new field still validates
-   (backward-compat proof).
+   (backward-compat proof);
+5. the YIP ships `yips/yip-NNNN/examples/validate.py` that follows **YIP-0039 §8**: it
+   reads **only files it pins by SHA-256** (the versions it publishes, the versions it
+   compares against, each parent at the version it resolves against, the meta-schema,
+   and any other YIP's example files it reuses), **never** a `latest.ytype`,
+   `ytype_template/latest/` or `ytypes/index.json`, resolves inheritance at the pinned
+   parent versions, exits 0 only when every check passes, and uses **only the packages in
+   `scripts/requirements.txt`** (a YIP that needs another adds it there, in the same PR);
+6. `scripts/check-yips.py` passes on the branch. It runs every validator plus the
+   repo-wide checks (manifest permalinks exist and equal `latest`, every type validates
+   against its meta-schema, `yips/index.json` agrees with the YIP files). CI runs it on
+   every PR and push to `main`.
 
-Use any Python with `jsonschema` installed — e.g. one of this repo's service venvs (after `ops/setup.sh`,
+Install the checker's dependencies first — system `python3` lacks `jsonschema`, and the
+checker then reports every validator as failed:
+
+```bash
+cd "$YETTAGAM_REPO"
+python3 -m venv .venv && .venv/bin/pip install -r scripts/requirements.txt   # .venv is gitignored
+.venv/bin/python scripts/check-yips.py      # must end "ALL PASS"
+```
+
+For ad-hoc checks, use any Python with `jsonschema` installed — e.g. one of this repo's service venvs (after `ops/setup.sh`,
 `services/bootstrap/.venv/bin/python`), or `python3 -m venv .venv && .venv/bin/pip install jsonschema`.
 
 ```python
@@ -169,35 +205,84 @@ errs = list(v.iter_errors(my_ytype_doc))          # must be []
 list(Draft202012Validator(my_ytype_doc["schema"]).iter_errors(demo_yobj))  # must be []
 ```
 
-## Merge lifecycle (Draft → Final)
+## Merge lifecycle (YIP-0039 §3–§6)
 
-Status: `Draft → Review → Last Call → Final` (or `Withdrawn`/`Rejected`). The
-maintainer merges; a solo maintainer may go straight to Final.
+`Draft → Review → Last Call → Final → Superseded`, or `Withdrawn` / `Rejected` at any
+point before Final (a numbered YIP keeps its index entry either way).
 
 ```bash
 cd "$YETTAGAM_REPO"
 git checkout -b schema/<slug>                 # or add-type/<name>
 git add ytypes/ yips/
-git commit -m "feat(schema): YIP-XXXX <title>"
+git commit -m "YIP-XXXX: <title>"
 git push -u origin schema/<slug>
-gh pr create --base main --title "YIP-XXXX: <title>" --body "<motivation + version impact>"
+gh pr create --draft --base main --title "YIP-XXXX: <title>" --body "<motivation + version impact>"
 ```
 
-On acceptance (maintainer), flip the YIP to **Final** in both `yips/yip-XXXX.md`
-frontmatter and the `yips/index.json` entry, commit, then merge:
+1. **Draft** — a GitHub *draft* PR with the YIP file (from `yips/yip-template.md`), its
+   type files and its `validate.py`. The number may still be `XXXX`.
+2. **Review** — an editor assigns the number: the next integer after the highest in
+   `yips/index.json` **and in any open PR that already holds one**. Numbers are never
+   reused, even for Withdrawn/Rejected. Rename `yip-XXXX*` → `yip-NNNN*`, set it in the
+   front matter, the index entry and the PR title, then `gh pr ready <n>`.
+   `check-yips.py` must pass. `main` never holds an unnumbered YIP.
+3. **Last Call** — an editor comments on the PR opening it **with its end date**: at
+   least **7 days**, or **14 days** for a Meta YIP or any type going to a new major. If
+   no approver is likely, state the extra 7-day wait (step 4b) in the same comment. Set
+   status `Last Call` in the YIP and the index. Open it only when **no review comments are
+   still open** on the PR (YIP-0039 §3). Any objection is resolved on the PR. A
+   substantive change (any type file, or the Specification) returns it to Review;
+   wording fixes don't.
+4. **Final** — merged by an editor, only after Last Call has ended, only with
+   `check-yips.py` green on the merge result, and only with **one of**:
+   - **(a)** an approving GitHub review from an approver (an editor who is not an
+     author), or
+   - **(b)** if no approver is available, a further **7 days** after Last Call with no
+     objection, as stated when Last Call opened.
 
-```bash
-git commit -am "yip: mark YIP-XXXX Final"
-git push
-gh pr merge --squash --delete-branch      # maintainer self-merge
-```
+   Flip the status to `Final` in the YIP and the index **in the merge itself**, set
+   `final` and `schema_version` on the index entry, merge, and tag:
 
-Final YIPs are immutable; superseding one requires a new YIP. Assign the next free
-number (check `yips/index.json`) — the maintainer owns numbering.
+   ```bash
+   gh pr merge <n> --squash --delete-branch
+   git checkout main && git pull --ff-only
+   git tag schema-vX.Y.Z && git push origin schema-vX.Y.Z
+   ```
+
+   - **`final` is the deploy date, not the merge date** (YIP-0039 §9). Set it to the date
+     you will deploy, and deploy that day. If the deploy slips to another day, correct
+     `final` in a follow-up commit to `yips/index.json` on `main` (the index is not a
+     published versioned file), and let it go out with that deploy.
+   - **`schema_version`** is the manifest version the YIP produced. For a Meta or
+     Informational YIP that publishes no type, that is the **unchanged** current version.
+   - **Tag clash (this skill's reading; YIP-0039 does not cover it).** YIP-0039 §9 says
+     the merge commit of **every** Final YIP is tagged `schema-vX.Y.Z` with the manifest
+     version it produced. When the manifest did not move (a Meta or Informational YIP),
+     that tag name already exists on an earlier merge, and the YIP does not say what to
+     do. Never move, delete or force-push an existing tag. Our interpretation: leave the
+     existing tag where it is, do not tag this merge, and say on the PR that the manifest
+     did not move and the YIP was therefore not tagged, so an editor can disagree.
+     (`git tag` fails on an existing name; treat that failure as this case, not as
+     something to override.) Every merge that moves the manifest is tagged, as §9 says.
+
+Merge YIPs **one at a time**, in the order they become ready. A YIP that falls behind
+`main` is rebased and its manifest version recomputed before it merges.
+
+**Superseding.** A Final YIP is immutable. A later change is a new YIP that names it in
+`supersedes:`; the old YIP's status and a `superseded-by:` line are the only edits it
+ever gets.
+
+**If the person tells you to skip a step** (no Last Call, no approver), that is their
+call as an editor, but say plainly that it departs from YIP-0039, and record it in the
+merge commit message and in the PR description (e.g. "Last Call waived by the editor").
+`yips/index.json` entries have no note field (only `yip`, `title`, `status`, `type`,
+`author`, `created`, `url`, `final`, `schema_version`), so do not add one there.
+Never skip one on your own.
 
 ## Post-merge: DEPLOY (the step that's easy to forget)
 
-Merging to `main` does NOT make the new URLs serve. Deploy the App Engine site:
+Merging to `main` does NOT make the new URLs serve. Deploy the App Engine site — from
+`main` only, at a commit where `check-yips.py` passes:
 
 ```bash
 cd "$YETTAGAM_REPO"
@@ -245,7 +330,13 @@ exactly what to update (then add a `build_*`/`make_yobj` change for any new requ
 3. Applied the field change to EVERY type that self-declares it (e.g. all six media types for `source`)?
 4. Versioned `.ytype` + identical `latest.ytype` for each; `index.json` entry + top `version` bumped?
 5. `yips/yip-XXXX.md` + `yips/index.json` entry added?
-6. All `.ytype` validate vs meta-schema 1.0.1; demo yObjs validate; backward-compat proven?
-7. PR opened against `main`; status → Final on merge; immutable thereafter?
+6. All `.ytype` validate vs meta-schema 1.0.1; demo yObjs validate; backward-compat proven;
+   `validate.py` pins every input by SHA-256 (other YIPs' reused example files too), reads
+   no `latest`/`index.json`, and imports only what `scripts/requirements.txt` lists?
+7. Draft PR → numbered at Review → Last Call (≥7d, 14d for Meta/major) with its end
+   date → approved by a non-author editor (or the stated 7-day wait) → `check-yips.py`
+   green → status Final in the merge, `final` = deploy date → tagged `schema-vX.Y.Z`
+   (§9; when the manifest did not move, see "Tag clash")? Published files never
+   edited again?
 8. **Deployed** to `yetttagam-net` and live URLs return 200?
 9. Consumers re-mirrored (each app's mirror + catalog) and their tests green?

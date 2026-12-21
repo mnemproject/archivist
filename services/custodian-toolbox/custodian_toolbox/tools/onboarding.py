@@ -135,9 +135,20 @@ def _verify_projection_landed(verify: Callable[[str, int, str], bool], book_uuid
 
 def seal_book_key_entry(book_uuid: str, channel: Any, enc_key_hex: str, content_key: bytes,
                         *, book_label: Optional[str] = None,
-                        hybrid_public_hex: Optional[str] = None) -> dict:
+                        hybrid_public_hex: Optional[str] = None, recipient: Optional[dict] = None,
+                        hybrid: bool = True, classical: bool = False) -> dict:
     """Seal `content_key` to the joiner's X25519 `enc_key_hex` and return the Packet-2 keyring entry
-    `{bookUUID, channel, book_label, sealed_key_b64, sha256}`. The raw key never appears in the entry.
+    `{bookUUID, channel, book_label, sealed_key_b64, sha256[, scheme]}`. The raw key never appears in the entry.
+
+    THE SCHEME (build plan N3b). Pass `recipient`, the joiner's VERIFIED record (the principal built from a verified
+    Packet 1, `principal_from_join_request`, which carries `enc_keys[]` only when the packet's signature covers the
+    hybrid key; or a verified principal read from the book): the entry is sealed by mnem-core's
+    `keydelivery.join_keyring_entry`, v2 to the joiner's PQ-seed hybrid key and NEVER v1 when the record carries a
+    PQ-seed entry (`KeyDeliveryError`, nothing returned), v2 to an old-label key [transition], else v1. Its
+    `enc_key` must be `enc_key_hex`. `hybrid_public_hex` is the mechanical form (v2 to exactly that key). With
+    neither, nothing is sealed (`ValueError`) unless `classical=True` says, deliberately, that the recipient publishes
+    no hybrid key: only then is the entry v1 (the rule of ops/seal-content-key.py's `--classical`). A missing record
+    is therefore never a silent v1 seal.
 
     BOUND TO THE BOOK: sealed with the SAME per-book AAD/context the canonical grant/read path uses
     (`content.keygrants._context` = `mnem-content-key:<bookUUID>`), so a key sealed for book A cannot be
@@ -148,6 +159,18 @@ def seal_book_key_entry(book_uuid: str, channel: Any, enc_key_hex: str, content_
 
     if len(content_key) != 32:
         raise ValueError(f"content key must be 32 bytes, got {len(content_key)}")
+    if classical and (recipient is not None or hybrid_public_hex is not None):
+        raise ValueError("classical=True is the v1 path for a recipient with no record and no hybrid key; "
+                         "not with recipient or hybrid_public_hex")
+    if recipient is not None:
+        from content.keydelivery import join_keyring_entry  # noqa: PLC0415
+        if hybrid_public_hex is not None:
+            raise ValueError("pass recipient (the scheme is chosen by its entry) or hybrid_public_hex, not both")
+        if str(recipient.get("enc_key") or "").lower() != str(enc_key_hex).lower():
+            raise ValueError("the recipient record's enc_key is not enc_key_hex")
+        entry = join_keyring_entry(book_uuid, channel, content_key, recipient, hybrid=hybrid, book_label=book_label)
+        entry["channel"] = channel     # the caller's channel as given (core stringifies it), as the v1 path keeps it
+        return entry
     scheme = None
     if hybrid_public_hex is not None:     # v2 (post-quantum): the joiner's published hybrid key, X25519 half == enc_key_hex
         hybrid = bytes.fromhex(hybrid_public_hex)
@@ -155,8 +178,11 @@ def seal_book_key_entry(book_uuid: str, channel: Any, enc_key_hex: str, content_
             raise ValueError("hybrid_public_hex must be the 1600-byte hybrid key whose X25519 half is enc_key_hex")
         sealed = seal_key_to_v2(content_key, hybrid, context=_context(book_uuid))
         scheme = WRAP_SCHEME_V2
-    else:
+    elif classical:
         sealed = seal_key_to(content_key, bytes.fromhex(enc_key_hex), context=_context(book_uuid))
+    else:
+        raise ValueError("seal_book_key_entry needs the recipient's verified record (recipient=) or its hybrid key "
+                         "(hybrid_public_hex=); a v1 seal needs classical=True, said on purpose")
     return {"bookUUID": book_uuid, "channel": channel, "book_label": book_label or book_uuid,
             "sealed_key_b64": base64.b64encode(sealed).decode("ascii"),
             "sha256": hashlib.sha256(sealed).hexdigest(),
@@ -845,6 +871,16 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
     if not isinstance(rb_key, (bytes, bytearray)) or len(rb_key) != 32:
         raise ValueError(f"join_accept refuses to seat: the custodian's key for its request book {rb_book} is "
                          "not a 32-byte content key; nothing was written")
+    # THE SCHEME PREFLIGHT (build plan N3b): the request book's key is sealed to the joiner's verified record HERE,
+    # before any chain write (step 1's scribe_add, step 3's non-idempotent provision). A joiner the custodian cannot
+    # seal for (a PQ-native record when this build cannot seal v2: `KeyDeliveryError`, never v1) is refused with
+    # nothing written. The entry is the one step 4a delivers (pure crypto; nothing in between changes it).
+    try:
+        rb_entry = seal_book_key_entry(rb_book, int(rb_channel), enc_key, rb_key, recipient=principal,
+                                       book_label="request book (mailbox up)")
+    except Exception as exc:  # noqa: BLE001 — KeyDeliveryError / a record that does not match its packet
+        raise ValueError(f"join_accept refuses to seat {joiner}: its book keys cannot be sealed to its verified "
+                         f"record ({type(exc).__name__}: {exc}); nothing was written") from None
 
     # MINT the joiner's OWN per-operator relay capability token — HERE, in the up-front validation block,
     # BEFORE any chain write. The relay is bearer-gated ("keyless" = it holds no CHAIN key, not that it is
@@ -957,7 +993,9 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
     # 4 · SECRET EXCHANGE (mandatory — the piece the old detour skipped): seal the book's OWN content key
     #     to the joiner's Packet-1 enc_key, producing the Packet-2 keyring entry. Without this the joiner
     #     gets `keyring:[]` and can NEVER read the book they were just granted.
-    entry = seal_book_key_entry(book_uuid, channel_id, enc_key, key,
+    #     Sealed BY THE JOINER'S VERIFIED RECORD (build plan N3b): v2 to a PQ-native joiner, never v1 (a refusal
+    #     raises here, before the principal is filed; the seat is resumable with `existing`).
+    entry = seal_book_key_entry(book_uuid, channel_id, enc_key, key, recipient=principal,
                                 book_label=f"principal book for {joiner[:8]}")
     keyring = [entry]
     _record("seal_content_key", kuri=entry["sha256"], skipped=False)
@@ -968,8 +1006,7 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
     #      inline in Packet 2 alongside the principal-book key, sealed to the SAME enc_key with the request
     #      book's own content-key context (so it unwraps through the canonical read path). Pure crypto — the
     #      request-book coords were validated up front, so no guard is needed here.
-    rb_entry = seal_book_key_entry(rb_book, int(rb_channel), enc_key, rb_key,
-                                   book_label="request book (mailbox up)")
+    #      (sealed at the scheme preflight, before any chain write)
     keyring.append(rb_entry)
     _record("seal_request_key", kuri=rb_entry["sha256"], skipped=False)
 
@@ -1174,7 +1211,7 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
                 if listener_only:
                     extra["listener_only"] = True
                 res = apply_invite(invite=fresh, joiner=joiner, custodian=custodian, enc_key=enc_key,
-                                   principal_book=book_uuid, principal_channel=int(channel_id),
+                                   recipient=principal, principal_book=book_uuid, principal_channel=int(channel_id),
                                    principal_key=key, now=now, **extra)
             except Exception as exc:  # noqa: BLE001 — the applier never raises; if it does, the seat stands
                 res = {"applied": [{"kind": "invite", "outcome": "failed", "reason": "the invite was not applied",

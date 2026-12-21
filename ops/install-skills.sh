@@ -26,7 +26,9 @@ mkdir -p "$DEST"
 for skill in "$ROOT"/skills/*/; do
   [ -f "$skill/SKILL.md" ] || continue
   name="$(basename "$skill")"
-  if [ -n "$ONLY" ] && ! printf '%s\n' "$ONLY" | grep -Fqx -- "$name"; then
+  # a here-string, not `printf | grep -q`: grep -q exits at the first match, printf then dies of SIGPIPE, and under
+  # `set -o pipefail` the pipeline fails (141), so a skill that IS in the set was skipped (~1 run in 150)
+  if [ -n "$ONLY" ] && ! grep -Fqx -- "$name" <<< "$ONLY"; then
     continue
   fi
   # A pre-existing REAL dir/file (not a symlink) must be removed first: `ln -sfn src dir/` would create the

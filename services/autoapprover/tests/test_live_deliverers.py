@@ -349,7 +349,7 @@ def test_capability_deliverer_files_sealed_grant_and_typedef_rides_the_anchor(tm
     path = f"/capabilities/{BOOK}.yobj"
     grant = stack.book.read_record(path)                       # SEALED leaf — unseals with the book key
     assert grant["ytype"] == "/ytypes/stream_capability_grant/"
-    assert grant["ytype_version"] == "1.0.0"
+    assert grant["ytype_version"] == "1.1.0"   # 1.1.0: the optional `scheme` (build plan N3b)
     assert grant["uuid"] == BOOK and grant["book_uuid"] == BOOK
 
     docs = {d["path"] for d in _latest_commit(stack)["documents"]}
@@ -531,3 +531,50 @@ def test_the_hybrid_switch_defaults_on_and_a_bad_value_keeps_it_on(tmp_path, mon
     assert _delivered_scheme(tmp_path, monkeypatch, value) == expected
     if value in ("maybe", "O"):
         assert "keeping hybrid (v2) delivery ON" in caplog.text
+
+
+# ---- build plan N2: FAIL CLOSED for a recipient carrying a PQ-seed entry (design PD1) ---------------------------
+
+def _pq_seed_principal(pq_seed: bytes, *, enc_key_hex=None):
+    """A principal born post-quantum native: its enc_key and its ONE `enc_keys[]` entry come from its PQ seed."""
+    from mnem_core.pq_seed import ENC_DERIVATION_PQ_SEED, derive_pq_identity
+    from content.keywrap import ENC_KEY_SCHEME_HYBRID
+    ident = derive_pq_identity(pq_seed)
+    p = _principal(enc_key_hex or ident.x25519_public.hex())
+    p["enc_keys"] = [{"scheme": ENC_KEY_SCHEME_HYBRID, "key": ident.public_bundle.hex(),
+                      "derivation": ENC_DERIVATION_PQ_SEED}]
+    return p, ident
+
+
+def test_a_pq_seed_recipient_is_delivered_v2_and_opens_from_its_pq_seed(tmp_path, monkeypatch):
+    from content.keygrants import scheme_for, unwrap_content_key
+    from content.keywrap import WRAP_SCHEME_V2
+    from mnem_core.pq_seed import bundle_from_pq_seed
+    monkeypatch.delenv("MNEM_KEY_DELIVERY_HYBRID", raising=False)
+    seed = bytes(range(1, 33))
+    principal, ident = _pq_seed_principal(seed)
+    deliverer, stack = _make(KeyDeliverer, tmp_path, "00" * 32)
+    stack.seed_principal(principal)
+    assert deliverer.try_deliver(BOOK, OPERATOR) is True
+    leaf = _merged_leaves(stack)
+    assert scheme_for(leaf, ident.x25519_public) == WRAP_SCHEME_V2
+    assert unwrap_content_key(leaf, bundle_from_pq_seed(seed), ident.x25519_public) == KEY
+
+
+@pytest.mark.parametrize("switch,stale", [("0", False), ("off", False), (None, True)])
+def test_a_pq_seed_recipient_is_deferred_never_sealed_v1(tmp_path, monkeypatch, caplog, switch, stale):
+    """The rollback switch off, or a PQ-seed entry that does not qualify (its X25519 half is not the enc_key):
+    `try_deliver` returns False (the human seal queue takes it), and NOTHING is filed, never a v1 grant."""
+    if switch is None:
+        monkeypatch.delenv("MNEM_KEY_DELIVERY_HYBRID", raising=False)
+    else:
+        monkeypatch.setenv("MNEM_KEY_DELIVERY_HYBRID", switch)
+    seed = bytes(range(2, 34))
+    principal, _ident = _pq_seed_principal(seed, enc_key_hex=("cd" * 32) if stale else None)
+    deliverer, stack = _make(KeyDeliverer, tmp_path, "00" * 32)
+    stack.seed_principal(principal)
+    before = stack.mnembook.head
+    assert deliverer.try_deliver(BOOK, OPERATOR) is False
+    assert stack.mnembook.head == before                               # no anchor: nothing was filed
+    assert _merged_leaves(stack) is None
+    assert "never sealed v1" in caplog.text or "refused" in caplog.text

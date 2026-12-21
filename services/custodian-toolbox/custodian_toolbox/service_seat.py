@@ -29,6 +29,18 @@ SECRETS. The return value carries public facts and the SEALED keyring (sealed to
 caller persists it, e.g. into the drive's `keyring` secret). It never returns or logs a mnemonic, a private
 key or an unsealed content key; `enc_private_hex` is used only to check the pair and that the sealed keyring
 opens, in memory.
+
+A SEAT BORN POST-QUANTUM NATIVE (design PD1/PD2, build plan N2). A service seat has no person to write words down,
+so its separate 24-word PQ seed is minted with it into Secret Manager (`<account>-pq-words`, the name
+`operator_vault.pq_words_secret_name` gives; `ops/pq-words.py mint-secret` writes one through gcloud's stdin) and
+the caller passes it here as `pq_seed`. Then the seat's enc pair IS the PQ seed's X25519 pair (checked), Packet 1
+is a join_request 1.2.0 carrying the PQ-seed hybrid entry under a signature that covers it, the sealed keyring
+must be v2 in EVERY entry (a v1 entry to a PQ-seed recipient is refused: the fail-closed rule; the custodian's
+accept seals v2 once its toolbox carries build plan N3b), a re-seal is v2, and the keyring is opened with the
+bundle from the PQ seed alone. The backup gate for a seat with no human is NOT a person: it is the recovery drill
+`check_seat_pq_seed` (the PQ words read back from Secret Manager open every keyring entry and give the seat's
+`enc_key`), and the custodian, who holds every key the seat is granted in its own keyring and escrow and can
+re-seal it (`_reseal`), is the second, independent recipient.
 """
 from __future__ import annotations
 
@@ -109,14 +121,59 @@ def _principal_book_uuid(chain: Any, stack: Any, channel: int) -> str:
     return _canonical_book_uuid(mnembook.genesis_hash(), int(channel))
 
 
-def _check_keyring_opens(keyring: list, enc_private_hex: str, seat_keypair: Any = None) -> None:
-    """Every sealed entry must open with the seat's enc private key under its own book's context — the
-    keyring the caller persists has to be one the service can actually read. In memory only."""
-    from content.keygrants import _context  # noqa: PLC0415
-    from content.keywrap import unwrap_key_scheme  # noqa: PLC0415
+def _pq_identity(pq_seed: Any, enc_public_hex: str, seat_keypair: Any) -> "tuple[bytes, dict]":
+    """(the 96-byte bundle, the PQ-seed `enc_keys[]` entry) of a seat born post-quantum native. The seat's enc key
+    must be its PQ seed's X25519 key, and the PQ seed must not be its account's own. Raises `ServiceSeatError`
+    naming no key."""
+    from mnem_core.pq_seed import derive_pq_identity, pq_seed_enc_key_entry  # noqa: PLC0415
+    try:
+        ident = derive_pq_identity(pq_seed)
+        entry = pq_seed_enc_key_entry(pq_seed, account_public=bytes(seat_keypair.public_key),
+                                      enc_key_hex=enc_public_hex.lower())
+    except Exception:  # noqa: BLE001 — never echo the reason, which may quote the words
+        raise ServiceSeatError("the seat's PQ seed does not give its enc key (or is its account's own seed); "
+                               "nothing was written") from None
+    return ident.private_bundle, entry
 
-    priv = bytes.fromhex(enc_private_hex)
-    if seat_keypair is not None:     # a v2 (hybrid) entry opens only with the 96-byte bundle, derived from the seat's own seed
+
+def check_seat_pq_seed(keyring: list, *, pq_seed: Any, enc_public_hex: str) -> None:
+    """THE BACKUP GATE of a seat born post-quantum native (it has no human): its PQ seed, as read back from Secret
+    Manager, gives its `enc_key` and opens EVERY entry of its sealed keyring, and every entry is v2. The caller
+    reads the secret (this library resolves nothing) and runs this after the seat and after any re-seal. Raises
+    `ServiceSeatError`; in memory only.
+
+    ORDER (for the provisioner, build plan N4d): run it FIRST with `keyring=[]`, BEFORE seating, so the PQ words
+    read back from Secret Manager are known to give the seat's `enc_key` before anything is sealed to it; then again
+    on the keyring the seat returns. IN N2 a PQ seat's FIRST run refuses its keyring, because the custodian toolbox's
+    `join_accept` still seals Packet 2 v1 until build plan N3b; a re-run reuses the seat and re-seals v2. So the room
+    and provisioner steps that depend on PQ seats (G3, N4d) must follow N3b."""
+    from mnem_core.pq_seed import derive_pq_identity  # noqa: PLC0415
+    try:
+        ident = derive_pq_identity(pq_seed)
+    except Exception:  # noqa: BLE001 — never echo the reason
+        raise ServiceSeatError("the PQ words read back from Secret Manager are not a PQ seed") from None
+    if ident.x25519_public.hex() != enc_public_hex.lower():
+        raise ServiceSeatError("the PQ words read back from Secret Manager do not give the seat's enc key")
+    _check_keyring_opens(keyring, ident.x25519_private.hex(), bundle=ident.private_bundle, require_v2=True)
+
+
+def _check_keyring_opens(keyring: list, enc_private_hex: str, seat_keypair: Any = None, *,
+                         bundle: Optional[bytes] = None, require_v2: bool = False) -> None:
+    """Every sealed entry must open with the seat's enc private key under its own book's context — the
+    keyring the caller persists has to be one the service can actually read. In memory only. A seat born
+    post-quantum native passes its PQ-seed `bundle` and `require_v2`: a v1 entry is refused (fail closed)."""
+    from content.keygrants import _context  # noqa: PLC0415
+    from content.keywrap import WRAP_SCHEME_V2, unwrap_key_scheme  # noqa: PLC0415
+
+    if require_v2:
+        v1 = [str(e.get("bookUUID")) for e in keyring if not isinstance(e, dict) or e.get("scheme") != WRAP_SCHEME_V2]
+        if v1:
+            raise ServiceSeatError(
+                f"the keyring seals {len(v1)} book key(s) to this post-quantum seat without the v2 scheme "
+                f"({', '.join(v1[:5])}); refused (a PQ-seed recipient is never sealed v1). The custodian's toolbox "
+                "must seal v2 (build plan N3b); a re-run reuses the seat and reseals")
+    priv = bundle if bundle is not None else bytes.fromhex(enc_private_hex)
+    if bundle is None and seat_keypair is not None:     # a v2 (hybrid) entry opens only with the 96-byte bundle, derived from the seat's own seed
         try:
             from content.recipient_keys import bundle_from_seed  # noqa: PLC0415
             priv = bundle_from_seed(bytes(seat_keypair.seed_hex), priv) or priv
@@ -134,16 +191,20 @@ def _check_keyring_opens(keyring: list, enc_private_hex: str, seat_keypair: Any 
 
 
 def _reseal(stack: Any, *, principal_book: str, principal_channel: int, deployment: dict,
-            enc_public_hex: str, address: str) -> list:
+            enc_public_hex: str, address: str, hybrid_public_hex: Optional[str] = None) -> list:
     """The seat's keyring sealed afresh from the custodian's own keys — the principal book's and the request
     book's — to the enc key on file. How a reused seat recovers a keyring its caller lost. Raises on a key
-    the custodian does not hold."""
+    the custodian does not hold. A seat born post-quantum native passes its hybrid key: every entry is then v2,
+    and a v2 seal that fails raises (never a v1 fallback). The entry keeps the toolbox's wire shape (`channel`
+    an int)."""
     out = [seal_book_key_entry(principal_book, int(principal_channel), enc_public_hex,
-                               stack.key_for(principal_book), book_label=f"principal book for {address[:8]}")]
+                               stack.key_for(principal_book), book_label=f"principal book for {address[:8]}",
+                               hybrid_public_hex=hybrid_public_hex, classical=hybrid_public_hex is None)]
     rb_book, rb_channel = deployment.get("custodian_request_book"), deployment.get("custodian_request_channel")
     if rb_book and rb_channel:
         out.append(seal_book_key_entry(rb_book, int(rb_channel), enc_public_hex, stack.key_for(rb_book),
-                                       book_label="request book (mailbox up)"))
+                                       book_label="request book (mailbox up)", hybrid_public_hex=hybrid_public_hex,
+                                       classical=hybrid_public_hex is None))
     return out
 
 
@@ -240,7 +301,8 @@ def seat_service_identity(*, chain: Any, stack: Any, custodian_signer: Any, sudo
                           sleep: Optional[Callable[[float], None]] = None,
                           tier: str = "reader", plancks: Optional[int] = None,
                           existing: Optional[dict] = None,
-                          on_provisioned: Optional[Callable[[dict], None]] = None) -> dict:
+                          on_provisioned: Optional[Callable[[dict], None]] = None,
+                          pq_seed: Any = None) -> dict:
     """Seat a service identity whose keys the caller holds; idempotent.
 
     `chain` is a `CloudChain` (or fake), `stack` the custodian's stack (a `LiveStack` or a bare `Stack`),
@@ -253,12 +315,19 @@ def seat_service_identity(*, chain: Any, stack: Any, custodian_signer: Any, sudo
     caller can record the coordinates durably and pass them back as `existing` on a re-run: a half-done seat
     must never get a second principal book.
 
+    `pq_seed` (the seat's 24 PQ words or mini secret, from its `<account>-pq-words` secret): the seat is born
+    post-quantum native (module note); its enc pair must be the PQ seed's.
+
     Returns `{address, principal_channel, principal_book, reused}`, plus the sealed `keyring` when it
     seated. Raises `ServiceSeatError` with a sentence saying what landed."""
     verify = verify or _live_sr25519_verify
     address = seat_keypair.ss58_address
     enc_public_hex = enc_public_hex.lower()
     _check_enc_pair(enc_private_hex, enc_public_hex)
+    bundle, entry = (None, None)
+    if pq_seed is not None:
+        bundle, entry = _pq_identity(pq_seed, enc_public_hex, seat_keypair)
+    hybrid_hex = entry["key"] if entry else None
     client = _client(chain)
 
     # 1 · ALREADY SEATED? Write nothing when the chain and the principal record already say so.
@@ -284,8 +353,10 @@ def seat_service_identity(*, chain: Any, stack: Any, custodian_signer: Any, sudo
         # the keyring, sealed afresh from the custodian's keys (no chain write): a caller that lost it recovers it
         try:
             keyring = _reseal(stack, principal_book=principal_book, principal_channel=int(current),
-                              deployment=deployment, enc_public_hex=enc_public_hex, address=address)
-            _check_keyring_opens(keyring, enc_private_hex, seat_keypair)
+                              deployment=deployment, enc_public_hex=enc_public_hex, address=address,
+                              hybrid_public_hex=hybrid_hex)
+            _check_keyring_opens(keyring, enc_private_hex, seat_keypair, bundle=bundle,
+                                 require_v2=entry is not None)
             out["keyring"] = keyring
         except Exception as exc:  # noqa: BLE001 — the seat stands; only the keyring could not be resealed
             _log.warning("service seat %s (%s) is seated, but its keyring could not be resealed (%s)", name,
@@ -297,7 +368,8 @@ def seat_service_identity(*, chain: Any, stack: Any, custodian_signer: Any, sudo
 
     dep_name = deployment["deployment_name"]
     packet = build_join_request(dep_name, address, enc_public_hex, created_at=_now_iso(),
-                                profile={"full_name": name})
+                                profile={"full_name": name},
+                                enc_keys=[{k: entry[k] for k in ("scheme", "key", "derivation")}] if entry else None)
     sign_join_request(packet, lambda m: seat_keypair.sign(m).hex())
 
     # A principal book from an earlier run that stopped part-way — named by the caller (`existing`, which must be
@@ -381,10 +453,10 @@ def seat_service_identity(*, chain: Any, stack: Any, custodian_signer: Any, sudo
             "back with the seat's enc key; the chain writes landed — check the book's projection and re-run, "
             "which reuses the seat")
     keyring = accepted["keyring"]
-    _check_keyring_opens(keyring, enc_private_hex, seat_keypair)
+    _check_keyring_opens(keyring, enc_private_hex, seat_keypair, bundle=bundle, require_v2=entry is not None)
     _log.info("service seat %s (%s) seated on principal channel %s", name, address, channel_id)
     return {"address": address, "principal_channel": channel_id, "principal_book": book_uuid,
             "reused": False, "keyring": keyring}
 
 
-__all__ = ["ServiceSeatError", "read_principal_enc_key", "seat_service_identity"]
+__all__ = ["ServiceSeatError", "check_seat_pq_seed", "read_principal_enc_key", "seat_service_identity"]

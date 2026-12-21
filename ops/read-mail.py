@@ -40,8 +40,13 @@ def cmd_read(book, key, signer, args) -> int:
     priv_hex = s.get("enc_private_hex")
     if not priv_hex:
         raise SystemExit("join-keys.json has no enc_private_hex — you need your X25519 private key to open mail")
-    from content.recipient_keys import recipient_private
-    my_priv = recipient_private(s)
+    if _OPS not in sys.path:
+        sys.path.insert(0, _OPS)        # `_pq_publish` sits beside this script, however it was loaded
+    from _pq_publish import ReaderRefused, reader_private
+    try:
+        my_priv = reader_private(s, keyfile=args.keyfile)
+    except ReaderRefused as e:
+        raise SystemExit(str(e))
 
     # walk the date-sharded /mail/ subtree — the same (path, kuri) leaf scan list_requests uses over requests/.
     paths = sorted(p for p, _kuri in book.walk() if p.startswith("/mail/") and p.endswith(".yobj"))
@@ -53,7 +58,7 @@ def cmd_read(book, key, signer, args) -> int:
         ctx = mail.mail_context(rec["uuid"])
         try:
             plaintext = mail.open_mail(rec["sealed_body"], rec["wrapped_keys"][my_addr], my_priv, context=ctx,
-                                   scheme=(rec.get("wrap_schemes") or {}).get(my_addr))
+                                   scheme=(rec.get("schemes") or {}).get(my_addr))   # mail 1.2.0 `schemes`
         except (keywrap.KeyUnwrapError, crypto.DecryptionError) as e:
             print(f"! could not open {path} ({type(e).__name__}) — skipping", file=sys.stderr)
             continue

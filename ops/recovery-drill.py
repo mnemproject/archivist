@@ -17,6 +17,15 @@ never enough to recover one.
   gcloud secrets versions access latest --secret custodian-mnemonic | \\
     ops/recovery-drill.py --rpc ws://127.0.0.1:9944 --store gs://<bucket>/ --keyring /dev/shm/k.json \\
       --compare-secret portkey-chain-validator-1-session:/dev/shm/seed
+
+A custodian BORN post-quantum native (design PD1/PD2, build plan N2) has its home key granted v2 to the hybrid key
+of its separate 24-word PQ seed, not to its account words: give the PQ words on stdin with `--pq-words` (and
+`--custodian <ss58>`, which PQ words cannot give). The drill then also FAILS unless that home grant is v2: a v1
+grant to the PQ seed's X25519 key opens with the PQ bundle too, so "it opens" alone would not show it is
+post-quantum.
+
+  gcloud secrets versions access latest --secret custodian-mnemonic-pq-words | \\
+    ops/recovery-drill.py --pq-words --custodian <ss58> --rpc ws://127.0.0.1:9944 --store gs://<bucket>/ …
 """
 from __future__ import annotations
 
@@ -37,12 +46,14 @@ fp = _ke.fp
 def drill(stack: Any, custodian: str, *, recovery_private: Optional[bytes] = None,
           recovery_public: Optional[bytes] = None, home_key: Optional[bytes] = None,
           compare_secrets: Optional[dict] = None, compare_keyring: bool = False,
-          write_keyring: str = "") -> dict:
+          write_keyring: str = "", require_v2: bool = False) -> dict:
     """`compare_keyring=True` = the stack's keyring is a COMPARISON source: every channel must then match it,
     and a channel the comparison does not hold FAILS (a missing comparison is never a pass). Without it the
     report says `compared: false` and `ok` means "every channel opens" — nothing more is claimed.
     `write_keyring` = after every channel opens, write the opened keys to a NEW keyring there (create-only,
-    0600, a locatable name) — Mode C's fresh keyring. Never written on a failed drill."""
+    0600, a locatable name) — Mode C's fresh keyring. Never written on a failed drill.
+    `require_v2` = the recovery key is a PQ seed's: the home grant to `recovery_public` must be v2 (post-quantum),
+    or the drill fails (`home_grant_scheme` reports it either way)."""
     from content.book_id import book_uuid
     from content.escrow import open_keyring
     m = stack.mnembook
@@ -70,6 +81,16 @@ def drill(stack: Any, custodian: str, *, recovery_private: Optional[bytes] = Non
                 "error": str(exc), "channels": [], "secrets": [], "unopened_entries": [], "escrowed_secrets": []}
     have = compare_keyring
     rows, ok = [], True
+    grant_scheme = None
+    if recovery_public is not None:
+        from content.escrow import read_escrow
+        from content.keygrants import merge_grants, scheme_for
+        from content.keywrap import WRAP_SCHEME_V1
+        merged = merge_grants(read_escrow(book)[2], home_bk) or {}
+        grant_scheme = scheme_for(merged, recovery_public) or WRAP_SCHEME_V1
+        if require_v2:
+            from content.keywrap import WRAP_SCHEME_V2
+            ok = grant_scheme == WRAP_SCHEME_V2
     for ch in range(1, int(m.total_channels() or 0) + 1):
         bk = book_uuid(genesis, ch)
         k = opened["keys"].get(bk)
@@ -99,7 +120,7 @@ def drill(stack: Any, custodian: str, *, recovery_private: Optional[bytes] = Non
         os.chmod(write_keyring, 0o600)
         written = write_keyring
     return {"ok": ok, "compared": have, "home": {"channel": int(home_cid), "book_uuid": home_bk}, "root": root,
-            "channels": rows, "secrets": secrets, "unopened_entries": sorted(opened["failed"]),
+            "home_grant_scheme": grant_scheme, "channels": rows, "secrets": secrets, "unopened_entries": sorted(opened["failed"]),
             "escrowed_secrets": sorted(opened["secrets"]), "keyring_written": written}
 
 
@@ -110,6 +131,9 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--keyring", default="", help="the live keyring JSON to compare against (optional)")
     ap.add_argument("--custodian", default="", help="ss58 (default: derived from the words)")
     ap.add_argument("--home-key-file", default="", help="open with the home key instead of the words")
+    ap.add_argument("--pq-words", action="store_true",
+                    help="stdin carries the custodian's 24 PQ words (a custodian born post-quantum native), not its "
+                         "account words; needs --custodian, and fails unless the home grant is v2")
     ap.add_argument("--compare-secret", action="append", default=[], help="name:/path of a live secret")
     ap.add_argument("--index-db", default="")
     ap.add_argument("--write-keyring", default="",
@@ -138,6 +162,17 @@ def main(argv: Optional[list] = None, *, chain_client: Any = None, stdin: Any = 
                 raise SystemExit("FAIL: --home-key-file holds neither 32 raw bytes nor 64 hex")
         if not custodian:
             raise SystemExit("FAIL: --home-key-file needs --custodian")
+    elif args.pq_words:
+        if not custodian:
+            raise SystemExit("FAIL: --pq-words needs --custodian (the PQ words do not give the account)")
+        words = _ke.read_words(stdin)
+        from content.escrow import recovery_keypair_from_pq_seed
+        try:
+            priv, pub = recovery_keypair_from_pq_seed(words)
+        except Exception:  # noqa: BLE001 — never echo the reason, which may quote the words
+            raise SystemExit("FAIL: stdin did not carry a 24-word PQ seed") from None
+        finally:
+            del words
     else:
         words = _ke.read_words(stdin)
         from substrateinterface import Keypair
@@ -161,7 +196,8 @@ def main(argv: Optional[list] = None, *, chain_client: Any = None, stdin: Any = 
         from content.keyring import KeyRing
         stack = _ke.build(args, chain_client=chain_client, keyring=KeyRing.single(os.urandom(32)))
     r = drill(stack, custodian, recovery_private=priv, recovery_public=pub, home_key=home_key,
-              compare_secrets=compare, compare_keyring=bool(args.keyring), write_keyring=args.write_keyring)
+              compare_secrets=compare, compare_keyring=bool(args.keyring), write_keyring=args.write_keyring,
+              require_v2=bool(args.pq_words))
     print(json.dumps(r, indent=2))
     return 0 if r["ok"] else 1
 

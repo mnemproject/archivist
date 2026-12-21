@@ -172,10 +172,15 @@ class JsonlStateBook:
 
 
 def build_seal_task(request: dict, *, book_uuid: str, tier: str, grant_block: Optional[str],
-                    key_custody_ref: Optional[str], at: str) -> dict:
+                    key_custody_ref: Optional[str], at: str, seat_channel: Optional[int] = None) -> dict:
     """The `seal_task` record filed into `seal-queue/` after a book grant — everything a human needs
     to run `ops/seal-content-key.py` and finish the grant (then flip the request to `done`). It never
-    carries key bytes: `key_custody_ref` is the custody POINTER registered on-chain, not the material."""
+    carries key bytes: `key_custody_ref` is the custody POINTER registered on-chain, not the material.
+    `seat_channel` is the custodian's REAL ch1 (its seating record, from AUTOAPPROVER_SEAT_REGISTRY), printed in
+    the note so the human never types one; unknown, the note says the CLI's default (MNEM_INVENTORY_CHANNEL)."""
+    ch1 = int(seat_channel) if seat_channel else None
+    seat = (f"--seat-channel {ch1}" if ch1 else
+            "(no --seat-channel: it defaults to MNEM_INVENTORY_CHANNEL, the custodian's own principal channel)")
     return {
         "kind": "seal_task",
         "request_uuid": request.get("uuid"),
@@ -187,6 +192,10 @@ def build_seal_task(request: dict, *, book_uuid: str, tier: str, grant_block: Op
         "key_custody_ref": key_custody_ref,
         "status": "awaiting_seal",
         "created_at": at,
-        "note": "human runs ops/seal-content-key.py, seals the per-book key to the requester, "
+        "seat_channel": ch1,
+        "note": f"human runs ops/seal-content-key.py --principal-of <requester> {seat} (the "
+                "principal the custodian's seating record vouches for, by the key deliverer's own checks; a "
+                "delivery the deliverer HELD is refused there too, never sealed; never a file the requester hands "
+                "over), which seals the per-book key v2 to a post-quantum recipient and refuses to seal one v1, "
                 "then flips the request status pending in_progress -> done. NEVER automated.",
     }

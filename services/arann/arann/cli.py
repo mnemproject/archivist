@@ -13,6 +13,8 @@
     arann delete  <deployment> --confirm <deployment> [--stop]   remove its data folder; the vault stays
     arann node join <deployment> --spec <raw.json> --rpc <url> --bootnode <multiaddr> [--full]
                                     a node of someone else's chain here, and nothing else (then: arann up)
+    arann cloud-console create-owner|reset-password|reset-2fa|show <deployment> --email E
+                                    the logins of a self-host console on your own Google Cloud project, guided
     arann secrets <deployment> list|set|remove [name]   names, places and ages (--json); `set` reads the
                                     value from stdin, never from the command line
     arann keep    <deployment> on|off|status   keep a RESIDENT deployment healthy: a per-user timer runs
@@ -1932,11 +1934,19 @@ def _recover(m: Manifest, phrase: str) -> int:
     if not rec:
         raise NotReady(f"{m.deployment} is not founded yet — run: arann found {m.deployment}")
     _ours_and_running(m)
+    if rec.get("pq_native_since"):
+        try:
+            fnd.first_pq_seed(rec, phrase)          # a rotated PQ seed is not the root's: refuse, never drill a retired one
+        except fnd.FoundError as e:
+            print(f"RECOVERY CHECK REFUSED — {e}", file=sys.stderr)
+            return 1
     print("  checking recovery: your recovery words alone must reopen every book key …")
     with fnd.exported(dict(m.exports), unset=_dropped(m)):
         placed = _placed_store(m)                         # the escrow lives in the placed GCP bucket, if any
         store = f"gs://{placed[0]}" if placed else rec["store"]
-        rep = fnd.recovery_check(phrase=phrase, rpc_ws=rec["rpc"], store=store, keyring=Path(rec["keyring"]))
+        rep = fnd.recovery_check(phrase=phrase, rpc_ws=rec["rpc"], store=store, keyring=Path(rec["keyring"]),
+                                 custodian=rec.get("custodian_addr") or "",
+                                 pq_native=bool(rec.get("pq_native_since")))   # a v2 home grant: the PQ words
     fnd.record_recovery(m.data, rep)
     if not rep.get("ok"):
         detail = rep.get("error") or json.dumps({k: v for k, v in rep.items() if k != "raw"})[:1500]
@@ -2164,6 +2174,19 @@ def cmd_begin(a) -> int:
             _check_words(m, phrase)
         except (NotReady, ValueError) as e:
             print(str(e), file=sys.stderr)
+            return 1
+        if not record and len(phrase.split()) != 24:
+            # a NEW founding is post-quantum native and needs a 24-word root (found.pq_phrase refuses a 12-word one):
+            # say so now, before the toolchain is fetched or the chain spec is built, not after they exist. An
+            # archive that is already founded keeps whatever root it was founded with.
+            n = len(phrase.split())
+            if has_chain:
+                print(f"{m.deployment}'s chain was made with a {n}-word root and was never founded, and a new archive "
+                      f"needs a 24-word root phrase. To start over with new words: arann delete {m.deployment}, "
+                      f"then arann begin {m.deployment}.", file=sys.stderr)
+            else:
+                print(f"a new archive needs a 24-word root phrase (this one has {n} words). Nothing was made; give "
+                      f"your 24 words, or run `arann begin {m.deployment}` for new ones.", file=sys.stderr)
             return 1
     elif has_chain or record:
         print(f"{m.deployment} already has its recovery words (its chain exists). To continue, give them back: "
@@ -4159,6 +4182,21 @@ def _deployment(name: str) -> str:
     return name
 
 
+def cmd_cloud_console(a) -> int:
+    """`arann cloud-console create-owner|reset-password|reset-2fa|show <dep> --email E`: the logins of a self-host
+    console deployed to the person's own Google Cloud project (docs/cloud-console-owner-design.md)."""
+    from . import cloudowner as co
+    try:
+        t = co.target_from(data_dir(a.deployment), a.deployment, project=a.project, source=a.source)
+        if a.commit:
+            t.commit = a.commit
+        return co.execute(t, a.action, a.email, fx=co.Effects(), name=a.name, to_clipboard=a.to_clipboard, yes=a.yes,
+                          revoke=True if a.revoke else (False if a.keep_login else None))
+    except co.OwnerError as e:
+        print(f"cloud-console: {e}", file=sys.stderr)
+        return 1
+
+
 def cmd_config(a) -> int:
     """`arann config show | plan` (arann/archconfig.py, plan §6A): reads, validates, prints. Writes nothing."""
     from . import archconfig as ac
@@ -4748,6 +4786,21 @@ def main(argv=None) -> int:
                          "(a resident deployment only)")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(fn=cmd_backup)
+    sp = sub.add_parser("cloud-console", help="the logins of a self-host console on your own Google Cloud project: "
+                        "create-owner, reset-password, reset-2fa, show (guided; no environment variables)")
+    sp.add_argument("action", choices=("create-owner", "reset-password", "reset-2fa", "show"))
+    sp.add_argument("deployment", type=_deployment)
+    sp.add_argument("--email", required=True)
+    sp.add_argument("--project", help="the console's Google Cloud project (default: what the deploy recorded)")
+    sp.add_argument("--source", help="your mnem-cloud checkout (default: what the deploy recorded)")
+    sp.add_argument("--commit", help="the mnem-cloud commit the console runs (default: what the deploy recorded)")
+    sp.add_argument("--name", help="create-owner only (refused for the others): the person's display name")
+    sp.add_argument("--to-clipboard", action="store_true", help="reset-password: a generated password goes to the clipboard, never printed")
+    sp.add_argument("--yes", action="store_true", help="I read the sheet above: go on without asking")
+    end = sp.add_mutually_exclusive_group()
+    end.add_argument("--revoke", action="store_true", help="revoke the Google login at the end without asking")
+    end.add_argument("--keep-login", action="store_true", help="leave the Google login in place without asking")
+    sp.set_defaults(fn=cmd_cloud_console)
     sp = sub.add_parser("config", help="where each service runs, local or cloud: show, or plan a change (writes nothing)")
     cf = sp.add_subparsers(dest="config_cmd", required=True)
     sp = cf.add_parser("show", help="the current config and service table, and what the validator says")

@@ -301,12 +301,14 @@ def _build_stack_from_env():  # pragma: no cover — live-chain wiring, exercise
         if os.environ.get("MNEM_DEPLOYMENT"):
             vault_id = (os.environ.get("MNEM_VAULT_WHO") or "custodian", os.environ["MNEM_DEPLOYMENT"])
         # K2 ESCROW: every key this run mints is also sealed under the keyring holder's principal-book key and
-        # filed on chain (docs/k2-keyring-escrow-build-plan.md). The signer is built from recovery words, so its
-        # words-derived X25519 key is what the home key is granted to.
-        from content.escrow import EscrowConfig
+        # filed on chain (docs/k2-keyring-escrow-build-plan.md). The home key is granted to the custodian's
+        # recovery key: for a custodian BORN post-quantum native (MNEM_OPERATOR_PQ_NATIVE_SINCE) the hybrid key of
+        # its separate PQ seed (MNEM_OPERATOR_PQ_WORDS[_FILE]), written v2; for any other custodian its account
+        # words' X25519 key, as before [transition: PQ4] (content.custodian_escrow, build plan N2).
+        from content.custodian_escrow import custodian_escrow_from_env
         return build_stack(cfg, chain_client=si, keyring=KeyRing.load(os.environ["MNEM_KEYRING_PATH"]),
                            keyring_paths=_keyring_paths(), vault_id=vault_id,
-                           escrow=EscrowConfig.from_signer(kp)), kp
+                           escrow=custodian_escrow_from_env(kp)), kp
     key = bytes.fromhex(os.environ["MNEM_CONTENT_KEY_HEX"]) if os.environ.get("MNEM_CONTENT_KEY_HEX") \
         else generate_key()
     print("WARNING: no MNEM_KEYRING_PATH — single-key mode. create/install mint per-book keys that CANNOT be "

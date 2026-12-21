@@ -291,6 +291,8 @@ def test_build_live_stack_escrows_by_default_from_its_signer(monkeypatch):
     monkeypatch.setitem(sys.modules, "content.keyring",
                         types.SimpleNamespace(KeyRing=types.SimpleNamespace(load=lambda p: None)))
     signer = types.SimpleNamespace(ss58_address=CUST, seed_hex=SEED, sign=lambda m: b"")
+    for var in ("MNEM_OPERATOR_PQ_NATIVE_SINCE", "MNEM_OPERATOR_PQ_WORDS", "MNEM_OPERATOR_PQ_WORDS_FILE"):
+        monkeypatch.delenv(var, raising=False)
     livestack.build_live_stack(rpc="ws://node:9944", signer=signer)
     assert seen["escrow"].custodian == CUST and seen["escrow"].recovery_public == PUB
     livestack.build_live_stack(rpc="ws://node:9944",               # a dev-URI signer: builds, escrow UNSET
@@ -298,6 +300,44 @@ def test_build_live_stack_escrows_by_default_from_its_signer(monkeypatch):
     assert seen["escrow"] is None                                     # → any per-book mint refuses (D3)
     livestack.build_live_stack(rpc="ws://node:9944", signer=signer, escrow=False)
     assert seen["escrow"] is False
+
+
+def test_build_live_stack_escrows_a_born_native_custodian_to_its_pq_seed(monkeypatch):
+    """Build plan N2: a custodian born post-quantum native gets the PQ-seed config (home grant v2), and one without
+    its PQ seed is REFUSED, never quietly given the account-seed config."""
+    import sys
+    import types
+    sub = pytest.importorskip("substrateinterface")
+    from content.escrow import recovery_keypair_from_pq_seed
+    from custodian_toolbox import livestack
+    seen = {}
+    monkeypatch.setitem(sys.modules, "mnembook.client", types.SimpleNamespace(dial_substrate=lambda url: None))
+    monkeypatch.setitem(sys.modules, "bootstrap.stack",
+                        types.SimpleNamespace(build_stack=lambda cfg, **kw: seen.update(kw) or
+                                              types.SimpleNamespace(inventory=None)))
+    monkeypatch.setitem(sys.modules, "bootstrap.plan", types.SimpleNamespace(default_config=lambda *a, **k: 0))
+    monkeypatch.setitem(sys.modules, "content.index_sync", types.SimpleNamespace(pusher_from_env=lambda **k: None))
+    monkeypatch.setitem(sys.modules, "content.keyring",
+                        types.SimpleNamespace(KeyRing=types.SimpleNamespace(load=lambda p: None)))
+    for var in ("MNEM_OPERATOR_PQ_NATIVE_SINCE", "MNEM_OPERATOR_PQ_WORDS", "MNEM_OPERATOR_PQ_WORDS_FILE"):
+        monkeypatch.delenv(var, raising=False)
+    kp = sub.Keypair.create_from_mnemonic(sub.Keypair.generate_mnemonic(), ss58_format=42)
+    pq = sub.Keypair.generate_mnemonic(words=24)
+    livestack.build_live_stack(rpc="ws://node:9944", signer=kp, pq_seed=pq, pq_native_since="2026-12-17T00:00:00Z")
+    assert seen["escrow"].recovery_public == recovery_keypair_from_pq_seed(pq)[1]
+    assert seen["escrow"].recovery_hybrid_public is not None
+    with pytest.raises(ValueError, match="born post-quantum native"):
+        livestack.build_live_stack(rpc="ws://node:9944", signer=kp, pq_native_since="2026-12-17T00:00:00Z")
+    livestack.build_live_stack(rpc="ws://node:9944", signer=kp, pq_seed=pq)      # no marker: account-seed config
+    assert seen["escrow"].recovery_hybrid_public is None
+    # the caller passes nothing: the environment's wiring is read, as ops/app.py and the autoapprover read it
+    monkeypatch.setenv("MNEM_OPERATOR_PQ_NATIVE_SINCE", "2026-12-17T00:00:00Z")
+    monkeypatch.setenv("MNEM_OPERATOR_PQ_WORDS", pq)
+    livestack.build_live_stack(rpc="ws://node:9944", signer=kp)
+    assert seen["escrow"].recovery_hybrid_public is not None
+    monkeypatch.delenv("MNEM_OPERATOR_PQ_WORDS")
+    with pytest.raises(ValueError, match="born post-quantum native"):
+        livestack.build_live_stack(rpc="ws://node:9944", signer=kp)
 
 
 # ---- gate round 1 (#938 review) -------------------------------------------------------------------------
@@ -404,5 +444,9 @@ def test_join_accept_uses_the_guard_on_its_existing_path():
     import inspect
 
     from custodian_toolbox.tools import onboarding
-    src = inspect.getsource(onboarding.join_accept)
-    assert 'refuse_escrow_home(stack, book_uuid, where="join_accept")' in src
+    # join_accept is a thin wrapper (it holds the SeatTrace) over _join_accept, which carries the body: the
+    # wrapper must delegate to it, and the body must call the guard in the `existing` branch itself
+    assert "_join_accept(" in inspect.getsource(onboarding.join_accept)
+    src = inspect.getsource(onboarding._join_accept)
+    branch = src[src.index("if existing:"):src.index("else:", src.index("if existing:"))]
+    assert 'refuse_escrow_home(stack, book_uuid, where="join_accept")' in branch

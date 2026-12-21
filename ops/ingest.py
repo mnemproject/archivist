@@ -78,8 +78,13 @@ def _documents_from(records) -> list:
     """The commit changelog's leaf deltas from the drained `done` records — each filer reports its `path`
     (or `paths` for the default batch); the drain files FRESH content, so `change="added"`. `kuri` rides
     only when the record carries a real content kuri. Best-effort + schema-valid: the authoritative root
-    transition is `to_root` + the `changed` folders `anchor_book` computes; this is the human-readable log."""
+    transition is `to_root` + the `changed` folders `anchor_book` computes; this is the human-readable log.
+
+    A record may also carry `typedef: {path, kuri, change}` (mnem-core 0.25 `mail_filer`: the mailbox's older
+    `mail` type doc it superseded so a mail 1.2.0 leaf validates). That type leaf was filed in the same batch and
+    rides the same anchor, so it is attested here too, once per path, with the filer's own `change`."""
     docs = []
+    typedefs: set = set()
     for r in records:
         if r.get("status") != "done":
             continue
@@ -88,6 +93,13 @@ def _documents_from(records) -> list:
             doc = {"path": p, "change": "added"}
             if _blake3_kuri(r.get("kuri")):
                 doc["kuri"] = r["kuri"]
+            docs.append(doc)
+        td = r.get("typedef")
+        if isinstance(td, dict) and td.get("path") and td["path"] not in typedefs:
+            typedefs.add(td["path"])
+            doc = {"path": td["path"], "change": td.get("change") or "modified"}
+            if _blake3_kuri(td.get("kuri")):
+                doc["kuri"] = td["kuri"]
             docs.append(doc)
     return docs
 

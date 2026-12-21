@@ -1896,11 +1896,13 @@ def _folder_gate(deployment: str):
 def live_app():  # pragma: no cover — wires the live chain, stores and the stored seat from env
     """The service arann runs. Env (local.yaml): TOOLBOX_TOKEN, MNEM_RPC, MNEM_CLOUD_STORE_REF, MNEM_KEYRING_PATH,
     MNEM_SHARED_INDEX_URL, TOOLBOX_CUSTODIAN, TOOLBOX_SUDO, TOOLBOX_RECOVERY_PUBLIC (the key escrow's recovery
-    public key, which arann derives from the custodian's stored seat at launch: no word reaches this process)."""
+    public key, which arann derives from the custodian's stored seat at launch: no word reaches this process) and
+    TOOLBOX_RECOVERY_HYBRID_PUBLIC (a post-quantum native custodian's hybrid recovery key, else empty)."""
     token = os.environ["TOOLBOX_TOKEN"]
     rpc = os.environ["MNEM_RPC"]
     custodian, sudo = os.environ["TOOLBOX_CUSTODIAN"], os.environ["TOOLBOX_SUDO"]
     recovery = os.environ.get("TOOLBOX_RECOVERY_PUBLIC", "")
+    recovery_hybrid = os.environ.get("TOOLBOX_RECOVERY_HYBRID_PUBLIC", "")
 
     # decision 11: sudo never rides the signing queue. A sudo step is PARKED in the archive's data
     # (`<data>/sudo/acts`) and signed on the Archivist (`arann sudo sign`, or its Sudo tab); the run says "parked".
@@ -1918,8 +1920,11 @@ def live_app():  # pragma: no cover — wires the live chain, stores and the sto
         root = ParkingSigner(SudoActs(acts), address=sudo, deployment=os.environ["TOOLBOX_DEPLOYMENT"],
                              genesis=os.environ["TOOLBOX_GENESIS"], origin={"by": "console", "run": run_id})
         # with no recovery key the escrow is UNCONFIGURED (None): a mint is then refused, never made without
-        # its chain copy (K2)
-        escrow = (EscrowConfig(custodian=custodian, signer=cust, recovery_public=bytes.fromhex(recovery))
+        # its chain copy (K2). A custodian founded post-quantum native (build plan N3b) also has its PQ seed's
+        # hybrid key: the home grant is then v2 to it. An older founding keeps its X25519-only (v1) key; against a
+        # home leaf that already holds a v2 grant mnem-core refuses a v1 add, so a missed key is loud.
+        escrow = (EscrowConfig(custodian=custodian, signer=cust, recovery_public=bytes.fromhex(recovery),
+                               recovery_hybrid_public=bytes.fromhex(recovery_hybrid) if recovery_hybrid else None)
                   if recovery else None)
         keyring = os.environ.get("MNEM_KEYRING_PATH", "")
         stack = build_live_stack(rpc=rpc, cloud_store_ref=os.environ.get("MNEM_CLOUD_STORE_REF", ""),

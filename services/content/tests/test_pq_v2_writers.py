@@ -86,7 +86,7 @@ def test_keyring_entries_seal_v2_and_record_the_scheme():
     e2 = seal_book_key_entry(BOOK, 1, xpub.hex(), KEY, hybrid_public_hex=bpub.hex())
     assert e2["scheme"] == WRAP_SCHEME_V2
     assert keygrants.unwrap_keyring_entry(e2, bpriv) == KEY
-    e1 = seal_book_key_entry(BOOK, 1, xpub.hex(), KEY)
+    e1 = seal_book_key_entry(BOOK, 1, xpub.hex(), KEY, classical=True)
     assert "scheme" not in e1 and keygrants.unwrap_keyring_entry(e1, bpriv) == KEY
     with pytest.raises(ValueError):
         seal_book_key_entry(BOOK, 1, "00" * 32, KEY, hybrid_public_hex=bpub.hex())
@@ -102,14 +102,19 @@ def test_a_malformed_published_hybrid_key_falls_back_to_v1_and_an_empty_recipien
 
 
 def test_the_escrow_home_grant_extends_a_leaf_without_losing_a_v2_grant_or_its_label():
-    """`escrow.home_grant_yobj` (used by the bootstrap stack's plan_escrow) rewrites a keygrants leaf from `existing`
-    and seals v1 for the recovery key. A v2 grant already in that leaf must keep its scheme label and still open."""
+    """`escrow.home_grant_yobj` (used by the bootstrap stack's plan_escrow) rewrites a keygrants leaf from `existing`.
+    A v2 grant already in that leaf must keep its scheme label and still open. Since mnem-core 0.24 (post-quantum
+    build plan N1b/N2) a v1 recovery grant is REFUSED beside a v2 one (a missed `from_signer` call site would add a
+    harvestable v1 grant of the home key); a second recipient is added v2 with its hybrid key."""
     from content import escrow
     xpub, bpriv, bpub = _ids()
     home_key = b"h" * 32
     existing = keygrants.add_grant(keygrants.empty_grants(BOOK), home_key, xpub, hybrid_public=bpub)
     r_priv, r_pub = derive_recipient_keypair(b"\x05" * 32)
-    out = escrow.home_grant_yobj(BOOK, home_key, r_pub, existing)
-    assert out["schemes"] == {xpub.hex(): WRAP_SCHEME_V2}               # the label survives the rewrite
-    assert keygrants.unwrap_content_key(out, bpriv, xpub) == home_key  # the v2 grant still opens as v2
-    assert keygrants.unwrap_content_key(out, r_priv, r_pub) == home_key  # the new recovery grant is v1
+    with pytest.raises(escrow.EscrowError, match="post-quantum"):
+        escrow.home_grant_yobj(BOOK, home_key, r_pub, existing)
+    r_bpriv, r_bpub = derive_recipient_keypair_v2(b"\x05" * 32)
+    out = escrow.home_grant_yobj(BOOK, home_key, r_pub, existing, hybrid_public=r_bpub)
+    assert out["schemes"] == {xpub.hex(): WRAP_SCHEME_V2, r_pub.hex(): WRAP_SCHEME_V2}  # the label survives
+    assert keygrants.unwrap_content_key(out, bpriv, xpub) == home_key      # the v2 grant still opens as v2
+    assert keygrants.unwrap_content_key(out, r_bpriv, r_pub) == home_key   # the new recovery grant, v2 too

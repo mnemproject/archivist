@@ -837,12 +837,14 @@ name; ask for the chain name on its own. Then stand up only the missing steps, t
    from content.artifact_naming import artifact_name
    # persistence is wired IN at build time — found_deployment REFUSES a stack with empty keyring_paths
    # (the mummai-founding guard): every mint then auto-persists to every path + the vault, at mint time.
-   from content.escrow import EscrowConfig
+   from content.custodian_escrow import custodian_escrow_config
    stack = build_stack(cfg, chain_client=…, keyring=…,
                        keyring_paths=[f"<DEP>/{artifact_name('<archive-name>', 'keyring')}",
                                       "<off-system backup path>"],
                        vault_id=("custodian", "<archive-name>"),    # + ~/mnem/custodian/<archive-name>/…
-                       escrow=EscrowConfig.from_signer(<CUSTODIAN key, built from its recovery words>))  # K2
+                       escrow=custodian_escrow_config(<CUSTODIAN key, built from its recovery words>,  # K2
+                                                      pq_seed=<its 24 PQ words>,              # born PQ-native:
+                                                      pq_native_since=<its marker's instant>))  # from_pq_seed
    f = found_deployment(stack, sudo=<SUDO addr>, custodian=<CUSTODIAN addr>,
                         sudo_signer=<SUDO key>, custodian_signer=<CUSTODIAN key>,
                         committed_at="<ISO-8601>", sudo_fund=<plancks>, custodian_fund=<plancks>)
@@ -855,10 +857,15 @@ name; ask for the chain name on its own. Then stand up only the missing steps, t
    stack REFUSES to mint without `escrow=` (`escrow=False` is the named opt-out, for throwaway chains only).
    With it, every key founding mints is sealed under the custodian principal book's own key and filed there on
    chain (sudo's ch1/ch2 keys wait in `stack.escrow_pending` until the custodian's book exists, then land with
-   it), and that home key is granted to the X25519 key derived from the custodian's recovery words. After founding:
+   it), and that home key is granted to the custodian's recovery key: for a custodian born post-quantum native
+   (its `pq_native` marker) the hybrid key of its separate 24-word PQ seed, sealed v2 (`EscrowConfig.from_pq_seed`;
+   without its PQ seed the config is refused, never quietly built from the account words); for any other custodian
+   the X25519 key derived from its recovery words (`EscrowConfig.from_signer`, v1 until PQ4). After founding:
    `ops/keyring-escrow.py check` (exit 0), then `stage --secret <chain>-validator-1-session:validator-session-seed:…`
    + `push` to escrow the validator seed (a one-validator chain halts without it), then `ops/recovery-drill.py`
-   with the words + `--keyring <the live keyring>` → exit 0 with `compared: true`. If `check` ever reports a
+   with the words + `--keyring <the live keyring>` → exit 0 with `compared: true` (a born-native custodian: its
+   PQ words on stdin with `--pq-words --custodian <ss58>`, which also fails unless the home grant is v2). If
+   `check` ever reports a
    STALE entry (a re-mint the chain missed), `stage` refuses until you name it with `--supersede <book>`, and
    it refuses even then if the book's sealed content opens with the CHAIN's key (your keyring is the old one). The off-system keyring copy below is still required — it is the fast restore and the
    home key's only off-chain home — but from here it no longer needs a refresh per minted book.

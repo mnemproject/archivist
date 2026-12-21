@@ -115,7 +115,8 @@ def _reconciliation_checklist(app_id: str, operator: str, declared_roles, regist
                              f"# {class_label} book {b} (read — roles {sorted(held & _VIEWER_ROLES)})")
             # every readable SEALED book needs its content key sealed to the operator's enc pubkey.
             lines.append(f"#     ops/seal-content-key.py --book-uuid {b} --channel {ch} "
-                         f"--enc-key <operator enc hex from their principal> --key-file <that book's key>")
+                         f"--principal-of {operator} --seat-channel <your ch1 channel> --key-file <that book's key>"
+                         f"   # the principal your seating record vouches for")
 
     _emit(code_books, _CODE_ROLES, "code")
     _emit(data_books, _DATA_ROLES, "data")

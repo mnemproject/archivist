@@ -94,7 +94,8 @@ def _chain_checklist(old: str, new: str, new_enc: str, rekeyed, registrations, *
                     continue
                 seen.add(b)
                 lines.append(f"#    ops/seal-content-key.py --book-uuid {b} --channel {ch} "
-                             f"--enc-key {new_enc} --key-file <that book's key>")
+                             f"--enc-key {new_enc} --principal-of {new} --seat-channel <your ch1 channel> "
+                             f"--key-file <that book's key>   # the principal your seating record vouches for")
     if not new_channel_set:
         lines.append(f"#  NOTE: {new} has NO PrincipalChannelOf yet — after set_principal_channel + filing "
                      f"its principal, run ops/seed-whoami.py --operator {new} to project its whoami.")

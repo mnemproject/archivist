@@ -246,7 +246,8 @@ def restore_keyring(*, chain: Any, stack: Any, request: dict, deployment: dict,
             not_held.append(uuid)
             continue
         # 6 · sealed to the enc key on record, bound to its own book
-        keyring.append(seal_book_key_entry(uuid, ch, enc_key, bytes(key),
+        # sealed by the verified principal on record (N3b): v2 to a PQ-native identity, never v1
+        keyring.append(seal_book_key_entry(uuid, ch, enc_key, bytes(key), recipient=verdict.get("principal"),
                                            book_label=_label(uuid, ch, principal_channel, deployment)))
         books.append(uuid)
         sealed_channels.append(ch)

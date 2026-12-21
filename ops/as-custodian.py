@@ -37,14 +37,6 @@ _OPS = os.path.dirname(os.path.abspath(__file__))
 _REPO = os.path.dirname(_OPS)
 sys.path.insert(0, _OPS)
 
-import _vault_cli as vcli  # noqa: E402 — the ONE door into the operator vault
-from content import operator_vault as ov  # noqa: E402
-
-#: The custodian-side ops scripts — each one's own docstring says it is the CUSTODIAN side. Closed on purpose.
-CUSTODIAN_SCRIPTS = ("seed-whoami.py", "propagate-custodian-config.py", "file-principal.py", "file-whoami.py",
-                     "assign-app-role.py", "rotate-operator.py", "backfill-operator-seats.py",
-                     "service-spec.py", "refile-orphans.py")
-
 _VENV = os.path.join(_REPO, "services", "index", ".venv")
 
 
@@ -61,7 +53,22 @@ def ensure_venv() -> None:
             and not os.environ.get("MNEM_AS_CUSTODIAN_REEXEC")):
         os.environ["MNEM_AS_CUSTODIAN_REEXEC"] = "1"
         os.execv(py, [py, os.path.abspath(__file__), *sys.argv[1:]])
-    vcli.refuse(f"as-custodian needs substrate-interface: run it with {py} (ops/setup.sh builds it)")
+    # refused HERE, without the vault door: `_vault_cli` aliases mnem_core, which a bare interpreter lacks too,
+    # so importing it first ended in a traceback instead of this refusal
+    print(f"as-custodian needs substrate-interface: run it with {py} (ops/setup.sh builds it)", file=sys.stderr)
+    raise SystemExit(2)
+
+
+if __name__ == "__main__":
+    ensure_venv()           # before the vault imports below: they need this venv's packages too
+
+import _vault_cli as vcli  # noqa: E402 — the ONE door into the operator vault
+from content import operator_vault as ov  # noqa: E402
+
+#: The custodian-side ops scripts — each one's own docstring says it is the CUSTODIAN side. Closed on purpose.
+CUSTODIAN_SCRIPTS = ("seed-whoami.py", "propagate-custodian-config.py", "file-principal.py", "file-whoami.py",
+                     "assign-app-role.py", "rotate-operator.py", "backfill-operator-seats.py",
+                     "service-spec.py", "refile-orphans.py")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -94,5 +101,4 @@ def main(argv=None, *, run=subprocess.call, secret_reader=None) -> int:
 
 
 if __name__ == "__main__":
-    ensure_venv()
     raise SystemExit(main())

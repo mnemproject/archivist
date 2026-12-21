@@ -128,8 +128,8 @@ processor 8070. All bind 127.0.0.1.
 **A live check on a THROWAWAY deployment**, never the person's real one: point `ARANN_HOME`, `HOME`,
 `MNEM_VAULT` and `MNEM_OPERATOR_VAULT` at a scratch folder; `arann init <dep>`, then write `arann-state.json`
 in its folder as `{"backend": "session", "up": false}` so nothing is installed into launchd. The one place
-you generate words is here, for a throwaway test archive only: write a fresh phrase into a `chmod 600`
-scratch file without printing it, and `begin <dep> --phrase-file <it>`. Then `eval "$(arann env <dep>)"`
+you generate words is here, for a throwaway test archive only: write a fresh 24-word phrase (`content.seed_words.new_mnemonic()`; `Keypair.generate_mnemonic()`
+gives 12, which `begin` refuses for a new archive) into a `chmod 600` scratch file without printing it, and `begin <dep> --phrase-file <it>`. Then `eval "$(arann env <dep>)"`
 and run `tests/test_live_*.py` with `ARANN_FOUNDING=<its founding.json>` and `ARANN_LIVE_WRITE=<dep>`.
 Finish with `down`, check no port or process is left, and delete the scratch folder (words included).
 

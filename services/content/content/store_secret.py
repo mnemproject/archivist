@@ -31,12 +31,35 @@ def seal_secret(secret_value, custodian_enc_public: bytes, *, app_book_uuid: str
     """OPERATOR side: seal `secret_value` (str or bytes) to the CUSTODIAN's X25519 `enc_key` (from the
     custodian's principal), bound to (app_book_uuid, config_key). Returns base64 ciphertext safe to put in a
     PUBLIC request's params — only the custodian can open it. The plaintext never leaves the operator's
-    process except sealed."""
+    process except sealed. This is the v1 seal to a raw X25519 key [transition]: given the custodian's principal
+    record, use `seal_secret_for`, which seals v2 to a PQ-native custodian and never v1."""
     if not secret_value:
         raise ValueError("nothing to seal (empty secret)")
     raw = secret_value.encode("utf-8") if isinstance(secret_value, str) else bytes(secret_value)
     sealed = seal_key_to(raw, custodian_enc_public, context=secret_context(app_book_uuid, config_key))
     return base64.b64encode(sealed).decode("ascii")
+
+
+def seal_secret_for(secret_value, custodian: dict, *, app_book_uuid: str, config_key: str,
+                    hybrid: bool = True) -> dict:
+    """OPERATOR side, post-quantum (build plan N3b): seal `secret_value` to the CUSTODIAN's verified principal
+    RECORD (`enc_key`, `enc_keys[]`), bound to (app_book_uuid, config_key). v2 (X25519 + ML-KEM-1024) to the
+    custodian's PQ-seed hybrid key, NEVER v1 when the custodian carries a PQ-seed entry (`KeyDeliveryError`), else
+    by the tier rule (`content.recipient_seal`). Returns `{"sealed": base64[, "scheme": ...]}`: put both in the
+    request's params, and the custodian opens with `unseal_secret(..., scheme=params.get("scheme"))`. `scheme` is
+    present only for a v2 seal."""
+    from .recipient_seal import seal_to
+    if not secret_value:
+        raise ValueError("nothing to seal (empty secret)")
+    if not isinstance(custodian, dict):
+        raise ValueError("custodian must be the custodian's principal record (enc_key, enc_keys[])")
+    raw = secret_value.encode("utf-8") if isinstance(secret_value, str) else bytes(secret_value)
+    sealed, scheme = seal_to(raw, custodian, context=secret_context(app_book_uuid, config_key), hybrid=hybrid,
+                             what=f"the secret {config_key!r} for app {app_book_uuid}")
+    out = {"sealed": base64.b64encode(sealed).decode("ascii")}
+    if scheme is not None:
+        out["scheme"] = scheme
+    return out
 
 
 def unseal_secret(sealed_b64: str, custodian_enc_private: bytes, *, app_book_uuid: str,

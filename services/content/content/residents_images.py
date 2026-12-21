@@ -142,6 +142,8 @@ def open_oriented(data: bytes, fmt: str, *, max_side: int, max_pixels: int, too_
         if fit and fmt == "JPEG":
             im.draft("RGB", (fit, fit))
         im.load()                                                  # the pixels, now that the canvas is known small
+        if fmt == "WEBP":
+            _drop_webp_decoder(im)                                 # its own canvases go BEFORE the reduce copies
         if fit and max(im.size) >= 2 * fit:
             small = _reduce_in_strips(im, max(im.size) // fit)    # never a second full-canvas buffer
             im.close()                                             # … and the canvas is let go NOW,
@@ -156,6 +158,21 @@ def open_oriented(data: bytes, fmt: str, *, max_side: int, max_pixels: int, too_
         raise ImageRefused(422, too_large.format(w=w, h=h)) from None
     except Exception:  # noqa: BLE001 — truncated, corrupt, or a decoder's complaint: one answer
         raise ImageRefused(422, unreadable) from None
+
+
+def _drop_webp_decoder(im) -> None:
+    """Let go of what Pillow's WebP reader still holds once the pixels are loaded. Since Pillow 11 every WebP is read
+    through libwebp's animation decoder, which keeps its own canvas AND the previous frame (two full canvases), and the
+    reader keeps the decoded frame's bytes as its file (a third): with the loaded image, a 12 MP RGBA WebP is four
+    canvases (~185 MiB) at once, and they stayed alive under the reduce and re-encode that follow, which pushed the
+    peak past `PEAK_BOUND_MIB` (residents_thread tests). A loaded still image needs none of them (one frame: `sniff`
+    and the header check take only the first). Best effort: on a Pillow without these attributes nothing changes,
+    and the memory-bound test says so."""
+    if getattr(im, "_decoder", None) is not None:
+        im._decoder = None
+    if isinstance(getattr(im, "fp", None), io.BytesIO):
+        im.fp = None                                               # the decoded frame's bytes (the reader's BytesIO)
+    give_back()
 
 
 _libc: dict = {}

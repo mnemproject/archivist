@@ -133,6 +133,27 @@ def _find_principal(book: Any) -> Optional[dict]:
     return None
 
 
+def _agent_wrap_v2(mail_yobj: dict, recipient: str) -> bool:
+    """True only when the mail LABELS the recipient's wrap v2 (`schemes`) AND the wrapped key blob is one (the
+    hybrid magic and the exact v2 length of a wrapped 32-byte key), as `envelope.deliver_email` checks an email:
+    a cleartext label alone is never trusted."""
+    import base64
+    import binascii
+
+    from content.keywrap import WRAP_SCHEME_V2, wrap_scheme_of
+    if (mail_yobj.get("schemes") or {}).get(recipient) != WRAP_SCHEME_V2:
+        return False
+    try:
+        blob = base64.b64decode(str((mail_yobj.get("wrapped_keys") or {}).get(recipient) or ""), validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    return wrap_scheme_of(blob) == WRAP_SCHEME_V2 and len(blob) == _V2_MAIL_WRAP_LEN
+
+
+#: a v2 wrap of a 32-byte per-message key (mnem-core `envelope._V2_MAIL_WRAP_LEN`): 1,664 bytes
+_V2_MAIL_WRAP_LEN = 1664
+
+
 class MailDrain:
     """Deliver spooled inbound mail into operators' correspondence surfaces.
 
@@ -481,14 +502,22 @@ class MailDrain:
                     "html": packet.get("html"), "to": packet.get("envelope_to") or "",
                     "from": packet.get("from") or "", "envelope_from": packet.get("envelope_from") or "",
                     "headers_subset": packet.get("headers_subset") or {}}
-        sealed = envelope.seal_email_body(body_doc, bytes.fromhex(enc_key),
-                                          context=envelope.email_context(uuid))
+        # Seal to the verified PRINCIPAL RECORD, never the bare 32-byte key (build plan N3b): mnem-core chooses
+        # the scheme from its `enc_keys[]` (v2 to the PQ-seed hybrid key, v1 only to a principal with no
+        # qualifying hybrid key) and refuses v1 to a principal carrying a PQ-seed entry. A refusal defers.
+        from content.keydelivery import KeyDeliveryError
+        try:
+            sealed = envelope.seal_email_body(body_doc, principal, context=envelope.email_context(uuid))
+        except KeyDeliveryError as exc:
+            raise envelope.EmailDeliveryError(
+                f"principal {principal_addr} cannot be sealed v2 and is never sealed v1 — defer: {exc}") from exc
         quarantined = (packet.get("verdicts") or {}).get("dmarc") == "fail"
         record = envelope.build_email_record(
             uuid=uuid, received_at=received_at,
             verdicts=packet.get("verdicts") or {}, quarantined=quarantined,
             message_id_hash=packet.get("message_id_hash") or "",
-            sealed_body=sealed["sealed_body"], wrapped_key=sealed["wrapped_key"])
+            sealed_body=sealed["sealed_body"], wrapped_key=sealed["wrapped_key"],
+            scheme=sealed.get("scheme"))
 
         committed_at = _now()
         if book.has_path(envelope.email_path(received_at, uuid)):
@@ -504,6 +533,7 @@ class MailDrain:
         (raises → defer). Idempotent: a leaf already at that path is not filed again. Returns the path."""
         from content import envelope
         from content.keydelivery import deliverable_enc_key
+        from content.keydelivery import carries_pq_seed_entry
         from content.mail import MAIL_LOCAL_TYPE, MAIL_YTYPE
 
         principal = _find_principal(book)
@@ -511,6 +541,11 @@ class MailDrain:
             raise envelope.EmailDeliveryError(
                 f"principal {recipient} not deliverable (unverified / no enc_key) — defer")
         yobj = build_agent_mail(packet)
+        if carries_pq_seed_entry(principal) and not _agent_wrap_v2(yobj, recipient):
+            # fail closed (design PD1, build plan N3b): a recipient carrying a PQ-seed key is never handed a v1 wrap
+            raise envelope.EmailDeliveryError(
+                f"refused: the message to {recipient} is not wrapped v2, but {recipient} carries a PQ-seed "
+                f"encryption key and is never sealed v1; the sender must seal to their principal — defer")
         path = agent_mail_path(packet["sent_at"], yobj["uuid"])
         if book.has_path(path):
             return path

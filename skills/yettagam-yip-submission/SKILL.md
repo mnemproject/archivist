@@ -1,7 +1,7 @@
 ---
 name: yettagam-yip-submission
 expose: operator
-description: Submit (propose) a YIP — the contributor side of graduating a private yType into the open yettagam.net schema. Use when deciding whether a type should be published at all, generalizing it for reuse, opening the proposal PR, and WAITING for it to be processed (a 15-minute watch on the PR and the live manifest, answering review, then re-mirroring into mnem-archivist once it is live). The submitter never merges or deploys; the maintainer reviews, merges, and deploys (see yettagam-yip-governance for that side, and yettagam-software-design to design the type).
+description: Submit (propose) a YIP — the contributor side of graduating a private yType into the open yettagam.net schema. Use when deciding whether a type should be published at all, generalizing it for reuse, opening the proposal PR, and WAITING for it to be processed (a 15-minute watch on the PR and the live manifest, answering review, then re-mirroring into mnem-archivist once it is live). The author never merges on the strength of their own review and never deploys from this skill; editors (YIP-0039 §2) number, review, merge, and deploy (see yettagam-yip-governance for that side, and yettagam-software-design to design the type).
 ---
 
 # Submitting a YIP
@@ -9,9 +9,10 @@ description: Submit (propose) a YIP — the contributor side of graduating a pri
 A YIP (Yettagam Improvement Proposal) is how a type **graduates from private org IP
 into the open, shared schema**. This skill is the *submitter's* side: decide whether
 to publish, generalize the type, author + validate the files, open the PR — then
-**wait for it to be processed** without touching the merge. The maintainer decides, merges, and deploys;
-the submitter watches, answers review, and finishes the consumer side once it is live. (When you are also the
-maintainer, hand off to [yettagam-yip-governance](../yettagam-yip-governance/SKILL.md)
+**wait for it to be processed** without touching the merge. Editors (accounts with write access, YIP-0039 §2)
+number it, move its status, merge, and deploy; an approver (an editor who is not an author) reviews it. The
+author watches, answers review, and finishes the consumer side once it is live. (When you are also an
+editor, hand off to [yettagam-yip-governance](../yettagam-yip-governance/SKILL.md)
 for the merge/deploy steps.)
 
 ## Workflow map & progress (render in chat)
@@ -43,8 +44,8 @@ boxed region is THIS skill's (contributor) side.
 │                         │  live → re-mirror        │   │
 │                         └──────────────────────────┘   │
 └──────────────────────────────────────┬─────────────────┘
-                     maintainer's side ▼  (never the submitter's)
-   review → Final → merge → deploy   (yettagam-yip-governance — maintainer)
+                         editors' side ▼  (YIP-0039 §2)
+   number → Review → Last Call → approve → Final → merge → deploy   (yettagam-yip-governance — editor)
    design the type itself → yettagam-software-design
 ```
 
@@ -82,7 +83,7 @@ and yObj libraries each org builds stay their own. The YIP is that boundary.
 ## Second gate: generalize before you propose
 
 A type proven in one app usually carries assumptions that don't belong in a global
-type. Strip them out so the type is reusable — the maintainer will expect this, and
+type. Strip them out so the type is reusable — the editors and approver will expect this, and
 the YIP must state what was generalized out. Patterns from YIP-0001:
 
 - a site-specific ladder (`sensitivity_ceiling`, an S0–S5 scale) → a generic optional
@@ -112,20 +113,25 @@ mechanics; reuse that runbook. A proposal is submittable only once:
 
 ## Open the PR
 
-You are the submitter. Open against `main` in `MetariumProject/yettagam-net-website`
-(local `~/Projects/yettagam-net-website`); leave the number as `XXXX` —
-the maintainer assigns it.
+You are the author. Open a **draft** PR against `main` in
+`MetariumProject/yettagam-net-website` (find the local checkout as in
+[yettagam-yip-governance](../yettagam-yip-governance/SKILL.md), `$YETTAGAM_REPO`); leave
+the number as `XXXX` — an editor assigns it at Review (YIP-0039 §4). Include
+`yips/yip-XXXX/examples/validate.py` pinned per YIP-0039 §8 (every file it reads pinned by
+SHA-256, any other YIP's example files it reuses included; only the packages in
+`scripts/requirements.txt`, adding one there if it needs another), and run
+`scripts/check-yips.py` before you push.
 
 ```bash
-cd ~/Projects/yettagam-net-website
+cd "$YETTAGAM_REPO"
 git checkout -b add-type/<name>          # or schema/<slug>
 git add ytypes/ yips/
 git commit -m "feat(schema): propose YIP-XXXX <title>"
 git push -u origin add-type/<name>
-gh pr create --base main --title "YIP-XXXX: <title>" --body "<see PR body below>"
+gh pr create --draft --base main --title "YIP-XXXX: <title>" --body "<see PR body below>"
 ```
 
-**PR body must include** (the maintainer reviews against these):
+**PR body must include** (the approver and editors review against these):
 
 - **Motivation** — the problem; which app proved the type and what made it general.
 - **Specification** — each type's name/label/kind/parent; new or changed fields with
@@ -137,16 +143,20 @@ gh pr create --base main --title "YIP-XXXX: <title>" --body "<see PR body below>
   same-major version.
 - **Files** and **Validation** — the files touched, and that all validate.
 
-Status stays Draft; the maintainer moves it Review → Last Call → Final, merges, and
-deploys. Don't self-merge or deploy unless you *are* the maintainer (then switch to
-`yettagam-yip-governance`). Opening the PR pushes to the schema repository, so do it on
+Status stays Draft; an editor moves it Review → Last Call (at least 7 days, 14 for a
+Meta YIP or a major bump) → Final, merges, and deploys. An author **never merges their
+own YIP on the strength of their own review** (YIP-0039 §6): it merges with an approving
+review from an approver (an editor who is not an author), or, if no approver is available,
+after a further 7-day wait announced when Last Call opens, with no objection. So an author
+who is also an editor may merge under that second route. For the editor side, see `yettagam-yip-governance`. Opening the PR pushes to the schema repository, so do it on
 the person's word.
 
 ## Wait for it to be processed
 
 A YIP is not done when the PR opens. It is done when the schema it proposes is **live**
-and its consumers use it. So after opening, watch it. Don't merge it yourself, and don't
-make the person remember it.
+and its consumers use it. So after opening, watch it. Don't merge it from this skill (an
+author who is also an editor merges only under YIP-0039 §6, through yettagam-yip-governance),
+and don't make the person remember it.
 
 **Watch every 15 minutes, in the background.** Check two signals: the PR's state and the
 live manifest's `version` (the one the YIP sets in `ytypes/index.json`). Run it as ONE
@@ -193,12 +203,12 @@ foreground sleep, and never a reason to stop. Every `RESULT:` line is a stop: ac
 | `RESULT:` | what to do |
 |---|---|
 | `review activity` (a new comment, `CHANGES_REQUESTED`, `APPROVED`) | Read it. Answer on the PR; revise on the SAME branch if asked (re-run the builder and `validate.py`, push, say what changed). Restart the watch. |
-| — (seen while acting) a number assigned (`XXXX` → `00NN`) | The maintainer renames the files. Don't fight the rename, and pull it before any further push. |
+| — (seen while acting) a number assigned (`XXXX` → `00NN`) | An editor assigned the number at Review (YIP-0039 §4) and renamed the files. Don't fight the rename, and pull it before any further push. |
 | `merged but not live after a day` | The merge happened but the deploy hasn't. Tell the person once, then restart the watch. |
 | `merged and live` | **Processed.** Do the consumer side below. If live is past `<V>`, re-mirror the live version. |
-| `closed without merge` | Report the maintainer's reason. The type stays private, which is a legitimate outcome. |
+| `closed without merge` | Report the editors' reason (Rejected) or the withdrawal. The type stays private, which is a legitimate outcome. |
 | `cannot read the PR` | `gh` is failing (auth, network). Tell the person; don't restart until it works. |
-| `no decision in 14 days` | Ask the person whether to nudge the maintainer or stop watching. |
+| `no decision in 14 days` | If Last Call is open, its end date (plus any stated 7-day wait) is the earliest merge: keep watching. If it was never opened, ask the person whether to nudge an editor or stop watching. |
 
 **Consumer side, once live:**
 1. Re-mirror into mnem-archivist on its own branch: `YETTAGAM_CHECKOUT=<a checkout at the
@@ -221,5 +231,5 @@ the PR number. The PR and the live manifest are the state; nothing local has to 
 3. Designed + authored per the design and governance skills; files validate; demo + backward-compat proven?
 4. `yip-XXXX.md` (Draft) + `yips/index.json` entry added; number left as `XXXX`?
 5. PR opened against `main` with motivation / spec / version impact / compatibility / files / validation?
-6. Left the merge + deploy to the maintainer, and started the 15-minute watch (PR state + live manifest)?
+6. Left the number, merge + deploy to the editors (no merge on your own review), and started the 15-minute watch (PR state + live manifest)?
 7. Once live: re-mirrored into mnem-archivist, unblocked the waiting work, recorded the outcome?

@@ -53,7 +53,7 @@ THIRD_PARTY = {
     # B10: content/*.py (and mnembook.client) are re-exports of mnem_core, so the closure reaches it. It is not in the
     # tree: install-host-pusher.sh ships the hash-pinned wheel from services/_wheels and the node installs it from there
     # (the version here is only the name the manifest records; the pin that is installed is services/_wheels/mnem-core.txt).
-    "mnem_core": "mnem-core==0.23.0",
+    "mnem_core": "mnem-core==0.25.0",
     "blake3": "blake3>=0.4",
     "cryptography": "cryptography>=42",
     "certifi": "certifi>=2024",

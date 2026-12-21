@@ -173,6 +173,10 @@ def test_a_create_book_naming_a_namespace_and_a_project_is_made_in_that_namespac
     assert ("create_under", 11, 7) in ctx.stack.calls          # created under it in one act
     reg = ctx.stack.inventory.registrations[-1]
     assert (reg["project_id"], reg["namespace_channel"], reg["role"]) == ("notes", 7, "volume")
+    # the namespace-book write seats this hand only for its length (#1445): seated, then unseated, none left
+    seats = [c for c in ctx.stack.calls if c[0] in ("add_actant", "remove_actant") and c[1] == 7]
+    assert [c[0] for c in seats] == ["add_actant", "remove_actant"]
+    assert ctx.stack.mnembook.channel_actants(7) == []
 
 
 def test_a_create_book_naming_a_namespace_the_ledger_lacks_is_routed_with_nothing_made():

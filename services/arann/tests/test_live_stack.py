@@ -58,7 +58,7 @@ def world():
     from bootstrap.stack import build_stack
     from content import operator_vault as ov
     from content.cloud_store import GcsObjectStoreClient
-    from content.escrow import EscrowConfig
+    from content.custodian_escrow import custodian_escrow_config
     from content.keyring import KeyRing
     from mnembook.client import dial_substrate
 
@@ -88,7 +88,10 @@ def world():
     assert genesis == rec["genesis"], (f"the chain at {rec['rpc']} (genesis {genesis}) is not this archive's "
                                        f"(genesis {rec['genesis']}): the founding describes another chain")
     stack = build_stack(cfg, chain_client=chain, keyring=ring, keyring_paths=keyrings,
-                        object_store_client=GcsObjectStoreClient(bucket), escrow=EscrowConfig.from_signer(kp))
+                        object_store_client=GcsObjectStoreClient(bucket),
+                        # the founding's custodian (build plan N2): a born-native one would pass its PQ seed and
+                        # marker here; arann's founding is not born-native until N3, so this is from_signer
+                        escrow=custodian_escrow_config(kp))
     return {"rec": rec, "kp": kp, "stack": stack, "data": data}
 
 

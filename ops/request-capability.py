@@ -159,8 +159,14 @@ def cmd_poll(args) -> int:  # pragma: no cover — env-wired live read
     if not priv_hex:
         raise SystemExit("join-keys.json has no enc_private_hex — you need your X25519 private key to "
                          "unwrap the sealed capability")
-    from content.recipient_keys import recipient_private
-    enc_priv = recipient_private(s)
+    _ops = os.path.dirname(os.path.abspath(__file__))
+    if _ops not in sys.path:
+        sys.path.insert(0, _ops)
+    from _pq_publish import ReaderRefused, reader_private
+    try:
+        enc_priv = reader_private(s, keyfile=args.keyfile)
+    except ReaderRefused as e:
+        raise SystemExit(str(e))
 
     book, key, _signer = _build_book_from_env(args.principal_book, args.principal_channel)
 

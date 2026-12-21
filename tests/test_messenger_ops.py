@@ -109,3 +109,50 @@ def test_open_for_me_returns_none_when_not_addressed():
     uid = msg.message_uuid("5A", ["5B"], "2026-07-06T10:00:00Z", None, "n")
     record = {"uuid": uid, "sealed_body": wire["sealed_body"], "wrapped_keys": wire["wrapped_keys"]}
     assert ops.open_for_me(record, "5Eve", outsider_priv) is None   # no wrapped key for Eve → skipped
+
+
+def test_seal_send_by_records_is_v2_to_a_pq_member_and_open_for_me_reads_the_schemes():
+    """Build plan N3b: the client seals by each party's RECORD (the service's `/enc-key` answer), so a post-quantum
+    member gets a v2 wrap named in `schemes`, and `open_for_me` opens it by that recorded scheme."""
+    from mnem_core.keywrap import ENC_KEY_SCHEME_HYBRID, WRAP_SCHEME_V2
+    from mnem_core.pq_seed import ENC_DERIVATION_PQ_SEED, derive_pq_identity
+    from mnem_core.recipient_keys import bundle_from_pq_seed
+    ops = _load_ops_messenger()
+    seed = os.urandom(32)
+    ident = derive_pq_identity(seed)
+    answer = {"address": "5Bob", "member": True, "enc_key": ident.x25519_public.hex(),
+              "enc_keys": [{"scheme": ENC_KEY_SCHEME_HYBRID, "key": ident.public_bundle.hex(),
+                            "derivation": ENC_DERIVATION_PQ_SEED}]}
+    rec = ops.recipient_record(answer)
+    assert rec == {"enc_key": answer["enc_key"], "enc_keys": answer["enc_keys"]}
+    import pytest
+    with pytest.raises(SystemExit, match="--classical"):                         # an older service does not say
+        ops.recipient_record({"enc_key": "ab" * 32})
+    assert ops.recipient_record({"enc_key": "ab" * 32}, classical=True) == {"enc_key": "ab" * 32}
+    assert ops.recipient_record({"enc_key": "ab" * 32, "enc_keys": []}) == {"enc_key": "ab" * 32, "enc_keys": []}
+    a_priv, a_pub = keywrap.generate_recipient_keypair()
+    wire = ops.seal_send("5Alice", ["5Bob"], b"hi", created_at="2026-12-18T00:00:00Z", nonce="n",
+                         recipient_enc_keys={"5Alice": a_pub, "5Bob": rec})
+    assert wire["schemes"] == {"5Bob": WRAP_SCHEME_V2}
+    record = {"uuid": msg.message_uuid("5Alice", ["5Bob"], "2026-12-18T00:00:00Z", None, "n"),
+              "sealed_body": wire["sealed_body"], "wrapped_keys": wire["wrapped_keys"], "schemes": wire["schemes"]}
+    assert ops.open_for_me(record, "5Bob", bundle_from_pq_seed(seed)) == b"hi"
+    assert ops.open_for_me(record, "5Alice", a_priv) == b"hi"
+
+
+def test_the_self_wrap_is_sealed_by_the_senders_own_record_never_a_bare_key():
+    """Every wrap shares the one message key: a PQ sender's self-wrap must come from its own filed record."""
+    import pytest
+    from mnem_core.keywrap import ENC_KEY_SCHEME_HYBRID
+    from mnem_core.pq_seed import ENC_DERIVATION_PQ_SEED, derive_pq_identity
+    ops = _load_ops_messenger()
+    ident = derive_pq_identity(os.urandom(32))
+    mine = {"address": "5Alice", "member": True, "enc_key": ident.x25519_public.hex(),
+            "enc_keys": [{"scheme": ENC_KEY_SCHEME_HYBRID, "key": ident.public_bundle.hex(),
+                          "derivation": ENC_DERIVATION_PQ_SEED}]}
+    rec = ops.self_record(200, mine, ident.x25519_public)
+    assert rec["enc_keys"] == mine["enc_keys"]
+    with pytest.raises(SystemExit, match="--no-self-copy"):                     # not resolvable: never my_pub
+        ops.self_record(404, {"detail": "no"}, ident.x25519_public)
+    with pytest.raises(SystemExit, match="--no-self-copy"):                     # a record for another key
+        ops.self_record(200, {**mine, "enc_key": "ab" * 32}, ident.x25519_public)

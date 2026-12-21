@@ -285,8 +285,16 @@ def main(argv=None) -> int:
         print("no X25519 keypair to unwrap the grant with — pass --keyfile, or bind an identity holding "
               "keys/join-keys.json.", file=sys.stderr)
         return 2
-    from content.recipient_keys import recipient_private
-    enc_priv = recipient_private(kf)          # 96-byte hybrid key when derivable (opens v1 and v2 grants), else the 32-byte key
+    _ops = os.path.dirname(os.path.abspath(__file__))
+    if _ops not in sys.path:
+        sys.path.insert(0, _ops)
+    from _pq_publish import ReaderRefused, reader_private
+    try:    # a born-native identity: the PQ-seed bundle (fail closed); else the account-seed hybrid key, as before
+        bound = os.path.join(ctx.keys_dir, "join-keys.json") if ctx is not None else None
+        enc_priv = reader_private(kf, keyfile=args.keyfile or bound, also_keyfiles=[bound] if args.keyfile and bound else None)
+    except ReaderRefused as e:
+        print(str(e), file=sys.stderr)
+        return 2
     enc_pub = bytes.fromhex(kf["enc_public_hex"])
 
     # The guest authenticates by KEY POSSESSION — we need the chain key (mnemonic) to sign the request, not

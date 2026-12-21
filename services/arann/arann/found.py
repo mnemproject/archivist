@@ -8,7 +8,16 @@ archives have 12). Nothing on the machine holds it.
     what lives on the machine, in the key vault and the operator vault, as `join-keys.json` with
     `sr25519_mnemonic` — the file shape a hosted join writes, so existing tools read it unchanged.
     A copied vault therefore exposes the custodian — never the root, never sudo.
-  The root alone recovers everything: re-derive the child phrase, and the custodian's words open every
+  - the custodian's PQ SEED (post-quantum build plan N3b, design PD1): a SEPARATE 24-word child phrase,
+    `pq_phrase(root)` (role `custodian-pq`), from which its encryption keys come (X25519 `enc_key` and
+    ML-KEM-1024). The custodian is BORN post-quantum native: its vault identity carries the born-native marker
+    (`pq_native: {since}`, recorded as `pq_native_since` in founding.json), its PQ words sit in the vault seat's
+    `keys/pq-words.json`, and the home grant of its escrow is written v2 to the PQ seed's hybrid key
+    (`EscrowConfig.from_pq_seed`), never v1. No key is bound on chain at founding (decision D-c). The founding
+    refuses a root that is not 24 words, so the seed carries 256 bits (design PD6a, the arann exception).
+    Only its FIRST seed is root-derived: after a PD1 rotation the root no longer gives the current one, and every
+    tool that re-derives from the root (repair, the move, the recovery check) refuses rather than use a retired seed.
+  The root alone recovers everything: re-derive the child phrases, and the custodian's PQ words open every
   book key through the K2 escrow (`recovery_check`).
 
 THE VAULT SEAT. The operator vault records the custodian as an OPERATOR-kind seat (the person operates
@@ -69,6 +78,39 @@ def child_phrase(root: str, role: str) -> str:
     digest = hashlib.blake2b(_scale_str(CHILD_TAG) + mini_secret(_normal(root)) + _scale_str(role.encode()),
                              digest_size=32).digest()
     return Mnemonic("english").to_mnemonic(digest)
+
+
+def pq_phrase(root: str) -> str:
+    """The custodian's FIRST PQ seed: its own 24-word child phrase (role `custodian-pq`), a sibling of its account words
+    and not derived from them (design PD1), so the root on paper re-derives it (design PD6a, the arann exception).
+    Refuses a root that is not 24 words: a 12-word root would cap the seed at 128 bits.
+
+    Only the FIRST seed: a PD1 rotation mints a fresh seed the root cannot derive. Every tool that re-derives from the
+    root checks the result against the seat's PQ words (`first_pq_seed`) and refuses when they differ."""
+    if len(_normal(root).split()) != 24:
+        raise FoundError("a post-quantum native archive needs a 24-word root phrase (this one has "
+                         f"{len(_normal(root).split())} words): its custodian's PQ seed carries the root's entropy")
+    return child_phrase(root, "custodian-pq")
+
+
+def first_pq_seed(record: dict, phrase: str, *, vault_root: Optional[str] = None) -> str:
+    """`pq_phrase(phrase)` for this archive's custodian, REFUSED when its vault seat holds different PQ words: the
+    seed was rotated (PD1), and the root re-derives only the first one. Never writes a seat or drills with a retired
+    seed. A seat that is not there or not readable is no evidence either way (a move to a new machine has none)."""
+    from content import operator_vault as ov
+    words = pq_phrase(phrase)
+    ident, root = record.get("vault_identity"), vault_root or record.get("operator_vault")
+    held = None
+    if ident and root:
+        try:
+            held = ov.read_pq_words(root, record.get("deployment"), ident)
+        except (ov.VaultError, OSError, ValueError):
+            held = None
+    if held and " ".join(str(held.get("pq_mnemonic") or "").split()) != words:
+        raise FoundError("this custodian's PQ seed was rotated: the root words re-derive only its FIRST seed, which "
+                         "no longer opens its current keys. Use the rotated seed's own backed-up words; nothing was "
+                         "written and nothing was drilled with the retired seed")
+    return words
 
 
 def bucket_for(deployment: str) -> str:
@@ -213,7 +255,7 @@ def found(*, deployment: str, data: Path, rpc_ws: str, genesis: str, phrase: str
     from bootstrap.plan import default_config
     from bootstrap.stack import build_stack
     from content.cloud_store import GcsObjectStoreClient
-    from content.escrow import EscrowConfig
+    from content.custodian_escrow import custodian_escrow_config
     from content.keyring import KeyRing
     from content.operator_vault import identity_dirname
 
@@ -227,11 +269,16 @@ def found(*, deployment: str, data: Path, rpc_ws: str, genesis: str, phrase: str
         require_placed_store(*placed_store)
     else:
         require_local_object_store()
-    vault_root = preflight_vault(operator_vault)
     root = _normal(phrase)
+    pq_phrase(root)             # a born-native founding needs a 24-word root: refused before the vault or the chain
+    vault_root = preflight_vault(operator_vault)
     sudo_kp = Keypair.create_from_uri(root + "//sudo", ss58_format=42)
     cust_words = child_phrase(root, "custodian")
     cust_kp = Keypair.create_from_mnemonic(cust_words, ss58_format=42)
+    pq_words = pq_phrase(root)
+    pq_since = _now()           # the born-native marker: this founding mints the custodian's PQ seed
+    # the escrow's home grant goes v2 to the PQ seed's hybrid key (refuses a PQ seed that is the account's own)
+    escrow = custodian_escrow_config(cust_kp, pq_seed=pq_words, pq_native_since=pq_since)
 
     if chain_client is None:
         from mnembook.client import dial_substrate
@@ -261,7 +308,8 @@ def found(*, deployment: str, data: Path, rpc_ws: str, genesis: str, phrase: str
     stack = build_stack(cfg, chain_client=chain_client, keyring=ring,
                         keyring_paths=[str(keyring_path)], vault_id=("custodian", deployment, ident),
                         object_store_client=GcsObjectStoreClient(bucket),
-                        escrow=EscrowConfig.from_signer(cust_kp), auto_sign=True)
+                        # born post-quantum native (build plan N3b): the home grant is v2 to the PQ seed only
+                        escrow=escrow, auto_sign=True)
     for who, addr in (("sudo", sudo_kp.ss58_address), ("custodian", cust_kp.ss58_address)):
         if stack.mnembook.principal_channel_of(addr):
             raise FoundError(f"the {who} {addr} already has a principal book on this chain, but no founding "
@@ -280,6 +328,7 @@ def found(*, deployment: str, data: Path, rpc_ws: str, genesis: str, phrase: str
         "deployment": deployment, "genesis": genesis, "rpc": rpc_ws, "store": f"gs://{bucket}",
         "committed_at": committed_at, "sudo_addr": sudo_kp.ss58_address,
         "custodian_addr": cust_kp.ss58_address,
+        "pq_native_since": pq_since,
         "books": {who: {k: f[who][k] for k in ("inv_cid", "inv_book_uuid", "req_cid", "req_book_uuid")}
                   for who in ("sudo", "custodian")},
         # NS6: /system and /directory, made first on a namespace chain (the custodian's books sit in /system)
@@ -299,7 +348,7 @@ def found(*, deployment: str, data: Path, rpc_ws: str, genesis: str, phrase: str
 
     drop_placeholder(record["keyring_locations"] or [str(keyring_path)], placeholder)
     finish_vault(places, record, cust_words=cust_words, cust_kp=cust_kp, vault_root=vault_root,
-                 tick_url=tick_url)
+                 tick_url=tick_url, pq_words=pq_words)
     return places.record()
 
 
@@ -315,13 +364,25 @@ def drop_placeholder(paths: list, placeholder: str) -> None:
 
 
 def finish_vault(places: Places, record: dict, *, cust_words: str, cust_kp: Any, vault_root: str,
-                 tick_url: str = "", merge: bool = False) -> str:
+                 tick_url: str = "", merge: bool = False, pq_words: Optional[str] = None) -> str:
     """Write (or repair) the vault seat and mark it in the founding record. ORDER MATTERS: the seat is
     recorded before the watchlist is written, so a watchlist on disk always means the processor can read
-    its key (the watcher waits on the watchlist)."""
+    its key (the watcher waits on the watchlist).
+
+    A custodian founded post-quantum native (`pq_native_since` in the record) needs its PQ words (`pq_phrase` of the
+    root): its seat is refused without them, never written with account-seed encryption keys."""
+    since = record.get("pq_native_since")
+    if since and not pq_words:
+        raise FoundError("this archive's custodian is post-quantum native: its vault seat needs its PQ words "
+                         "(re-derived from the root words)")
+    if pq_words and not since:
+        # a PQ seed without the born-native marker in founding.json: refused, never an account-seed seat
+        raise FoundError("founding.json carries no born-native marker (pq_native_since) for a custodian given PQ "
+                         "words; refusing to write its vault seat with account-seed encryption keys")
     ident = write_vaults(deployment=record["deployment"], genesis=record["genesis"], rpc_ws=record["rpc"],
                          cust_words=cust_words, cust_kp=cust_kp, keyring_path=Path(record["keyring"]),
-                         books=record["books"]["custodian"], operator_vault=vault_root, merge=merge)
+                         books=record["books"]["custodian"], operator_vault=vault_root, merge=merge,
+                         pq_words=pq_words if since else None, pq_native_since=since)
     record = places.record()
     record["vault_identity"] = ident
     record["operator_vault"] = vault_root
@@ -371,7 +432,8 @@ def merge_keyrings(have: Optional[dict], new: dict) -> dict:
 
 
 def write_vaults(*, deployment: str, genesis: str, rpc_ws: str, cust_words: str, cust_kp: Any,
-                 keyring_path: Path, books: dict, operator_vault: str, merge: bool = False) -> str:
+                 keyring_path: Path, books: dict, operator_vault: str, merge: bool = False,
+                 pq_words: Optional[str] = None, pq_native_since: Optional[str] = None) -> str:
     """The custodian's seat: the KEY vault first (`$MNEM_VAULT`, the mandatory first home), then the
     operator vault — identity, keys, keyring, deployment endpoints, principal + request books, active
     identity, and a backup note.
@@ -379,18 +441,31 @@ def write_vaults(*, deployment: str, genesis: str, rpc_ws: str, cust_words: str,
     `merge=True` is for a MOVE onto a machine that may already hold this deployment (a restored vault, or
     a person already joined to it): the vault keyring is merged, not replaced; the active identity is set
     only when none is; and the deployment's endpoints are left alone (the switch-over writes them, once
-    the new side is the archive)."""
+    the new side is the archive).
+
+    BORN POST-QUANTUM NATIVE (`pq_words` and `pq_native_since`, build plan N3b): the seat's encryption keys come from
+    the PQ seed (`enc_public_hex` is its X25519 half, derivation `pq_seed.ENC_DERIVATION_PQ_SEED`), the identity is
+    created with the born-native marker, and the PQ words are written to its `keys/pq-words.json` (once; a repair
+    or a move that finds the same words there leaves them). Otherwise the account-seed keys, as before."""
     from content import operator_vault as ov
     from content.escrow import seed_of
     from content.keywrap import ENC_DERIVATION, derive_recipient_keypair
     from content.vault import deposit
 
-    enc_priv, enc_pub = derive_recipient_keypair(seed_of(cust_kp))
+    if bool(pq_words) != bool(pq_native_since):
+        raise FoundError("a post-quantum native seat needs both its PQ words and its born-native marker")
+    if pq_words:
+        from mnem_core.pq_seed import ENC_DERIVATION_PQ_SEED, derive_pq_identity
+        pq = derive_pq_identity(pq_words)
+        enc_priv, enc_pub, enc_derivation = pq.x25519_private, pq.x25519_public, ENC_DERIVATION_PQ_SEED
+    else:
+        enc_priv, enc_pub = derive_recipient_keypair(seed_of(cust_kp))
+        enc_derivation = ENC_DERIVATION
     root = operator_vault
     ident = ov.identity_dirname("custodian", cust_kp.ss58_address)
     secrets = {"name": deployment, "sr25519_address": cust_kp.ss58_address, "sr25519_mnemonic": cust_words,
                "enc_public_hex": enc_pub.hex(), "enc_private_hex": enc_priv.hex(),
-               "enc_derivation": ENC_DERIVATION, "profile": {"role": "custodian", "made_by": "arann"}}
+               "enc_derivation": enc_derivation, "profile": {"role": "custodian", "made_by": "arann"}}
     try:
         deposit(json.dumps(secrets, indent=2), who="custodian", deployment=deployment, purpose="join-keys",
                 identity=ident)
@@ -399,8 +474,15 @@ def write_vaults(*, deployment: str, genesis: str, rpc_ws: str, cust_words: str,
             raise
         del exc
     ident = ov.init_identity(root, deployment, label="custodian", ss58=cust_kp.ss58_address,
-                             enc_public_hex=enc_pub.hex(), profile={"role": "custodian"})
+                             enc_public_hex=enc_pub.hex(), profile={"role": "custodian"},
+                             pq_native_since=pq_native_since)
     ov.write_join_keys(root, deployment, ident, secrets)
+    if pq_words:
+        held = ov.read_pq_words(root, deployment, ident)
+        if held is None:
+            ov.write_pq_words(root, deployment, ident, pq_words, for_address=cust_kp.ss58_address)
+        elif " ".join(str(held.get("pq_mnemonic") or "").split()) != " ".join(pq_words.split()):
+            raise FoundError(f"the vault seat {ident} already holds DIFFERENT PQ words; nothing replaced them")
     ring = json.loads(keyring_path.read_text())
     if merge:
         ring = merge_keyrings(ov.read_keyring(root, deployment, ident), ring)
@@ -490,6 +572,7 @@ def repair_vault(*, data: Path, phrase: str, operator_vault: Optional[str] = Non
     cust_kp = Keypair.create_from_mnemonic(cust_words, ss58_format=42)
     if cust_kp.ss58_address != record.get("custodian_addr"):
         raise FoundError("those words are not this archive's (their custodian differs from the founded one)")
+    pq_words = first_pq_seed(record, phrase) if record.get("pq_native_since") else None
     if record.get("placeholder"):
         drop_placeholder(record.get("keyring_locations") or [record["keyring"]], record["placeholder"])
     root = preflight_vault(operator_vault or record.get("operator_vault"))
@@ -503,7 +586,7 @@ def repair_vault(*, data: Path, phrase: str, operator_vault: Optional[str] = Non
         write_watchlist(places, record, tick_url or PROCESSOR_TICK)
         return record["vault_identity"]
     return finish_vault(places, record, cust_words=cust_words, cust_kp=cust_kp, vault_root=root,
-                        tick_url=tick_url)
+                        tick_url=tick_url, pq_words=pq_words)
 
 
 def _seat_holds_custodian(root: str, record: dict) -> bool:
@@ -518,20 +601,31 @@ def _seat_holds_custodian(root: str, record: dict) -> bool:
     return bool(keys.get("sr25519_mnemonic")) and keys.get("sr25519_address") == record.get("custodian_addr")
 
 
-def recovery_check(*, phrase: str, rpc_ws: str, store: str, keyring: Path) -> dict:
+def recovery_check(*, phrase: str, rpc_ws: str, store: str, keyring: Path, custodian: str = "",
+                   pq_native: bool = False) -> dict:
     """K2 recovery drill, from the ROOT words: derive the custodian's words in memory and open every
     escrowed book key from the anchored chain, comparing each to the keyring by fingerprint. The drill is
     the existing ops/recovery-drill.py, run in process with the words on its stdin. Passes only when the
-    drill compared against the keyring and opened at least one channel."""
-    words = io.StringIO(child_phrase(phrase, "custodian") + "\n")
+    drill compared against the keyring and opened at least one channel.
+
+    A post-quantum native custodian (`pq_native`, its `custodian` address given) is drilled from its PQ words
+    (`--pq-words`): the home grant is v2 and the drill requires it to be, so a v1 home grant fails the check."""
+    pq_args: list = []
+    if pq_native:
+        if not custodian:
+            raise FoundError("a post-quantum drill needs the custodian's address")
+        words = io.StringIO(pq_phrase(_normal(phrase)) + "\n")
+        pq_args = ["--pq-words", "--custodian", custodian]
+    else:
+        words = io.StringIO(child_phrase(phrase, "custodian") + "\n")
     out = io.StringIO()
     try:
         spec = importlib.util.spec_from_file_location("ops_recovery_drill", REPO_ROOT / "ops" / "recovery-drill.py")
         drill = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(drill)
         with contextlib.redirect_stdout(out):
-            code = drill.main(["--rpc", rpc_ws, "--store", store.rstrip("/") + "/", "--keyring", str(keyring)],
-                              stdin=words)
+            code = drill.main(["--rpc", rpc_ws, "--store", store.rstrip("/") + "/", "--keyring", str(keyring),
+                               *pq_args], stdin=words)
     except SystemExit as e:
         return {"ok": False, "error": str(e)}
     except Exception as e:  # noqa: BLE001 — a network or store failure is a failed check, not a traceback

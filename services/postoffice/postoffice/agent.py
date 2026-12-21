@@ -9,7 +9,7 @@ AAD = the mail uuid), so the post office spools and files ciphertext it cannot r
 THE WIRE (one JSON object, closed — any other key is refused):
 
     {"sender": <ss58>, "recipient": <ss58 | /namespace/path>, "sent_at": "YYYY-MM-DDTHH:MM:SSZ",
-     "nonce": <32-64 lowercase hex>, "message": {"sealed_body", "wrapped_keys", "subject"?},
+     "nonce": <32-64 lowercase hex>, "message": {"sealed_body", "wrapped_keys", "subject"?, "schemes"?},
      "signature": <hex sr25519 signature by `sender` over `send_signing_bytes(...)`>}
 
 THE SIGNED BYTES (`send_signing_bytes`) are the canonical JSON of
@@ -44,7 +44,7 @@ SEND_WINDOW_SECONDS = 300
 # The sealed body is opaque ciphertext; bound it at the door like the email endpoint bounds raw MIME.
 MAX_SEALED_BODY = 15 * 1024 * 1024
 # A wrapped key is one sealed box around a 32-byte key (base64: ~100 characters); 1 KiB is generous.
-MAX_WRAPPED_KEY = 1024
+MAX_WRAPPED_KEY = 4096      # a v2 (X25519 + ML-KEM-1024) wrap is 1,664 bytes, 2,220 base64 characters
 MAX_SUBJECT = 998
 # The whole `POST /send` body, refused BEFORE it is parsed (Content-Length, then a streamed cap): the sealed
 # body's cap plus room for the other, individually bounded, fields.
@@ -53,7 +53,7 @@ AGENT_LANE = "agent"
 
 _AGENT_UUID_NAMESPACE = UUID("3e0f7a52-9c1d-4b6e-8a2f-5d4c3b2a1908")
 _WIRE_KEYS = frozenset({"sender", "recipient", "sent_at", "nonce", "message", "signature"})
-_MESSAGE_KEYS = frozenset({"sealed_body", "wrapped_keys", "subject"})
+_MESSAGE_KEYS = frozenset({"sealed_body", "wrapped_keys", "subject", "schemes"})
 _NONCE = re.compile(r"^[0-9a-f]{32,64}\Z")
 # ASCII digits only ([0-9], never \d: `２０２６` is a Unicode digit) — gate L1
 _SENT_AT = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
@@ -140,6 +140,12 @@ def _check_message(message: Any, recipient: str) -> None:
     subject = message.get("subject")
     if subject is not None and (not isinstance(subject, str) or len(subject) > MAX_SUBJECT):
         raise SendRefused(f"message.subject must be a string of at most {MAX_SUBJECT} characters")
+    schemes = message.get("schemes")
+    if schemes is not None:    # mail 1.2.0 (build plan N3b): names a v2 wrap; signed with the rest of `message`
+        from content.keywrap import WRAP_SCHEME_V1, WRAP_SCHEME_V2
+        if not isinstance(schemes, dict) or not schemes or set(schemes) != {recipient} \
+                or any(v not in (WRAP_SCHEME_V1, WRAP_SCHEME_V2) for v in schemes.values()):
+            raise SendRefused("message.schemes must map the one recipient to a known wrap scheme")
 
 
 def verify_send(wire: Any, *, deployment: str, verify: Optional[Callable[[str, bytes, str], bool]],
@@ -207,11 +213,16 @@ def verify_send(wire: Any, *, deployment: str, verify: Optional[Callable[[str, b
     }
 
 
-def build_send(*, deployment: str, sender: str, recipient: str, recipient_enc_key: bytes, body: bytes,
+def build_send(*, deployment: str, sender: str, recipient: str, recipient_enc_key: Any, body: bytes,
                sign: Callable[[bytes], str], sent_at: str, nonce: str, subject: Optional[str] = None) -> dict:
-    """The SENDER's side (`ops/send-mail.py --post-office`, tests): seal `body` to the recipient's X25519 enc_key
-    with `content.mail.seal_mail` (AAD = the mail uuid), then sign the send with `sign(bytes) -> hex` — the sender's
-    chain key, held by the caller and never passed here. Returns the `POST /send` wire body."""
+    """The SENDER's side (`ops/send-mail.py --post-office`, tests): seal `body` to the recipient with
+    `content.mail.seal_mail` (AAD = the mail uuid), then sign the send with `sign(bytes) -> hex` — the sender's
+    chain key, held by the caller and never passed here. Returns the `POST /send` wire body.
+
+    `recipient_enc_key` is the recipient's verified principal RECORD (build plan N3b): wrapped v2 to its PQ-seed
+    hybrid key and never v1 when it carries a PQ-seed entry (`KeyDeliveryError`), and the message then carries
+    `schemes`, covered by the signature. Raw 32-byte X25519 bytes are wrapped v1 [transition]; the drain defers such a
+    message to a recipient that is post-quantum native."""
     from content.mail import mail_context, mail_uuid, seal_mail
     uuid = mail_uuid(sender, [recipient], sent_at, subject, nonce)
     message = seal_mail(body, {recipient: recipient_enc_key}, context=mail_context(uuid))
@@ -268,7 +279,7 @@ def build_agent_mail(packet: dict) -> dict:
     yobj = build_mail(packet["sender"], [packet["recipient"]], created_at=packet["sent_at"],
                       sealed_body=message["sealed_body"], wrapped_keys=message["wrapped_keys"],
                       subject=message.get("subject"), nonce=packet["nonce"], status="sent",
-                      send_proof=send_proof(packet))
+                      send_proof=send_proof(packet), schemes=message.get("schemes"))
     if yobj["uuid"] != packet.get("mail_uuid"):
         raise ValueError("the packet's mail uuid is not the one its fields derive")
     return yobj
@@ -293,6 +304,8 @@ def proof_verifies(mail: dict, verify: Callable[[str, bytes, str], bool]) -> boo
     message = {"sealed_body": mail.get("sealed_body"), "wrapped_keys": mail.get("wrapped_keys")}
     if mail.get("subject") is not None:
         message["subject"] = mail["subject"]
+    if mail.get("schemes") is not None:
+        message["schemes"] = mail["schemes"]
     if proof.get("body_sha256") != message_digest(message):
         return False
     try:

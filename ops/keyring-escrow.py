@@ -21,6 +21,12 @@ beside the keyring:
           must not have moved since staging), files it in ONE anchor pinned to that root, reads every entry back,
           and re-opens the whole keyring with the words alone. THIS IS A CHAIN WRITE: run it on the operator's word.
 
+POST-QUANTUM (build plan N2). The words this tool takes are the custodian's ACCOUNT words, whose X25519 key is a v1
+home grant: right for an existing deployment's custodian (its home key moves only at PQ4). A custodian born
+post-quantum native has its home key granted v2 to its PQ seed at the first mint (`content.custodian_escrow`);
+against that leaf this tool's v1 home grant is refused by mnem-core (no second, v1 grant), and its drill is
+`ops/recovery-drill.py --pq-words`.
+
 Key material never leaves the process: the keyring and any secret are read from files (tmpfs on a node —
 /dev/shm), the words from stdin; nothing is put in argv, printed, or written except the sealed batch.
 

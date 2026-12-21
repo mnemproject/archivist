@@ -63,6 +63,9 @@ mechanics, follow the deployment skill — don't re-derive them.
    exact call + params + the signing key + the on-chain effect (+ cost/irreversibility for
    sudo, funding, validator changes, runtime upgrades) and get a yes. Queries/reads don't
    sign and need no approval; signing always does.
+6. **A chain's files live in its own DATA book, filed before a runtime is enacted.** Manifest, Wasm and
+   the pre-upgrade record go to the data book before `set_code`; the enactment read-back is appended after
+   (`references/runtime-upgrade.md` step 3a; `ops/chain-set-code.py` refuses until they are filed).
 
 ## Routing — pick the workflow
 

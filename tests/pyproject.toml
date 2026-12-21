@@ -20,7 +20,7 @@ requires-python = ">=3.11"
 # No pytest-xdist here (ops/test-all.sh runs a suite under xdist only when its test extras declare it): with
 # collection errors, plain pytest stops before running anything, while xdist workers run the rest, so the
 # two would not report the same failures. Opt in once this suite collects cleanly.
-test = ["pytest>=8", "blake3>=0.4", "cryptography>=42", "jsonschema>=4", "mnem-core==0.23.0"]  # mnem-core: from services/_wheels (PIP_FIND_LINKS)
+test = ["pytest>=8", "blake3>=0.4", "cryptography>=42", "jsonschema>=4", "mnem-core==0.25.0"]  # mnem-core: from services/_wheels (PIP_FIND_LINKS)
 
 # NOT declared as extras here (deliberately): `substrate-interface` (~10 join/identity tests
 # `importorskip` it) and `fastapi` + `httpx2` (test_index_misdirect_flow.py). Production carries

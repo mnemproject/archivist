@@ -147,3 +147,16 @@ def test_file_message_and_receipt_roundtrip_then_mark_read(tmp_path):
                          updated_at="2026-07-06T10:05:00Z", subject="hi")
     assert m.file_receipt(b, r1, key=key, signer="operator")["path"] == rp     # same leaf (re-filed in place)
     assert m.unread(read_record(b, rp, key=key)) == 0                          # now read
+
+
+@pytest.mark.parametrize("bad", ["5Bob/", "/5Bob", "..", ".", "", "a" * 129, "5Bob\x00", "5Bob\\x", "x\ny"])
+def test_every_path_builder_refuses_an_unsafe_segment(bad):
+    """The second line of defence behind the messenger's own checks: a client string built into a path unchecked could
+    file under (or read from) another recipient's or thread's prefix."""
+    good_tid, good_uid = "9f1c7a52-0000-5000-8000-000000000001", "9f1c7a52-0000-5000-8000-000000000002"
+    for call in (lambda: m.message_shard_path(bad, 1, good_uid), lambda: m.message_shard_path(good_tid, 1, bad),
+                 lambda: m.thread_prefix(bad), lambda: m.receipt_shard_path(bad, good_tid),
+                 lambda: m.receipt_shard_path("5Bob", bad), lambda: m.inbox_prefix(bad)):
+        with pytest.raises(ValueError):
+            call()
+    assert m.receipt_shard_path("5Bob", good_tid).startswith("/receipts/5Bob/") and m.inbox_prefix("5Bob") == "/receipts/5Bob/"

@@ -75,4 +75,4 @@ def test_service_seat_keyring_check_opens_a_v2_entry_with_the_seats_own_seed():
     _check_keyring_opens([e2], xpriv.hex(), SimpleNamespace(seed_hex=seed))     # the seat's seed: opens
     with _pytest.raises(ServiceSeatError):
         _check_keyring_opens([e2], xpriv.hex())                                  # v1 key alone: refused
-    _check_keyring_opens([seal_book_key_entry(BOOK, 1, xpub.hex(), KEY)], xpriv.hex())   # v1 entries still open
+    _check_keyring_opens([seal_book_key_entry(BOOK, 1, xpub.hex(), KEY, classical=True)], xpriv.hex())   # v1 entries still open

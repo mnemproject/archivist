@@ -41,9 +41,9 @@ def test_join_page_with_valid_invite_serves_the_skill():
     inv = _valid_invite()
     r = TestClient(_app()).get(f"/join/mnembyte?invite={inv}", headers={"accept": "text/markdown"})
     assert r.status_code == 200
-    assert "pip install substrate-interface cryptography" in r.text
+    assert 'pip install substrate-interface "cryptography>=50"' in r.text      # ML-KEM for the PQ seed (N2)
     assert inv in r.text                                          # invite woven into the deposit call
-    assert "mnem-join:" in r.text and "mnem-principal:" in r.text
+    assert "mnem-join/v2:" in r.text and "mnem-principal:" in r.text   # join_request 1.2.0's claim (N2)
 
 
 def test_join_page_with_expired_invite_is_gated():

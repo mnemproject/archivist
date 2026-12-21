@@ -13,7 +13,10 @@ legacy flat `/keyring/<book>.yobj` — both layouts live, several leaves per boo
   3. for each, a read capability from the SIGNED `/authorize-request` (a device token vouched for by a
      chain-key delegation: the seat proves key possession; no unsigned principal);
   4. fetch the leaf raw from the media gateway (public bytes);
-  5. merge the grants and unwrap with the seat's X25519 private key.
+  5. merge the grants and unwrap with the seat's key: its PQ seed's bundle first (post-quantum design PD1, build plan
+     N2: a seat born post-quantum native has every grant sealed to the hybrid key of its separate PQ seed, and the
+     96-byte bundle from that seed ALONE opens v2 and v1 grants to its `enc_key`), then the given X25519 pair, then
+     each RETIRED pair (the seat's earlier `enc_key`, kept for the grants sealed to it before).
 
 The key is returned, never logged. `KeyNotDelivered` says the grant has not landed (no leaf, or none sealed to
 this seat): a book the seat is seated on but cannot open YET.
@@ -27,7 +30,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Optional, Protocol
+from typing import Any, Callable, Iterable, Optional, Protocol
 
 from . import reqauth
 from .keygrants import merge_grants, select_grants_paths, unwrap_content_key
@@ -141,10 +144,36 @@ def grants_leaves(http: Http, index_url: str, principal_book: str, granted_book:
     return [(p, kuri_by_path[p]) for p in select_grants_paths(list(kuri_by_path), granted_book)]
 
 
+def recipient_candidates(*, pq_seed: Any = None, enc_private: Optional[bytes] = None,
+                         enc_public: Optional[bytes] = None, retired: Iterable = ()) -> "list[tuple[bytes, bytes]]":
+    """The `(private, public)` pairs a reader opens a grant with, in order: the PQ seed's (96-byte bundle, X25519
+    public), then `(enc_private, enc_public)`, then each retired pair. `enc_private` may be the 32-byte X25519 key or
+    a 96-byte bundle. Raises `ValueError` when none is given. In memory only; nothing is logged."""
+    out: "list[tuple[bytes, bytes]]" = []
+    if pq_seed is not None:
+        from mnem_core.pq_seed import derive_pq_identity
+        ident = derive_pq_identity(pq_seed)
+        out.append((ident.private_bundle, ident.x25519_public))
+        del ident
+    if enc_private is not None and enc_public is not None:
+        out.append((bytes(enc_private), bytes(enc_public)))
+    for priv, pub in retired or ():
+        out.append((bytes(priv), bytes(pub)))
+    if not out:
+        raise ValueError("collect_content_key needs the seat's PQ seed or an enc key pair")
+    return out
+
+
 def collect_content_key(*, http: Http, index_url: str, principal_book: str, granted_book: str, address: str,
-                        chain_sign: Callable[[bytes], str], enc_private: bytes, enc_public: bytes,
-                        media_url: Optional[str] = None, now: Optional[Callable[[], float]] = None) -> bytes:
-    """The content key of `granted_book`, as delivered to `address` (whose X25519 pair is `enc_*`)."""
+                        chain_sign: Callable[[bytes], str], enc_private: Optional[bytes] = None,
+                        enc_public: Optional[bytes] = None, media_url: Optional[str] = None,
+                        now: Optional[Callable[[], float]] = None, pq_seed: Any = None,
+                        retired: Iterable = ()) -> bytes:
+    """The content key of `granted_book`, as delivered to `address`: opened with the seat's PQ seed (its 24 PQ
+    words or 32-byte mini secret), its X25519 pair `enc_*`, or a retired pair, the first that holds a grant
+    (`recipient_candidates`)."""
+    candidates = recipient_candidates(pq_seed=pq_seed, enc_private=enc_private, enc_public=enc_public,
+                                      retired=retired)
     index_url = index_url.rstrip("/")
     media = (media_url or default_media(index_url)).rstrip("/")
     clock = now or time.time
@@ -170,7 +199,9 @@ def collect_content_key(*, http: Http, index_url: str, principal_book: str, gran
     grants = merge_grants(fetched, granted_book)
     if grants is None:
         raise KeyNotDelivered(f"the grants leaves carry no grant for {granted_book}")
-    try:
-        return unwrap_content_key(grants, enc_private, enc_public)
-    except Exception as e:  # noqa: BLE001 — not sealed to this seat (or a rotated enc key): not delivered TO US
-        raise KeyNotDelivered(f"no grant for {granted_book} is sealed to this seat's key") from e
+    for priv, pub in candidates:
+        try:
+            return unwrap_content_key(grants, priv, pub)
+        except Exception:  # noqa: BLE001 — not sealed to this key: try the next (a retired one opens old grants)
+            continue
+    raise KeyNotDelivered(f"no grant for {granted_book} is sealed to this seat's key")

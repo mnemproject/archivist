@@ -525,9 +525,14 @@ class Switch:
     def refresh_keyring(self) -> dict:
         from . import found as fnd
         record = fnd.Places(self.o.m.data).record()
-        cust = fnd.child_phrase(keys._normal(self.o.words(self.ctx)), "custodian")
+        phrase = keys._normal(self.o.words(self.ctx))
+        cust = fnd.child_phrase(phrase, "custodian")
+        # the escrow opens with the PQ words for a post-quantum native custodian (as `newside.rekey` does), else the
+        # account words; only the FIRST PQ seed comes from the root, and a seat holding a rotated one is refused
+        pq = (fnd.first_pq_seed(record, phrase, vault_root=record.get("operator_vault"))
+              if record.get("pq_native_since") else None)
         kw = {"drill": self.o._drill} if self.o._drill else {}
-        out = newside.rebuild_keyring(record, cust, exports=self.o.m.exports, **kw)
+        out = newside.rebuild_keyring(record, pq or cust, exports=self.o.m.exports, **kw)
         # and its copies in the vaults (the Reading Room reads those): a book made during the move too
         if record.get("vault_identity"):
             newside._sync_vault_keyrings(record, record["vault_identity"],

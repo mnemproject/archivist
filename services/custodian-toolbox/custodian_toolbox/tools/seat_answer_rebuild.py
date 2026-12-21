@@ -44,7 +44,8 @@ def seat_answer_rebuild_in(ctx: Any, *, packet: dict, custodian: str, deployment
     from content.joinpackets import build_join_response, principal_from_join_request  # noqa: PLC0415
 
     joiner, enc_key, request_uuid = packet["address"], packet["enc_key"], packet["uuid"]
-    if principal_from_join_request(packet, verify=verify or _live_sr25519_verify) is None:
+    principal = principal_from_join_request(packet, verify=verify or _live_sr25519_verify)
+    if principal is None:
         raise SeatRefused(f"seat_answer_rebuild refuses {joiner}: Packet 1 failed signature verification "
                           "(a book key is never sealed to a key that is not the verified joiner's); nothing was written")
     if invite_id:
@@ -65,10 +66,11 @@ def seat_answer_rebuild_in(ctx: Any, *, packet: dict, custodian: str, deployment
     stack = _raw(ctx)
     book = st["book"]
     rb_book, rb_channel = deployment["custodian_request_book"], int(deployment["custodian_request_channel"])
+    # sealed by the joiner's VERIFIED record, as the seat sealed them (v2 to a PQ-native joiner, never v1; N3b)
     keyring = [seal_book_key_entry(book["book_uuid"], book["channel_id"], enc_key, stack.key_for(book["book_uuid"]),
-                                   book_label=f"principal book for {joiner[:8]}"),
+                                   book_label=f"principal book for {joiner[:8]}", recipient=principal),
                seal_book_key_entry(rb_book, rb_channel, enc_key, stack.key_for(rb_book),
-                                   book_label="request book (mailbox up)")]
+                                   book_label="request book (mailbox up)", recipient=principal)]
     created = now or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     token = _mint_relay_token(joiner, deployment)
     join_response = build_join_response(

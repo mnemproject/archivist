@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import time as _time
+import uuid as _uuid
 
 from typing import Any, Callable, Optional
 
@@ -44,16 +45,33 @@ def create_app(book: Any, *, key: bytes, signer: Any, roster: Roster,
                anchor: Callable[[str], bool],
                notify: Optional[Callable[[str, Optional[str], dict], None]] = None,
                now: Callable[[], float] = _time.time,
-               replay_window: int = 300) -> FastAPI:
+               replay_window: int = 300,
+               resolve_recipient: Optional[Callable[[str], "Optional[dict]"]] = None) -> FastAPI:
     """The messenger app over an injected messages `book` (the service holds its `key`; the operator
     `signer` files every yObj). `roster` gates membership (§3); `verify(address, message, sig_hex)`
     checks sr25519 signatures; `resolve_enc_key(address)->bytes|None` resolves an address's X25519 public
     key (via the principal book); `anchor(committed_at)->bool` files-then-anchors the book root and
     returns whether it landed on the live chain. `notify` (optional) delivers webhook notices — poll is
     the durable baseline, and when it is unset `POST /hooks` is NOT MOUNTED at all (see below). All
-    time/verify/anchor are injected so the app is testable with fakes."""
+    time/verify/anchor are injected so the app is testable with fakes.
+
+    `resolve_recipient(address) -> {enc_key, enc_keys[]} | None` (optional, build plan N3b) resolves the address's
+    VERIFIED principal keys; `/enc-key` then always answers `enc_keys` (`[]` for a classical member), so a member seals
+    v2 to a post-quantum recipient (and never v1), and `/send` REFUSES a message whose wrap for a member carrying a
+    PQ-seed entry is not v2 (label, blob and length, as the post office drain checks): nothing is filed. Without it
+    `/enc-key` answers the X25519 `enc_key` only, as before, and leaves `enc_keys` out (a client cannot tell)."""
     app = FastAPI(title="mnem messenger", version="1")
     _hooks: dict = {}   # address -> (url, secret)  — in-process, best-effort (lost on restart; poll is durable)
+
+    def _is_uuid(v) -> bool:
+        """A canonical UUID string. A thread id is used as a PATH segment (`/threads/<shard>/<id>/…`) and a thread is
+        every file under its prefix, so an id with a `/` or `..` could file a message INTO another thread."""
+        if not isinstance(v, str):
+            return False
+        try:
+            return str(_uuid.UUID(v)) == v
+        except ValueError:
+            return False
 
     def _iso(t: float) -> str:
         return _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime(t))
@@ -81,6 +99,11 @@ def create_app(book: Any, *, key: bytes, signer: Any, roster: Roster,
         caller, _ = await _auth(request)
         if not roster.allows(caller):
             return JSONResponse(status_code=403, content={"detail": "not a member of this messenger"})
+        if resolve_recipient is not None:
+            rec = resolve_recipient(address) or {}
+            keys = rec.get("enc_keys") if rec.get("enc_key") and isinstance(rec.get("enc_keys"), list) else []
+            return {"address": address, "member": roster.allows(address), "enc_key": rec.get("enc_key"),
+                    "enc_keys": keys}
         pub = resolve_enc_key(address)
         return {"address": address, "member": roster.allows(address),
                 "enc_key": pub.hex() if pub else None}
@@ -92,16 +115,59 @@ def create_app(book: Any, *, key: bytes, signer: Any, roster: Roster,
             p = json.loads(body or b"{}")
         except ValueError:
             return JSONResponse(status_code=400, content={"detail": "body must be JSON"})
+        if not isinstance(p, dict):
+            return JSONResponse(status_code=400, content={"detail": "body must be a JSON object"})
         to = p.get("to") or []
         thread_id = p.get("thread_id")
         created_at = p.get("created_at")
         if not to or not thread_id or not created_at or not p.get("sealed_body") or not p.get("wrapped_keys"):
             return JSONResponse(status_code=400, content={"detail": "to, thread_id, created_at, sealed_body, wrapped_keys required"})
+        # shape first: a malformed body is a client error (400), never an unhandled 500 further down
+        if (not isinstance(to, list) or not all(isinstance(r, str) for r in to)
+                or not isinstance(p["wrapped_keys"], dict)
+                or not all(isinstance(v, str) for v in p["wrapped_keys"].values())
+                or (p.get("schemes") is not None and not isinstance(p.get("schemes"), dict))):
+            return JSONResponse(status_code=400, content={
+                "detail": "to must be a list of addresses, wrapped_keys an object of strings and schemes (if given) an object"})
+        addresses = [sender, *to, *p["wrapped_keys"], *(p.get("schemes") or {})]
+        try:
+            for a in addresses:
+                msg.safe_segment(a, "an address")
+        except ValueError:
+            return JSONResponse(status_code=400, content={
+                "detail": "an address in to, wrapped_keys or schemes is not valid (no empty, '/', '..', control "
+                          "characters; at most 128 characters)"})
+        if (not _is_uuid(thread_id) or not isinstance(created_at, str) or not isinstance(p["sealed_body"], str)
+                or any(p.get(k) is not None and not isinstance(p.get(k), str) for k in ("subject", "nonce"))
+                or (p.get("in_reply_to") is not None and not _is_uuid(p.get("in_reply_to")))):
+            return JSONResponse(status_code=400, content={
+                "detail": "thread_id (and in_reply_to, if given) must be a UUID; created_at and sealed_body strings"})
         if not roster.allows(sender):
             return JSONResponse(status_code=403, content={"detail": "sender is not a member of this messenger"})
         denied = [r for r in to if not roster.allows(r)]
         if denied:
             return JSONResponse(status_code=403, content={"detail": f"recipient(s) not members: {denied}"})
+
+        # a wrap for an address the message is not FOR is refused: every wrap opens the one per-message key, so a weak
+        # (v1) wrap for anyone at all weakens the message, and the check below looks only at the sender and `to`
+        stray = sorted(set(p["wrapped_keys"]) - {sender, *to})
+        if stray:
+            return JSONResponse(status_code=400, content={
+                "detail": f"wrapped_keys has wraps for addresses the message is not for: {stray} (nothing was filed)"})
+
+        # FAIL CLOSED (build plan N3b, as the post office drain): a member carrying a PQ-seed entry is never filed a
+        # v1 wrap. Every wrap shares the one per-message key, so one weak wrap exposes the whole message.
+        if resolve_recipient is not None:
+            from content.keydelivery import carries_pq_seed_entry
+            # resolve ONLY the sender and the `to` addresses the message is for: not every key of a caller-supplied
+            # map (that would let a member make the server look up, and by its refusal reveal the keys of, any address)
+            weak = [a for a in sorted({sender, *to}) if a in p["wrapped_keys"]
+                    and carries_pq_seed_entry(resolve_recipient(a))
+                    and not msg.wrap_is_v2(p["wrapped_keys"], p.get("schemes"), a)]
+            if weak:
+                return JSONResponse(status_code=400, content={
+                    "detail": f"refused: {weak} carry a post-quantum key and are never sealed v1; re-seal to their "
+                              f"enc_keys (nothing was filed)"})
 
         existing = msg.thread_messages(book, thread_id, key=key)
         pinned = _established_participants(existing, fallback={sender, *to})
@@ -118,10 +184,13 @@ def create_app(book: Any, *, key: bytes, signer: Any, roster: Roster,
         prior = next((r for r in existing if r.get("uuid") == uid), None)
         seq = int(prior["seq"]) if prior else max((int(r.get("seq", 0)) for r in existing), default=0) + 1
 
-        yobj = msg.build_message(sender, to, created_at=created_at, sealed_body=p["sealed_body"],
-                                 wrapped_keys=p["wrapped_keys"], thread_id=thread_id, seq=seq,
-                                 subject=p.get("subject"), in_reply_to=p.get("in_reply_to"),
-                                 nonce=p.get("nonce", ""), uuid=uid)
+        try:
+            yobj = msg.build_message(sender, to, created_at=created_at, sealed_body=p["sealed_body"],
+                                     wrapped_keys=p["wrapped_keys"], thread_id=thread_id, seq=seq,
+                                     subject=p.get("subject"), in_reply_to=p.get("in_reply_to"),
+                                     nonce=p.get("nonce", ""), uuid=uid, schemes=p.get("schemes"))
+        except ValueError as e:                      # e.g. a `schemes` map naming an address with no wrap
+            return JSONResponse(status_code=400, content={"detail": f"{e} (nothing was filed)"})
         out = msg.file_message(book, yobj, key=key, signer=signer)
 
         # update every participant's receipt: head bumped to seq; the sender has "seen" their own message
@@ -142,6 +211,8 @@ def create_app(book: Any, *, key: bytes, signer: Any, roster: Roster,
     @app.get("/thread/{thread_id}")
     async def thread(thread_id: str, request: Request):
         caller, _ = await _auth(request)
+        if not _is_uuid(thread_id):
+            return JSONResponse(status_code=400, content={"detail": "thread_id must be a UUID"})
         messages = msg.thread_messages(book, thread_id, key=key)
         if not messages:
             return JSONResponse(status_code=404, content={"detail": "no such thread"})
@@ -166,12 +237,18 @@ def create_app(book: Any, *, key: bytes, signer: Any, roster: Roster,
             p = json.loads(body or b"{}")
         except ValueError:
             return JSONResponse(status_code=400, content={"detail": "body must be JSON"})
+        if not isinstance(p, dict) or (p.get("thread_id") is not None and not _is_uuid(p.get("thread_id"))) \
+                or (p.get("seq") is not None and (not isinstance(p.get("seq"), int) or isinstance(p.get("seq"), bool))):
+            return JSONResponse(status_code=400, content={"detail": "thread_id must be a UUID and seq an integer"})
         thread_id = p.get("thread_id")
         rec = msg.read_receipt(book, caller, thread_id, key=key) if thread_id else None
         if not rec:
             return JSONResponse(status_code=404, content={"detail": "no receipt — you are not a participant of this thread"})
         head = int(rec["head_seq"])
-        upto = min(int(p.get("seq", head)), head)
+        seq = p.get("seq")
+        if seq is not None and seq < 0:
+            return JSONResponse(status_code=400, content={"detail": "seq must be 0 or more"})
+        upto = head if seq is None else min(seq, head)
         rec = msg.build_receipt(caller, thread_id, participants=rec["participants"], head_seq=head,
                                 last_seq_seen=upto, updated_at=_iso(now()), subject=rec.get("subject"))
         msg.file_receipt(book, rec, key=key, signer=signer)

@@ -25,6 +25,10 @@ Env:
                                 writer and deliver its key), with no redeploy. Needs:
   MNEMBYTE_SEAT_ENC_KEY         JSON {"enc_private_hex", "enc_public_hex"} — the seat's X25519 pair, which
                                 unwraps the grants delivered to it (from its join-keys.json; a secret)
+  MNEMBYTE_SEAT_PQ_WORDS_MOUNT  path of a file holding the seat's 24 PQ words, for a seat born post-quantum native
+                                (its grants are v2 only). Unset: the account-seed key, as before. Set: the key comes
+                                from the words and ONLY if they give the seat's recorded enc key, else the drive
+                                refuses to start (mnembyte/seat_keys.py)
   MNEM_INDEX_URL                the index whose public listing + /authorize-request the collect walks
   MNEMBYTE_MEDIA_URL            the media gateway (default: the index URL with index. → media.)
   MNEM_RPC                      REQUIRED with the switch: who writes a channel is read from a node (not the relay)
@@ -94,6 +98,7 @@ from typing import Any, Callable, Optional
 
 from .app import create_app, thread_runner
 from .book import BookNotReady, DriveBook
+from .seat_keys import SeatKeyRefused, seat_enc_private
 
 log = logging.getLogger("mnembyte")
 
@@ -647,6 +652,9 @@ def granted_books_from_env(seat) -> GrantedBooks:  # pragma: no cover — live w
     grants = os.environ.get("MNEMBYTE_SERVE_GRANTED", "").strip() == "1"
     static = _parse_books(os.environ.get("MNEMBYTE_BOOKS") or "[]", allow_empty=grants)
     if not grants:
+        if (os.environ.get("MNEMBYTE_SEAT_PQ_WORDS_MOUNT") or "").strip():
+            log.warning("mnembyte: MNEMBYTE_SEAT_PQ_WORDS_MOUNT is set but MNEMBYTE_SERVE_GRANTED is not 1: the drive "
+                        "opens no grants in this mode, so the PQ words are not used")
         return GrantedBooks(static=static, seat_address=seat.ss58_address)
     if not os.environ.get("MNEM_RPC"):
         raise SystemExit("MNEMBYTE_SERVE_GRANTED=1 reads the chain directly and needs MNEM_RPC (the relay "
@@ -658,12 +666,10 @@ def granted_books_from_env(seat) -> GrantedBooks:  # pragma: no cover — live w
 
     enc = json.loads(os.environ["MNEMBYTE_SEAT_ENC_KEY"])
     chain = shared_chain()
-    enc_private = bytes.fromhex(enc["enc_private_hex"])
-    try:   # the seat's own seed derives the 96-byte hybrid private key (opens v1 and v2 grants), else the v1 key
-        from content.recipient_keys import bundle_from_seed
-        enc_private = bundle_from_seed(bytes(seat.seed_hex), enc_private) or enc_private
-    except (ImportError, AttributeError, TypeError):
-        pass
+    try:   # a seat born PQ native opens with the key its mounted PQ words give; any other with its account seed
+        enc_private = seat_enc_private(seat.seed_hex, enc)
+    except SeatKeyRefused as e:
+        raise SystemExit(f"mnembyte: {e}") from None
     books = granted_books_for(seat.ss58_address, seat, enc_private,
                               bytes.fromhex(enc["enc_public_hex"]), static=static, never=never, chain=chain)
     # SAY, AT BOOT, WHAT THE SWITCH SERVES: every book the seat writes, and which of them are excluded — so a book
@@ -1121,7 +1127,8 @@ def many_seats(store: Any, open_one: Callable[..., DriveBook]):  # pragma: no co
     from .seats import SeatMap
     if (os.environ.get("MNEMBYTE_BOOKS") or "[]").strip() not in ("", "[]"):
         raise SystemExit("a drive with a seat store serves by grant only: MNEMBYTE_BOOKS must be empty")
-    left = [n for n in ("MNEM_OPERATOR_MNEMONIC", "MNEMBYTE_SEAT_ENC_KEY", "MNEM_KEYRING_PATH", "MNEM_CONTENT_KEY_HEX")
+    left = [n for n in ("MNEM_OPERATOR_MNEMONIC", "MNEMBYTE_SEAT_ENC_KEY", "MNEMBYTE_SEAT_PQ_WORDS_MOUNT",
+                        "MNEM_KEYRING_PATH", "MNEM_CONTENT_KEY_HEX")
             if (os.environ.get(n) or "").strip()]
     if left:                                      # a one-seat drive's keys beside a seat store: say so, never ignore
         raise SystemExit(f"a drive with a seat store has no seat or ring of its own — unset {', '.join(left)}")

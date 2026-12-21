@@ -210,7 +210,8 @@ class LiveStack:
 
 def build_live_stack(*, rpc: str, cloud_store_ref: str = "", keyring_path: str = "",
                      keyring_paths: tuple = (), index_url: str = "", signer: Any,
-                     escrow: Any = "from_signer") -> LiveStack:
+                     escrow: Any = "from_signer", pq_seed: Any = None,
+                     pq_native_since: Optional[str] = None) -> LiveStack:
     """Build the LIVE `LiveStack` a caller places on `ToolContext.stack` — the only place
     substrate/mnembook/bootstrap is touched for the book arm. The SIGNER is passed in (the caller
     resolved the mnemonic — this library never touches Secret Manager / `mnem_contracts`). Mirrors the
@@ -231,10 +232,16 @@ def build_live_stack(*, rpc: str, cloud_store_ref: str = "", keyring_path: str =
 
     KEYRING ESCROW (K2, docs/k2-keyring-escrow-build-plan.md): by default every key this hand mints is
     ALSO sealed under the custodian principal book's own key and filed there on chain
-    (`EscrowConfig.from_signer(signer)` — the signer is the custodian, built from its recovery words). Pass an
-    explicit `EscrowConfig`, or `escrow=False` to opt out by name. A signer with no mnemonic mini secret leaves
-    escrow UNCONFIGURED, so a read-only tool still runs and any per-book mint is REFUSED (never silently
-    minted off chain)."""
+    (`content.custodian_escrow.custodian_escrow_config`: the signer is the custodian, built from its recovery
+    words). For a custodian BORN post-quantum native (`pq_native_since`, its marker's instant) the home grant goes
+    v2 to its separate PQ seed (`pq_seed`, its 24 PQ words or mini secret; `EscrowConfig.from_pq_seed`), and a
+    born-native custodian without its PQ seed is REFUSED here, never given an account-seed config. When the caller
+    passes neither, both are read from the environment (`content.custodian_escrow.custodian_pq_from_env`:
+    MNEM_OPERATOR_PQ_NATIVE_SINCE, MNEM_OPERATOR_PQ_WORDS[_FILE]), as ops/app.py and the autoapprover read them. Any other
+    custodian keeps `EscrowConfig.from_signer(signer)` [transition: PQ4] (build plan N2). The caller resolves both
+    (this library never touches Secret Manager). Pass an explicit `EscrowConfig`, or `escrow=False` to opt out by
+    name. A signer with no mnemonic mini secret leaves escrow UNCONFIGURED, so a read-only tool still runs and any
+    per-book mint is REFUSED (never silently minted off chain)."""
     # NOT a bare SubstrateInterface: substrate-interface holds a long-lived ws with no auto-reconnect, so
     # in a warm Cloud Run instance ONE idle-dropped socket wedged every later chain read with
     # BrokenPipeError — permanently, because each failed retry kept the instance warm enough to never
@@ -252,14 +259,23 @@ def build_live_stack(*, rpc: str, cloud_store_ref: str = "", keyring_path: str =
     if signer is None:
         raise RuntimeError("build_live_stack: no signer (the caller resolves the mnemonic + builds it)")
     if escrow == "from_signer":
-        from content.escrow import EscrowConfig  # noqa: PLC0415
-        try:
-            escrow = EscrowConfig.from_signer(signer)
-        except ValueError:
-            # A signer not built from recovery words (a dev URI) cannot anchor a words-recoverable escrow. Leave escrow
-            # UNCONFIGURED rather than refusing here: a tool that never mints still works, and any mint on a
-            # per-book ring refuses at `require_escrow` with the reason (K2 D3).
-            escrow = None
+        from content.custodian_escrow import custodian_escrow_config, custodian_pq_from_env  # noqa: PLC0415
+        if pq_seed is None and pq_native_since is None:
+            # the same wiring ops/app.py and the autoapprover read (MNEM_OPERATOR_PQ_NATIVE_SINCE +
+            # MNEM_OPERATOR_PQ_WORDS[_FILE]): a born-native custodian whose caller passed nothing must still get its
+            # PQ-seed config, never a v1 home grant on an empty leaf
+            pq_seed, pq_native_since = custodian_pq_from_env()
+        if pq_native_since:
+            # born post-quantum native: the PQ-seed config or a refusal, never the account-seed fallback below
+            escrow = custodian_escrow_config(signer, pq_seed=pq_seed, pq_native_since=pq_native_since)
+        else:
+            try:
+                escrow = custodian_escrow_config(signer)
+            except ValueError:
+                # A signer not built from recovery words (a dev URI) cannot anchor a words-recoverable escrow. Leave
+                # escrow UNCONFIGURED rather than refusing here: a tool that never mints still works, and any mint on
+                # a per-book ring refuses at `require_escrow` with the reason (K2 D3).
+                escrow = None
     index_pusher = pusher_from_env(chain_sign=lambda m: signer.sign(m).hex(), address=signer.ss58_address)
     if index_pusher is not None:
         # SR6a: every index write the stack's tee and `push_projection` make is one trace event (seat_trace.py)
