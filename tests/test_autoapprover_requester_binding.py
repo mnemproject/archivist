@@ -63,6 +63,9 @@ def _request_type_resolver():
     return lambda name: REQUEST_LOCAL_TYPE if ytype_name(name) == "request" else _load(ytype_name(name))
 
 
+SOME_CH = 77
+
+
 class _Submitter:
     def __init__(self):
         self.transfers = []
@@ -78,6 +81,25 @@ class _Granter:
 
     def configured_by_service(self, book_uuid):
         return True
+
+    # what the executor asks before any standing grant: SOMEBOOK is an ordinary book, on a channel of its own
+    def _channel_for(self, book_uuid):
+        return {"SOMEBOOK": SOME_CH}[book_uuid]
+
+    def home_channels(self):
+        return set()
+
+    def own_request_books(self):
+        return []
+
+    def governs_protected(self, channel, protected):
+        return None
+
+    def founding_namespace(self, channel):
+        return None
+
+    def index_page(self, channel, book_uuid):
+        return None
 
     def grant_on_book(self, channel, addr, *, tier):
         self.grants.append((channel, addr, tier))
@@ -144,7 +166,8 @@ class _World:
     def executor(self):
         self.submitter, self.granter = _Submitter(), _Granter()
         return Executor(submitter=self.submitter, granter=self.granter, state=InMemoryStateBook(),
-                        configurator_addr=CUST.ss58_address, bind_requester=self.binding())
+                        configurator_addr=CUST.ss58_address, bind_requester=self.binding(),
+                        request_book=self.reqbook)
 
 
 def _repoint(world, path, commit_kuri):
@@ -199,7 +222,7 @@ def test_a_request_filed_in_ones_own_name_is_executed(world):
     res = world.executor().execute(req, at=T2)
 
     assert res.status is ExecStatus.IN_PROGRESS
-    assert world.granter.grants == [("SOMEBOOK", ATTACKER.ss58_address, "reader")]
+    assert world.granter.grants == [(SOME_CH, ATTACKER.ss58_address, "reader")]
 
 
 def test_a_custodian_re_file_does_not_launder_a_forged_ask(world):

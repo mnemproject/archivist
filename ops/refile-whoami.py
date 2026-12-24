@@ -90,7 +90,8 @@ def build_whoami_leaf(args) -> dict:
 
 
 def refile_via_kilai(*, book_uuid: str, channel: int, whoami: dict, origin_stack, local_stack,
-                     key: bytes, signer, dep_dir: str, now: str, project_path: str = None):
+                     key: bytes, signer, dep_dir: str, now: str, project_path: str = None,
+                     move_request_book: bool = False):
     """SHALLOW-clone the target book over the (relay+gateway) origin, stage `/whoami.yobj` SEALED at the
     book-real path, and push_shallow (the delta anchor over the stack's chain client — a `RelayMnembook`
     in the node-less path). Returns (KilaiLocal, PushResult).
@@ -105,6 +106,13 @@ def refile_via_kilai(*, book_uuid: str, channel: int, whoami: dict, origin_stack
                           origin_stack=origin_stack, local_stack=local_stack, key=key,
                           project_path=project_path or os.path.join(dep_dir, "clone-project.json"),
                           signer=signer, shallow=True)
+    if not move_request_book:
+        from physical.request_books import whoami_move_refusal
+        root = kl.root_kuri
+        why = whoami_move_refusal(origin_stack.book_store(book_uuid), root,
+                                  lambda: kl.read_shallow("/whoami.yobj", root=root), whoami)
+        if why:
+            raise SystemExit(f"refused: {why}. Nothing was written (--move-request-book if that is what you mean)")
     kl.stage("/whoami.yobj", canonical_json(whoami).encode(), recorded_at=now, ytype=WHOAMI_YTYPE)
     res = kl.push_shallow(signer=signer, committed_at=now)
     return kl, res
@@ -139,6 +147,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--name", required=True, help="the deployment name")
     ap.add_argument("--project", "--app", dest="project", action="append",
                     help="a project the operator works on: <project_id>[:role,role][@/namespace] (repeatable)")
+    ap.add_argument("--move-request-book", action="store_true",
+                    help="allow this whoami to name another request book than the one on file (else refused)")
     ap.add_argument("--as", dest="dep_dir", default="",
                     help="the throwaway worktree dir (default: a fresh temp dir; nothing here is authoritative)")
     return ap
@@ -156,7 +166,7 @@ def main(argv=None) -> int:
     now = _now()
     _kl, res = refile_via_kilai(book_uuid=args.book_uuid, channel=args.channel, whoami=whoami,
                                 origin_stack=origin_stack, local_stack=local_stack, key=key,
-                                signer=signer, dep_dir=dep_dir, now=now)
+                                signer=signer, dep_dir=dep_dir, now=now, move_request_book=args.move_request_book)
 
     ok = res.kind in ("fast_forward", "up_to_date")
     print(f"re-filed /whoami.yobj (SEALED) into book {args.book_uuid} (channel {args.channel}) "

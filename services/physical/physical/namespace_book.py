@@ -46,8 +46,8 @@ def _chain_root(book: Any) -> Optional[str]:
 
 def _note_open_root(book: Any) -> None:
     """Remember the root the chain held when this book was FIRST read here — the base every anchor on it is pinned
-    to (`Databook.anchor`: the default reads the live root at CAS time, which can never halt, so an interleaved
-    writer's commit is silently dropped). Called BEFORE the read that freshens the book, and only the first time:
+    to (`Databook.anchor`: the default re-applies this run's changes on a book that moved, and what they were
+    decided from may no longer hold). Called BEFORE the read that freshens the book, and only the first time:
     a writer landing during the freshen then leaves the tree newer than the base, and the CAS refuses (safe); a
     later write, however long after, still pins the root this run's decisions were made on."""
     now = _chain_root(book)
@@ -157,28 +157,31 @@ def carry_child_state(record: dict, filed: Any) -> dict:
 
 
 def write_records(book: Any, *, manifest: Optional[dict] = None, children: Any = (), signer: Any,
-                  committed_at: str) -> dict:
+                  committed_at: str, remove_children: Any = (), manifests: Any = ()) -> dict:
     """File `manifest` (when given) and every `children` entry into the namespace book `book`, then anchor ONCE,
     so the manifest and the entries it names land in one commit. A record already filed unchanged is not
     re-filed, and nothing is anchored when nothing changed — a re-drive of a fulfilment costs no new commit.
     Returns `{"manifest": path|None, "children": [paths], "unchanged": [paths], "anchor": kuri|None,
     "type_registered": bool}`. Raises on any failure — the caller reports it; it is never "done". The anchor is pinned to the root the book
-    was opened on: another writer's commit in between refuses it (`AnchorRefused`) rather than being dropped."""
+    was opened on: another writer's commit in between refuses it (`AnchorRefused`) rather than being dropped.
+    `remove_children`: channels whose entries leave the list in the same anchor (a book moved out). Their old versions
+    stay in the book's history; the answer then carries `removed` (paths). `manifests`: more of them, in the same anchor
+    (a namespace that takes over another's projects); their paths are in `manifests`."""
     _open(book)                                      # freshen to the chain's root, pin the anchor's CAS base to it
-    wrote_type = False
-    if manifest is not None:
+    wrote_type, every = False, [*([manifest] if manifest is not None else []), *manifests]
+    if every:
         wrote_type |= book.define_type(MANIFEST_LOCAL_TYPE, signer=signer, if_absent=True) is not None
     if children:
         wrote_type |= book.define_type(NAMESPACE_CHILD_LOCAL_TYPE, signer=signer, if_absent=True) is not None
     filed: dict = {}
-    if manifest is not None:
+    if every:
         filed.update({manifest_path(r["project_id"]): r for r in book.list_records(MANIFEST_FOLDER)})
     if children:
         filed.update({child_path(r["channel_id"]): r for r in book.list_records(NAMESPACE_CHILD_FOLDER)
                       if isinstance(r.get("channel_id"), int)})
     out: dict = {"manifest": None, "children": [], "unchanged": []}
     wrote = False
-    todo = ([(manifest_path(manifest["project_id"]), manifest, MANIFEST_YTYPE)] if manifest is not None else []) + \
+    todo = [(manifest_path(m["project_id"]), m, MANIFEST_YTYPE) for m in every] + \
         [(child_path(c["channel_id"]), c, NAMESPACE_CHILD_YTYPE) for c in (children or ())]
     for path, record, ytype in todo:
         if ytype == NAMESPACE_CHILD_YTYPE:
@@ -189,9 +192,16 @@ def write_records(book: Any, *, manifest: Optional[dict] = None, children: Any =
             book.file_record(record, path, ytype=ytype, signer=signer, anchor=False, committed_at=committed_at)
             wrote = True
         if ytype == MANIFEST_YTYPE:
-            out["manifest"] = path
+            if manifest is not None and record is manifest:
+                out["manifest"] = path
+            else:
+                out.setdefault("manifests", []).append(path)
         else:
             out["children"].append(path)
+    gone = [p for p in (child_path(c) for c in remove_children) if book.has_path(p)]
+    if gone:
+        book.unfile_records(gone)
+        wrote, out["removed"] = True, gone
     out["anchor"] = _anchor(book, signer=signer, committed_at=committed_at) if (wrote or wrote_type) else None
     out["type_registered"] = wrote_type
     return out

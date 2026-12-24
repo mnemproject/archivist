@@ -114,9 +114,8 @@ def main() -> int:
                   f"proceeding — a non-AdHoc channel will fail at dispatch.")
 
         # PIN THE CAS BASE to the root we actually loaded and validated against. `anchor()`'s default
-        # re-reads the live root at CAS time, which can never halt — so an interleaved writer (this is
-        # the deployment's busiest book: health probes, request filing, the watcher) would be silently
-        # clobbered, dropping every leaf anchored while we were loading.
+        # re-applies the change on whatever the chain holds by then; this upgrade was validated against
+        # one version of the deployment's busiest book, and lands on that one or not at all.
         base_root = inv._tree.root_kuri
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         record = inv.define_type(BOOK_REGISTRATION_LOCAL_TYPE, signer=signer, if_absent=True)

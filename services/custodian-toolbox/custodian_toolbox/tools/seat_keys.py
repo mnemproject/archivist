@@ -13,7 +13,8 @@ seat on S itself, gets NO key for a book below S, even when the chain shows it s
 
 Only CONTENT books get keys: an active `book_registration` in the ledger, placed in a namespace, role `repo` or
 `volume`. Request books, principal books, the directory, ledgers and the keyring escrow home are in the keyring
-and have seats too, but their keys are not this tool's to hand out.
+and have seats too, but their keys are not this tool's to hand out. `request_keys` answers for one kind of book more: a
+NAMESPACE'S OWN book, to an address seated on that namespace's own channel (docs/design/namespace-own-book-keys.md).
 
 DECIDED 2026-12-08: this is NO LONGER run on a timer. The custodian loop and arann do not call it; keys travel ON
 REQUEST (`request_keys`, below). `deliver_seated_keys` stays as a MANUAL bulk tool for the custodian (seeding a new
@@ -161,6 +162,49 @@ def _content_books(ctx: Any, *, inventory_book_uuid: Optional[str], inventory_ch
     return out, None
 
 
+#: the role `create_namespace` files a namespace's own book under
+OWN_BOOK_ROLE = "namespace"
+
+
+def _namespace_own_books(ctx: Any, *, inventory_book_uuid: Optional[str], inventory_channel: Any) -> tuple:
+    """`({book_uuid: registration}, error_or_None)`: the namespaces' OWN books, for `request_keys` alone (the bulk tool
+    stays with content books). Two records of the ledger must agree: ONE active `namespace_registration` names the book,
+    and its ONE active `book_registration` has the role `namespace` and the same channel. Anything less is left out, so a
+    registration that names a request, principal, directory or ledger book by mistake opens none of them. Nor are the
+    founding namespaces' (`/system`, `/directory`) and what is below them: they hold the custodian's own books, and an
+    invite never seats anyone there either. The caller still asks the chain whether the channel is bound to the book and marked a namespace."""
+    from . import reads  # noqa: PLC0415
+    from .invites import _founding_paths  # noqa: PLC0415
+    _stack, inv, routed, _stamp = reads._ledger(ctx, "request_keys", inventory_book_uuid=inventory_book_uuid,
+                                                inventory_channel=inventory_channel)
+    if routed:
+        return {}, str(routed.get("reason"))
+    try:
+        spaces, regs = list(inv.list_namespace_registrations()), list(inv.list_book_registrations())
+    except Exception as exc:  # noqa: BLE001 — a ledger that cannot be listed routes the call
+        return {}, f"the ledger's namespaces could not be listed ({type(exc).__name__})"
+
+    def by_book(rows: list) -> dict:
+        found: dict = {}
+        for r in rows:
+            if (r.get("status") or "active") == "active" and r.get("book_uuid"):
+                found.setdefault(str(r["book_uuid"]), []).append(r)
+        return found
+    named, booked, out = by_book(spaces), by_book(regs), {}
+    for bk, ns in named.items():
+        reg = booked.get(bk, [])
+        if len(ns) != 1 or len(reg) != 1 or reg[0].get("role") != OWN_BOOK_ROLE:
+            continue
+        path = str(ns[0].get("path") or "")
+        if not path or any(path == f or path.startswith(f + "/") for f in _founding_paths()):
+            continue
+        channel = reads._ns_channel(reg[0].get("channel_id"))
+        if channel in (None, 0) or channel != reads._ns_channel(ns[0].get("channel_id")):
+            continue
+        out[bk] = {**reg[0], "namespace_path": path}
+    return out, None
+
+
 def _escrow_home(raw: Any) -> tuple:
     """`(home_book_uuid | None, error | None)`. Resolved from the stack itself (`escrow_home_book`): None when
     escrow is off. A stack that cannot answer, or an answer that raises, is an error, and the caller refuses
@@ -173,6 +217,14 @@ def _escrow_home(raw: Any) -> tuple:
     except Exception as exc:  # noqa: BLE001
         return None, f"the keyring escrow home could not be resolved: {type(exc).__name__}: {exc}"
     return (str(home) if home else None), None
+
+
+def _marks_namespace(mb: Any, channel: int) -> bool:
+    """Whether the chain marks `channel` as a namespace. A chain from before namespaces marks none; a failed read raises."""
+    supports, read = getattr(mb, "supports_namespaces", None), getattr(mb, "is_namespace", None)
+    if (callable(supports) and not supports()) or not callable(read):
+        return False
+    return bool(read(int(channel)))
 
 
 def _read_book(mb: Any, book_uuid: str) -> dict:
@@ -438,13 +490,31 @@ def _open_directory(ctx: Any, deployment: dict, requester: str, db: Any = None) 
     return people, list(dm.directory_records(db, addresses=[requester]))
 
 
+def own_row(people: Any, person: Any, address: str) -> Optional[dict]:
+    """A machine address's OWN row in the directory (`people.resolve`'s shape), or None when it has none. An address whose
+    entry is missing or damaged does not resolve, yet its row may still stand in the identity of the `person` its record
+    is filed under: a row there that is NOT active is taken, so a revoked address is never mistaken for one that never
+    had a row. An active one is not (the directory gives such an address to no one): the first address decides. Raises on any
+    spelling of a key but the canonical one, and its callers answer "cannot check"."""
+    row = people.resolve(address)
+    first = people.resolve(person) if row is None and isinstance(person, str) else None
+    for a in ((first or {}).get("identity") or {}).get("addresses") or ():
+        if isinstance(a, dict) and a.get("address") == address and a.get("status") != "active":
+            return {**first, "address": address, "status": a.get("status"), "device": a.get("device"),
+                    "via": a.get("via")}
+    return row
+
+
 def identity_refusal(people: Any, records: list, address: str) -> tuple:
     """`(refusal_or_None, kind)` for `address` (see `identity_refusal_coded` for the refusal's `REFUSAL_FINAL` code); `kind` is "agent", "machine" or "person" ("" when refused before it
     is known). Whose address is it, and is that someone ACTIVE NOW?
 
       * an agent (any `agent_identity` record claims it): its reporting chain must resolve (every link active, on an
         active machine of one person) and its person must be active;
-      * an address of a machine: the machine and the address must be active, and the machine's person active;
+      * an address of a machine: the machine and the address must be active, and the machine's person active. A machine
+        address with a row of its OWN in the identity (every seat gives it one) is judged by that row, so revoking the
+        person's FIRST address, which their machine records are filed under, does not take their other machines'
+        access. One with no row (a `register_machine` bundle) is judged by the first address, which vouched for it;
       * otherwise a person's own address in the identity directory: the address row `active` (not `pending`,
         `revoked` or `rotated`) and the person `active` (not `suspended` or `revoked`).
 
@@ -470,8 +540,8 @@ def identity_refusal_coded(people: Any, records: list, address: str) -> tuple:
         return None
 
     def row_refusal() -> Optional[tuple]:
-        """A machine or agent address may ALSO have a row in the identity directory (`revoke_access` marks it there):
-        a row that is not active refuses it, whatever its machine or agent record still says."""
+        """An agent address may ALSO have a row in the identity directory (`revoke_access` marks it there): a row that
+        is not active refuses it, whatever its agent record still says. (A machine's is read below.)"""
         row = people.resolve(address)
         if row is not None and row["status"] != "active":
             return f"{address} is {row['status']} in the identity directory, not active", _status_code(row["status"])
@@ -496,14 +566,25 @@ def identity_refusal_coded(people: Any, records: list, address: str) -> tuple:
         if not live:
             return (f"{address} is an address of a retired machine (or retired on its machine)", "machine",
                     "machine_retired")
-        gone = row_refusal()
-        if gone:
-            return gone[0], "machine", gone[1]
         persons = {str(m.get("person")) for m in live}
+        person = live[0].get("person")
+        own = own_row(people, person if len(persons) == 1 else None, address)
+        if own is not None and own["status"] != "active":
+            return (f"{address} is {own['status']} in the identity directory, not active", "machine",
+                    _status_code(own["status"]))
         if len(persons) != 1:
             return f"{address} is claimed by more than one person's machine", "machine", "machine_claimed_twice"
-        why = person_refusal(live[0].get("person"), "the machine's person")
-        return (why[0], "machine", why[1]) if why else (None, "machine", None)
+        first = people.resolve(person) if own is not None and isinstance(person, str) else None
+        if first is None:                       # no row of its own, or a record that names nobody listed
+            why = person_refusal(person, "the machine's person")
+            return (why[0], "machine", why[1]) if why else (None, "machine", None)
+        if first.get("handle") != own.get("handle"):
+            return (f"{address} belongs to one person in the identity directory and to another by its machine record",
+                    "machine", "machine_claimed_twice")
+        standing = own["identity"].get("status", "active")
+        if standing != "active":
+            return f"{address}'s person is {standing}, not active", "machine", _status_code(standing)
+        return None, "machine", None
     who = people.resolve(address)
     if who is None:
         return f"{address} is not an address of any identity in this directory", "", "identity_unlisted"
@@ -518,8 +599,9 @@ def identity_refusal_coded(people: Any, records: list, address: str) -> tuple:
 def _namespace_books(ctx: Any, path: str, content: dict, mb: Any, *, inventory_book_uuid: Any,
                      inventory_channel: Any, requester: Optional[str] = None) -> tuple:
     """`([book_uuid], error_or_None, unread)`: `unread` counts books whose chain read failed (they are not offered, so
-    nothing about them is final). The content books at or below the namespace `path`, from the ledger's
-    namespace registrations and the chain's ancestor walk (never the registration's own claim of a parent)."""
+    nothing about them is final). The books of `content` at or below the namespace `path` (its OWN book first, when it is
+    among them), from the ledger's namespace registrations and the chain's ancestor walk (never the registration's own
+    claim of a parent)."""
     from . import reads  # noqa: PLC0415
     _stack, inv, routed, _stamp = reads._ledger(ctx, "request_keys", inventory_book_uuid=inventory_book_uuid,
                                                 inventory_channel=inventory_channel)
@@ -532,18 +614,39 @@ def _namespace_books(ctx: Any, path: str, content: dict, mb: Any, *, inventory_b
     ns = reads._ns_channel(found[0].get("channel_id")) if len(found) == 1 else None
     if ns in (None, 0):
         return [], f"{path!r} is not a namespace this custodian's ledger lists", 0
+
+    def seated(cid: int) -> bool:
+        return requester is None or _holds([*(mb.channel_actants(cid) or []), *(mb.channel_listeners(cid) or [])],
+                                           requester)
     out: list = []
     unread = 0
+
+    def twice(read: Callable, *args: Any) -> Any:
+        """One read of the chain, tried again once: a passing fault does not leave the answer open."""
+        try:
+            return read(*args)
+        except Exception:  # noqa: BLE001
+            return read(*args)
     for bk in sorted(content):
         try:
-            cid = mb.channel_for_book(bk)
-            if cid not in (None, 0) and ns in [int(c) for c in mb.namespace_ancestors(int(cid))]:
+            cid = twice(mb.channel_for_book, bk)
+            own = cid not in (None, 0) and int(cid) == ns
+            if own or (cid not in (None, 0) and ns in [int(c) for c in twice(mb.namespace_ancestors, int(cid))]):
                 # only books the requester is seated on NOW are named (a book it has no seat on is not listed back
                 # to it, nor counted against the cap)
-                if requester is None or _holds([*(mb.channel_actants(int(cid)) or []),
-                                                *(mb.channel_listeners(int(cid)) or [])], requester):
-                    out.append(bk)
+                if twice(seated, int(cid)):
+                    out.insert(0 if own else len(out), bk)
         except Exception:  # noqa: BLE001 — a book whose chain binding cannot be read is not offered
+            unread += 1
+    mine = str(found[0].get("book_uuid") or "")
+    if mine and mine not in out:
+        # its own book is not one `_namespace_own_books` vouches for, or the chain has it elsewhere: named all the same to
+        # who is seated there, so the answer says what became of it and never leaves it out in silence. The checks of the
+        # one that asks refuse it.
+        try:
+            if twice(seated, ns):
+                out.insert(0, mine)
+        except Exception:  # noqa: BLE001
             unread += 1
     return out, None, unread
 
@@ -553,34 +656,45 @@ def request_keys(ctx: Any, *, requester: str, scope: str = "book", book_uuid: Op
                  path: Optional[str] = None, deployment: Optional[dict] = None,
                  deliver: Optional[Callable[[str, str], bool]] = None,
                  has_grant: Optional[Callable[[str, str], Optional[bool]]] = None, dry_run: bool = False,
-                 inventory_book_uuid: Optional[str] = None, inventory_channel: Any = None) -> dict:
+                 inventory_book_uuid: Optional[str] = None, inventory_channel: Any = None,
+                 index_page_ok: Optional[Iterable[str]] = None) -> dict:
     """Deliver a book's content key to `requester` because they ASKED (a `request_keys` request): the chain is read
     NOW, and the key is sealed to the requester's own encryption key and filed in their own principal book.
 
     Params:
       - `requester` : the address that filed (and signed) the request, bound to the filing by the caller. The key is
                       sealed to THIS address, so a request is filed from the address that holds the seat.
-      - `scope`     : "book" (`book_uuid`) or "namespace" (`path`: every content book at or below it, at most
-                      `REQUEST_KEYS_MAX_BOOKS`, that the requester is seated on).
+      - `scope`     : "book" (`book_uuid`) or "namespace" (`path`: its own book, and every content book and
+                      namespace's own book below it, at most `REQUEST_KEYS_MAX_BOOKS`, that the requester is seated on).
       - `deployment`: REQUIRED `{genesis, deployment_name, directory_databook: {uuid, channel}}`: the identity
                       directory says whose address it is and whether that someone is active. Without it nothing is
                       delivered (`routed`).
       - `deliver` / `has_grant` / `dry_run` / `inventory_*`: as `deliver_seated_keys`.
 
     Per book, in order (the first that fails is the answer for that book): it is an ACTIVE CONTENT book of the
-    ledger and the custodian holds its key; the chain binds it to the channel the ledger registers; the requester is
+    ledger, or a NAMESPACE'S OWN book (`_namespace_own_books`, on a channel the chain marks a namespace), and the
+    custodian holds its key; the chain binds it to the channel the ledger registers; the requester is
     an actant or listener of that channel NOW (a seat removed before the request gets no key); no seal withholds it
     (K2: `withheld_below_seal`: a governor above a sealed namespace with no seat on the seal gets none); an agent is
-    never an actant of a namespace above the book (Q2). Before any book: the requester's identity is ACTIVE
+    never an actant of a namespace above the book, nor of the namespace whose own book it asks for (Q2). Before any book,
+    and again before every book after a delivery was tried or a history read (both may take long): the requester's identity is ACTIVE
     (`identity_refusal`). A key already held is reported `already`; a delivery the deliverer defers (no verified
     principal or encryption key) is `deferred` and left to the custodian.
+
+    INDEX PAGES. A namespace's own book that holds, or ever held, an index page is never answered by a rule: `deferred`,
+    code `holds_index_page` (`kilai_index.index_page_ever_filed`). `index_page_ok` lists the books a PERSON decided on
+    after being told so; a caller that acts by itself never passes it.
+
+    THE NAME. A row `delivered` or `already` for a namespace's own book carries `namespace: {path, channel}`, so the
+    requester can be told where it is. No other row does. A caller tells the REQUESTER alone, never the request itself,
+    which others seated on the request book can read.
 
     NEVER REMOVES ANYTHING: a delivered key is not taken back when a seat later goes; taking access away for good is
     rotating the book's key, which is not this tool.
 
     Returns `{tool, status, reason, requester, scope, books: [{book_uuid, outcome, reason?}]}`; `outcome` is
     `delivered` | `already` | `refused` | `deferred` | `failed`. `status`: "delivered" (at least one book now
-    delivered or already held), "refused" (every book refused, or the identity did not pass; `code` / `final` say whether it can recover; see
+    delivered or already held, none failed or deferred, and no book left out unread or over the cap), "refused" (every book refused, or the identity did not pass; `code` / `final` say whether it can recover; see
     `REFUSAL_FINAL`), rows may carry a `code`,
     "routed" (nothing could be decided or delivered: the custodian looks), "planned" (dry run)."""
     out: dict = {"tool": "request_keys", "requester": requester, "scope": scope, "dry_run": bool(dry_run),
@@ -623,10 +737,18 @@ def request_keys(ctx: Any, *, requester: str, scope: str = "book", book_uuid: Op
     if ledger_routed:
         return routed(f"the ledger could not be read, so no book can be told to be a content book: "
                       f"{ledger_routed.get('reason')}")
+    own: dict = {}
+    if scope == "namespace" or asked not in content:
+        own, own_error = _namespace_own_books(ctx, inventory_book_uuid=inventory_book_uuid,
+                                              inventory_channel=inventory_channel)
+        if own_error:
+            return routed(f"{own_error}: refusing to deliver anything")
+        own = {b: r for b, r in own.items() if b not in content}
+    known = {**own, **content}
     if scope == "book":
         wanted = [asked]
     else:
-        wanted, err, unread = _namespace_books(ctx, asked, content, mb, inventory_book_uuid=inventory_book_uuid,
+        wanted, err, unread = _namespace_books(ctx, asked, known, mb, inventory_book_uuid=inventory_book_uuid,
                                        inventory_channel=inventory_channel, requester=requester)
         if unread:
             out["unread"] = unread
@@ -637,10 +759,11 @@ def request_keys(ctx: Any, *, requester: str, scope: str = "book", book_uuid: Op
             wanted = wanted[:REQUEST_KEYS_MAX_BOOKS]
         if not wanted:
             # NOT final: a book the ledger does not list yet, or one whose chain read failed, is invisible here
-            return refused(f"no content book below {asked!r} that this address holds a seat on; no key was "
+            return refused(f"no book at or below {asked!r} that this address holds a seat on; no key was "
                            f"delivered", "no_seat_in_namespace")
     reader = _grant_reader(has_grant, deliver)
     hand = _hand_addresses(ctx)
+    decided = {str(b) for b in index_page_ok or ()}
 
     def row(bk: str, outcome: str, reason: Optional[str] = None, code: Optional[str] = None) -> None:
         r = {"book_uuid": bk, "outcome": outcome}
@@ -648,48 +771,68 @@ def request_keys(ctx: Any, *, requester: str, scope: str = "book", book_uuid: Op
             r["reason"] = reason
         if code:
             r["code"] = code
+        if bk in own and outcome in ("delivered", "already") and not dry_run:
+            r["namespace"] = {"path": own[bk]["namespace_path"], "channel": reads_channel(own[bk].get("channel_id"))}
         out["books"].append(r)
 
-    for bk in wanted:
+    def look(bk: str, *, again: bool) -> tuple:
+        """`(None, seen, is a namespace's own book)` when nothing stands against this book's key going to the requester
+        now, else `((outcome, reason, code), None, False)`. `again`: time went by since the identity was read, so read it
+        again, before the seat and the seals."""
+        nonlocal kind
+        def no(outcome: str, reason: str, code: Optional[str] = None) -> tuple:
+            return (outcome, reason, code), None, False
+        if again:
+            # is this someone still active, and still the same kind of someone?
+            try:
+                why, kind, why_code = identity_refusal_coded(*_open_directory(ctx, deployment, requester), requester)
+            except Exception as exc:  # noqa: BLE001 — not read: not delivered
+                return no("failed", f"the identity directory could not be read again ({type(exc).__name__})")
+            if why:
+                return no("refused", why, why_code)
         if bk in skip:
-            row(bk, "refused", ESCROW_HOME, "escrow_home")
-            continue
-        if bk not in content:
-            row(bk, "refused", NOT_CONTENT, "not_content")
-            continue
+            return no("refused", ESCROW_HOME, "escrow_home")
+        if bk not in known:
+            return no("refused", NOT_CONTENT, "not_content")
         if not _book_keyed(raw, bk):
-            row(bk, "failed", "the custodian's keyring holds no content key for this book")
-            continue
+            return no("failed", "the custodian's keyring holds no content key for this book")
         try:
             seen = _read_book(mb, bk)
+            marked = _marks_namespace(mb, seen["channel_id"])
         except Exception as exc:  # noqa: BLE001 — never deliver on a failed read
-            row(bk, "failed", f"chain read failed ({type(exc).__name__})")
-            continue
-        raw_ch = content[bk].get("channel_id")
+            return no("failed", f"chain read failed ({type(exc).__name__})")
+        if bk in own and not marked:
+            return no("failed", "the ledger says this is a namespace's own book, but the chain does not mark its channel "
+                                "as a namespace")
+        raw_ch = known[bk].get("channel_id")
         reg_ch = reads_channel(raw_ch)
         if raw_ch is not None and (reg_ch is None or reg_ch != seen["channel_id"]):
-            row(bk, "failed", "the ledger's channel for this book is not the chain's")
-            continue
+            return no("failed", "the ledger's channel for this book is not the chain's")
         if not _holds(seen["seated"], requester):
-            row(bk, "refused", f"{requester} holds no seat on this book now (a seat removed before the request "
-                               f"gets no key)", "no_seat")
-            continue
+            return no("refused", f"{requester} holds no seat on this book now (a seat removed before the request "
+                                 f"gets no key)", "no_seat")
         sealed_from = next((s for a, s in seen["withheld"].items() if _same(a, requester)), None)
         if sealed_from is not None:
-            row(bk, "refused", f"{requester} holds no seat on the sealed namespace {sealed_from} above this book "
-                               f"(seals stay advisory on chain; the custodian can still decide by hand)", "sealed")
-            continue
+            return no("refused", f"{requester} holds no seat on the sealed namespace {sealed_from} above this book "
+                                 f"(seals stay advisory on chain; the custodian can still decide by hand)", "sealed")
         if kind == "agent":
             try:
-                above = {str(a) for c in mb.namespace_ancestors(seen["channel_id"])
-                         for a in (mb.channel_actants(int(c)) or [])}
+                governs = [*mb.namespace_ancestors(seen["channel_id"]), *([seen["channel_id"]] if marked else [])]
+                above = {str(a) for c in governs for a in (mb.channel_actants(int(c)) or [])}
             except Exception as exc:  # noqa: BLE001
-                row(bk, "failed", f"the namespace seats above the book could not be read ({type(exc).__name__})")
-                continue
+                return no("failed", f"the namespace seats above the book could not be read ({type(exc).__name__})")
             if _holds(above, requester):
-                row(bk, "refused", f"{requester} is an agent seated as an actant of a namespace above this "
-                                   f"book; an agent is never one", "agent_namespace_actant")
-                continue
+                return no("refused", f"{requester} is an agent seated as an actant of a namespace "
+                                     f"{'whose own book this is, or of one above it' if marked else 'above this book'}"
+                                     f"; an agent is never one", "agent_namespace_actant")
+        return None, seen, marked
+
+    waited = False         # a delivery was tried (it may wait long for a signature) or a whole history was read
+    for bk in wanted:
+        against, seen, marked = look(bk, again=waited)
+        if against:
+            row(bk, *against)
+            continue
         if _holds(hand, requester):
             row(bk, "already", "the custodian's own hand")
             continue
@@ -702,27 +845,46 @@ def request_keys(ctx: Any, *, requester: str, scope: str = "book", book_uuid: Op
             if held is True:
                 row(bk, "already", "a grant for this book is already on file for this address")
                 continue
+        if marked and bk not in decided:                # by the chain's mark, whatever role the ledger gives the book
+            from .kilai_index import index_page_ever_filed  # noqa: PLC0415
+            waited = True
+            page = index_page_ever_filed(raw, bk, seen["channel_id"])
+            if page:
+                row(bk, "deferred", f"{page}; a key is never taken back, so a person decides", "holds_index_page")
+                continue
+            against, seen, marked = look(bk, again=True)           # reading a whole history takes time
+            if against:
+                row(bk, *against)
+                continue
         if dry_run:
             row(bk, "delivered", "would deliver")
             continue
         if deliver is None:
             row(bk, "deferred", "no key deliverer is wired")
             continue
+        waited = True
         try:
             ok = bool(deliver(bk, requester))
         except Exception as exc:  # noqa: BLE001
             row(bk, "failed", f"delivery errored ({type(exc).__name__})")
+            out["books"][-1]["tried"] = True               # the write may have landed all the same
             continue
         if ok:
             row(bk, "delivered")
         else:
             row(bk, "deferred", "no verified principal book or encryption key for this address yet")
+            out["books"][-1]["tried"] = True               # or a write that could not be read back
 
     outcomes = {r["outcome"] for r in out["books"]}
+    left_out = [f"{out['unread']} book(s) could not be read on the chain, so whether they belong here is not known" if out.get("unread") else "",
+                f"only the first {REQUEST_KEYS_MAX_BOOKS} of {out['truncated']} books were looked at: ask for the "
+                f"namespaces below it one by one"
+                if out.get("truncated") else ""]
+    left_out = [x for x in left_out if x]
     if dry_run:
         out["status"] = "planned"
         out["reason"] = "dry run: nothing delivered"
-    elif outcomes & {"delivered", "already"} and not outcomes & {"failed", "deferred"}:
+    elif outcomes & {"delivered", "already"} and not outcomes & {"failed", "deferred"} and not left_out:
         out["status"] = "delivered"
         out["reason"] = "; ".join(f"{r['book_uuid']}: {r['outcome']}" + (f" ({r['reason']})" if r.get("reason") else "")
                                   for r in out["books"])
@@ -733,9 +895,21 @@ def request_keys(ctx: Any, *, requester: str, scope: str = "book", book_uuid: Op
         out["final"] = (all(refusal_is_final(r.get("code")) for r in out["books"])
                         and not out.get("truncated") and not out.get("unread"))
     else:
-        # nothing decided, or SOME books are left (failed / deferred): the custodian looks; the per-book outcomes
+        # nothing decided, or SOME books are left (failed / deferred / unread / over the cap): the custodian looks; the per-book outcomes
         # on the answer say which books were delivered already
         out["status"] = "routed"
-        out["reason"] = "; ".join(f"{r['book_uuid']}: {r['outcome']} ({r.get('reason')})" for r in out["books"]
-                                  if r["outcome"] not in ("delivered", "already"))
+        out["reason"] = "; ".join([f"{r['book_uuid']}: {r['outcome']} ({r.get('reason')})" for r in out["books"]
+                                   if r["outcome"] not in ("delivered", "already")] + left_out)
     return out
+
+
+def namespace_reply(out: Any) -> Optional[str]:
+    """What the requester alone is told once a `request_keys` answer gave them the key of a namespace's own book: where
+    it is, in the `key: value` lines a custodian's `create_namespace` reply has, which the Reading Room reads. One
+    namespace a reply (the first; the lines name one); None when there is none to name."""
+    for b in (out or {}).get("books") or ():
+        ns = b.get("namespace") if b.get("outcome") in ("delivered", "already") else None
+        if isinstance(ns, dict) and ns.get("path") and ns.get("channel"):
+            return ("you have the key of this namespace's own book\n\n"
+                    f"namespace: {ns['path']}\nnamespace_channel: {ns['channel']}\nnamespace_book_uuid: {b['book_uuid']}")
+    return None

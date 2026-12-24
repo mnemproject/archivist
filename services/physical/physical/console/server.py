@@ -1265,6 +1265,10 @@ class Console:
                 if not isinstance(rows, list):
                     entry["errors"].append(f"{tool}: the toolbox answered something unexpected")
                     continue
+                for u in (got.get("unread") or []) if tool == "requests" else []:      # a short list is never the whole one
+                    if isinstance(u, dict):
+                        which = f"request book {short(u['request_book'])}" if u.get("request_book") else "own request books"
+                        entry["errors"].append(f"requests: {which} could not be read: {short(u.get('why') or 'no reason')}")
                 for r in rows:
                     if not isinstance(r, dict) or not r.get("uuid"):
                         continue
@@ -1276,8 +1280,11 @@ class Console:
                             note = json.dumps(r.get("params"), sort_keys=True, default=str) if r.get("params") else ""
                         except (TypeError, ValueError):
                             note = ""
+                        own = short(r.get("request_book") or "")     # an operator's own book: one uuid may be in two
                         entry["requests"].append({
-                            "id": f"{dep}:request:{short(r['uuid'])}", "uuid": short(r["uuid"]),
+                            "id": f"{dep}:request:{own + ':' if own else ''}{short(r['uuid'])}", "uuid": short(r["uuid"]),
+                            **({"request_book": own, "operator": short(r.get("operator") or ""),
+                                "rotated": bool(r.get("rotated"))} if own else {}),
                             "kind": short(r.get("kind")), "requester": short(r.get("requester") or ""),
                             "target": short(r.get("target") or ""),
                             "amount_mai": (int(amount) / 10**12) if isinstance(amount, int) else None,

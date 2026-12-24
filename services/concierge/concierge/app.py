@@ -13,6 +13,10 @@ that needs one goes through here, behind a bearer the routine's environment inje
     POST /directory/note | /profile | /subject  the memory writes — the ONLY writes the hands make
     POST /mail/reply                          send ONE message as the tenant's mailbox (`mail.py`) — the
                                                routine's Gmail connector can draft but not send
+    POST /press/alerts/step · GET /press/alerts?date=   the press chore: read the unread news alerts, judge each link
+                                               by rules, file the day's list in the directory databook, mark the
+                                               mails read; the answer is counts and links, never a mail. No link is
+                                               opened. 409 while the chores record does not turn it on
     POST /drive/links                         mint a drive link with the hands' own drive token (`drive.py`)
                                                — for a confirmed email of the named actant, in a served book
     GET  /drive/links/{jti} · POST …/extend · POST …/revoke   manage such a link — the same walls, and the
@@ -99,6 +103,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from email.header import decode_header, make_header
 from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -112,6 +117,7 @@ from content import concierge_chores as ch
 from content import custodian_memory as cm
 from content import concierge_request as cr
 from content import directory_actant as da
+from content import press_candidates as pc
 from content import project_folder as pf
 from content import residents_copy as rc
 from content import residents_jobs as rj
@@ -133,6 +139,7 @@ from .drive import Drive, DriveError
 from .mail import MAX_BODY, MAX_SUBJECT, Mailer, MailError, MailRefused, build_message
 from . import mail_archive as ma
 from . import mail_box as mb
+from . import press_alerts as pa
 from .status import Ledger, LedgerError, MemoryStatus, StatusStore
 
 log = logging.getLogger("concierge")
@@ -1202,7 +1209,8 @@ def create_app(*, opener: Callable[[str, int], ReadBook], directory: Callable[[]
         authed(request)
         b = _box_on()
         limit, cursor = _page(request)
-        out = await run_in_threadpool(_boxed, mb.thread_rows, b, mb.INBOX_QUERY, limit, cursor)
+        query = mb.INBOX_NO_ALERTS_QUERY if await run_in_threadpool(_press_subjects) else mb.INBOX_QUERY
+        out = await run_in_threadpool(_boxed, mb.thread_rows, b, query, limit, cursor)
         return JSONResponse(out, headers=_NO_STORE)
 
     def _search(b: "mb.Box", query: Optional[str], label: Optional[str], limit: int, cursor) -> dict:
@@ -2608,9 +2616,200 @@ def create_app(*, opener: Callable[[str, int], ReadBook], directory: Callable[[]
                 "imports": {"step": on["imports"] and bool(active) and not running, "step_running": running,
                             "active": active},
                 "sources": surveys,
+                "press_alerts": _press_due(on["press_alerts"], today, local.hour >= t_morning, errors),
                 # the chores record (docs/concierge-chores-build-plan.md K1): which chores run, with which settings
                 "record": {"source": eff["source"], "digest": eff["digest"], "chores": eff["chores"]}},
             "errors": errors}
+
+    # ---- the press the alerts name (the `press_alerts` chore; press_alerts.py, content.press_candidates) ---------
+    # Once a day the run asks for a step until it is done. The HANDS read the alerts and judge them by rules; the run
+    # never sees a mail. A step files the links in the day's list first and marks the mails read after, so a crash in
+    # between reads them again and lists nothing twice. Nothing is opened, saved to a press book or mailed here.
+    PRESS_MARK = "press/alerts/{}.json"                 # {state: done, at}: the day owes nothing more
+    PRESS_LABEL = "directory/press"
+    PRESS_MAILS = 25                                    # mails a step reads
+    PRESS_LOOKBACK = 45                                 # days of earlier lists a link is a repeat of
+    PRESS_SHOWN = 10
+    PRESS_TITLE = 160                                   # a stranger's title, as it goes into the custodian's mail
+
+    def _press_subjects() -> list:
+        """What the alerts are about, from the chores record; [] while the chore is off."""
+        row = _chores_view()[1]["chores"]["press_alerts"]
+        return [pa.subject(s["name"], spellings=s.get("spellings", ()), signs=s.get("signs", ()),
+                           common=s.get("common", False)) for s in row["settings"].get("subjects", [])] \
+            if row["enabled"] else []
+
+    def _press_done(day: str) -> bool:
+        have, _ = ledger.store.read(PRESS_MARK.format(day))
+        return (have or {}).get("state") == "done"
+
+    def _press_due(on: bool, day: str, hour: bool, errors: list) -> dict:
+        out = {"due": False, "date": day}
+        if not on:
+            return out
+        if box is None or not mail_from:
+            errors.append("press_alerts: the chore is on, but the hands do not work the mailbox (CONCIERGE_MAIL_BOX)")
+            return out
+        try:
+            out["due"] = hour and not _press_done(day)
+        except Exception as e:  # noqa: BLE001 — /tenant still answers
+            log.exception("press: today's mark could not be read")
+            errors.append(f"press_alerts: today's mark could not be read ({type(e).__name__})")
+        return out
+
+    def _press_view(day: str, rec: Optional[dict]) -> dict:
+        """What the run may tell the custodian: counts, and the first links that wait for a person."""
+        rec = rec or {}
+        links = rec.get("links") or []
+        by = {v: [x for x in links if x["judgement"]["verdict"] == v] for v in pc.VERDICTS}
+
+        def plain(text: str) -> str:                     # the only address shown is the article's own
+            return pa.clean_text(re.sub(r"(?:https?://|www\.)\S+|\b[\w-]+(?:\.[\w-]+)*\.[^\W\d_]{2,}(?::\d+)?[/?]\S*", "[link]", text, flags=re.IGNORECASE), PRESS_TITLE)
+
+        def row(x: dict) -> dict:
+            return {"title": plain(x.get("title") or "") or "(no title)", "outlet": plain(x.get("outlet") or ""),
+                    "url": x["url"], "reason": x["judgement"]["reason"]}
+        return {"date": day, "path": pc.day_path(day), "updated_at": rec.get("updated_at"), "found": len(links), "about_us": len(by["yes"]), "to_confirm": len(by["unsure"]),
+                "not_us": len(by["no"]), "show_about_us": [row(x) for x in by["yes"][:PRESS_SHOWN]],
+                "show_to_confirm": [row(x) for x in by["unsure"][:PRESS_SHOWN]],
+                "refused": pc.count_rows(rec.get("refused") or []),
+                "unreadable_count": pc.count_rows(rec.get("unreadable") or []), "unreadable": [{**x, "title": plain(x.get("title") or "")} for x in rec.get("unreadable") or []][:PRESS_SHOWN],
+                "ignored": rec.get("ignored") or 0}
+
+    def _from_text(m: dict) -> str:
+        """The From header's text, as written and as decoded, in lower case."""
+        raw = ma._header((m.get("payload") or {}).get("headers"), "From")
+        try:
+            return f"{raw} {make_header(decode_header(raw))}".lower()
+        except Exception:  # noqa: BLE001 — an encoding nobody knows: as written
+            return raw.lower()
+
+    def _press_mails(b: "mb.Box") -> tuple:
+        """`([(Gmail id, what was read)], are there more)`: the unread alerts, then the custodian's `[press]` mails,
+        oldest first. Any other message of those threads is left as it is; a thread that gives nothing takes no place."""
+        out: list = []
+        domain = mail_from.rsplit("@", 1)[1].lower()
+        for query, forward in ((mb.ALERTS_QUERY, False), *([(mb.press_query(notify_key), True)] if notify_key else [])):
+            ids, more = b.thread_ids(query, mb.SCAN)
+            for tid in reversed(ids):
+                if len(out) >= PRESS_MAILS:
+                    return out, True
+                try:
+                    msgs = b.thread(tid, full=True).get("messages") or []
+                except ma.NotFound:                      # deleted since the listing
+                    continue
+                for m in msgs:
+                    if not {"UNREAD", "INBOX"} <= set(m.get("labelIds") or []):
+                        continue
+                    # by the header's TEXT, as Gmail's `from:` may match it: whatever the dispatcher's list leaves
+                    # out is taken here, and a mail that only claims the address is counted as ignored
+                    if not forward:
+                        if pa.SENDER in _from_text(m):
+                            out.append((str(m.get("id") or ""), pa.read_safely(pa.read_alert, m)))
+                        continue
+                    try:
+                        about = ma.parse(m)
+                    except Exception:  # noqa: BLE001 — not known to be the custodian's: untouched
+                        log.warning("press: %s could not be parsed", m.get("id"))
+                        continue
+                    if about["from"].lower() != notify_key \
+                            or not about["subject"].strip().lower().startswith(mb.PRESS_TAG):
+                        continue
+                    got = pa.read_safely(pa.read_forward, m, [notify_key], internal_domain=domain)
+                    if got["status"] != "not-known":     # not proved to be theirs: untouched, as for any mail
+                        out.append((about["gmail_id"], got))
+            if more:
+                return out, True
+        return out, False
+
+    def _press_step() -> dict:
+        b = _box_on()
+        subjects = _press_subjects()
+        if not subjects:
+            raise _Refusal(409, "the press_alerts chore is off")
+        now = clock()
+        day = datetime.fromtimestamp(now, ch.zone_of(_chores_view()[1]["schedule"]["timezone"])).date().isoformat()
+        try:
+            have = directory().book.press.day(day)
+        except ValueError as e:
+            raise _Refusal(502, str(e))
+        if _press_done(day):
+            return {**_press_view(day, have), "read": 0, "waiting": 0, "unmarked": 0, "damaged": [], "done": True}
+        mails, more = _boxed(_press_mails, b)
+        waiting: list = []
+        fresh = [got for gid, got in mails if gid not in set((have or {}).get("mails") or [])]
+        class _Already(Exception):
+            """Another step filed these mails meanwhile: nothing to commit."""
+        damaged: list = []
+        if fresh:
+            # the earlier lists are read BEFORE the one-writer lock: only today's can change under this step
+            try:
+                known, damaged = directory().book.press.known(day, days=PRESS_LOOKBACK)
+            except Exception as e:  # noqa: BLE001
+                log.exception("press: the earlier lists could not be read")
+                raise _Refusal(503, f"the earlier press lists could not be read ({type(e).__name__}); nothing was marked")
+
+            def fn(book, at):
+                old = book.press.day(day) or {}          # again, inside the one-writer lock
+                seen = set(old.get("mails") or [])
+                new = [r for r in fresh if r["gmail_id"] not in seen]
+                if not new:
+                    raise _Already(old)
+                got = pa.gather(new, subjects, known=known, start=old.get("links") or [])
+                waiting[:] = got["waiting"]
+                kept = [r["gmail_id"] for r in new if r["gmail_id"] not in waiting]
+                if not kept and got["links"] == (old.get("links") or []):
+                    raise _Already(old)                  # a full list, and only mails that still wait
+                rec = pc.build_day(day=day, links=got["links"], updated_at=at,
+                                   refused=[*(old.get("refused") or []), *(x for x in got["refused"] if x["gmail_id"] in kept)],
+                                   unreadable=[*(old.get("unreadable") or []),
+                                               *(x for x in got["unreadable"] if x["gmail_id"] in kept)],
+                                   ignored=(old.get("ignored") or 0) + got["ignored"],
+                                   repeats=(old.get("repeats") or 0) + got["repeats"],
+                                   mails=[*(old.get("mails") or []), *kept])
+                book.press.write(rec)
+                return rec
+            try:
+                have = directory().write(fn, now=_iso(now), message=f"press: {len(fresh)} mail(s) read for {day}")
+            except _Already as e:
+                have = e.args[0]
+            except Exception as e:  # noqa: BLE001 — nothing was marked: the next step reads the same mails again
+                log.exception("press: the list of %s was not filed", day)
+                raise _Refusal(503, f"the press list was not filed ({type(e).__name__}: {str(e)[:200]}); nothing was marked")
+        unmarked = 0
+        for gid, _got in mails:
+            if gid in waiting:                           # its links did not all fit: unread, for tomorrow
+                continue
+            try:
+                _relabel(b, "messages", gid, [PRESS_LABEL], ["UNREAD"])
+            except ma.NotFound:
+                pass
+            except ma.ReadError as e:                    # listed already: the next step only marks it
+                unmarked += 1
+                log.warning("press: %s was not marked read (%s)", gid, e)
+        done = not unmarked and (bool(waiting) or not more)
+        if done:
+            ledger.store.create(PRESS_MARK.format(day), {"state": "done", "at": _iso(now)})
+        return {**_press_view(day, have), "read": len(mails), "waiting": len(waiting), "unmarked": unmarked,
+                "damaged": damaged, "done": done}
+
+    @app.post("/press/alerts/step")
+    async def press_step(request: Request):
+        if await _body(request):
+            raise _Refusal(400, "the body is {}")
+        return JSONResponse(await run_in_threadpool(_press_step), headers=_NO_STORE)
+
+    @app.get("/press/alerts")
+    async def press_day(request: Request):
+        authed(request)
+        day = request.query_params.get("date")
+
+        def read() -> dict:
+            try:
+                return _press_view(day, directory().book.press.day(day))
+            except ValueError as e:
+                raise _Refusal(400, f"refused: {e}")
+        return JSONResponse(await run_in_threadpool(read), headers=_NO_STORE)
 
     SURVEY_REFRESH_SECONDS = 24 * 3600                  # a done survey is refreshed once a day (C9: the run does it)
 
@@ -2633,7 +2832,7 @@ def create_app(*, opener: Callable[[str, int], ReadBook], directory: Callable[[]
 
     # ---- the chores record (docs/concierge-chores-build-plan.md K1) ---------------------------------------------
     # Read by the routine's bearer or the chores bearer. Written ONLY with the chores bearer, which the custodian
-    # toolbox holds to fulfil an APPROVED governance request: the routine can never change its own chores.
+    # toolbox holds to make the custodian's own change: the routine can never change its own chores.
 
     def authed_chores_write(request: Request) -> None:
         if not chores_token:

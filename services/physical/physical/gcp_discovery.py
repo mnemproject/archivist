@@ -29,6 +29,8 @@ to open a run at all — an immutable record of a discovery that did not happen 
 from __future__ import annotations
 
 import json
+import os
+import re
 from typing import Any, Callable, Optional
 
 
@@ -95,9 +97,13 @@ def normalize_gcp(raw: dict) -> list:
 # still goes into `errors`, because an App Engine service we could not list must never pass as absent.
 # Deliberately narrow: an unrecognized message falls through to "error", so a new gcloud phrasing costs
 # a false alarm (loud, fixable) rather than a false all-clear (silent, and exactly this issue's bug).
-# Only the first marker is an attested gcloud string; the other two are defensive variants for phrasings
-# this has not been observed to emit. They are safe in the direction that matters — a marker that never
-# matches only costs the loud alarm — but do not read them as evidence gcloud says those words.
+# `_AE_NOT_FOUND` is what gcloud 579 and 584 say (#531; the captured text is in the tests). A project that
+# does not exist, or that the caller may not see, is worded differently ("does not have permission to access
+# apps instance [X] (or it may not exist)") and stays an error. The first marker is an older gcloud's; the
+# other two are defensive variants for phrasings this has not been observed to emit. They are safe in the
+# direction that matters — a marker that never matches only costs the loud alarm — but do not read them as
+# evidence gcloud says those words.
+_AE_NOT_FOUND = re.compile(r"apps instance \[([^\]]+)\] not found: resource 'applications/\1' was not found")
 _AE_NO_APPLICATION_MARKERS = (
     "does not contain an app engine application",
     "could not find application",
@@ -105,11 +111,37 @@ _AE_NO_APPLICATION_MARKERS = (
 )
 
 
-def appengine_app_absent(stderr: str) -> bool:
+def appengine_app_absent(stderr: str, project: Optional[str] = None) -> bool:
     """True iff `stderr` is gcloud saying this project has NO App Engine application — a legitimately
-    empty listing, not a discovery failure. PURE — testable without gcloud."""
+    empty listing, not a discovery failure. With `project`, a not-found that names another one is not it.
+    PURE — testable without gcloud."""
     s = (stderr or "").lower()
+    m = _AE_NOT_FOUND.search(s)
+    if m is not None:
+        return project is None or m.group(1) == project.lower()
     return any(m in s for m in _AE_NO_APPLICATION_MARKERS)
+
+
+# A listing gcloud calls successful (exit 0) while part of it could not be read. `gcloud compute … list` turns a
+# denied or unreachable zone into the first WARNING and prints what is left, `[]` included; `gcloud run services
+# list` prints the second for a region that did not answer. Read as complete, "not allowed to list the VMs" becomes
+# "there are no VMs". `live_gcloud_runner` also asks compute to fail instead; this is what holds if it does not.
+_PARTIAL_LISTING_MARKERS = ("some requests did not succeed", "list results may be incomplete")
+
+
+def _reason(stderr: str, rc: int) -> str:
+    """Why a listing failed: gcloud's text from its `ERROR:` (or partial-listing `WARNING:`) line up to the structured
+    detail, then the detail's own `reason:`. The cause can be on either: compute puts only a title on the ERROR
+    line, and an IAM text names the resource twice before it gets there. No such line: the last line."""
+    lines = [ln.strip() for ln in (stderr or "").strip().splitlines() if ln.strip()]
+    start = next((i for i, ln in enumerate(lines) if ln.startswith("ERROR:")), None)
+    if start is None:
+        start = next((i for i, ln in enumerate(lines) if any(m in ln.lower() for m in _PARTIAL_LISTING_MARKERS)), None)
+    if start is None:
+        return lines[-1][:500] if lines else f"exit {rc}"
+    end = next((i for i in range(start, len(lines)) if lines[i].startswith("- '@type'")), len(lines))
+    code = next((ln for ln in lines[end:] if ln.startswith("reason:")), None)
+    return " ".join(lines[start:end])[:500] + (f" [{code}]" if code else "")
 
 
 # The probes, as DATA: (raw key, gcloud argv prefix, the optional absence predicate). One tuple rather than
@@ -153,29 +185,36 @@ def live_gcloud_runner() -> Callable[[list], Any]:
     def _run(argv: list) -> Any:  # pragma: no cover — the live subprocess; the pure body is tested
         import subprocess  # noqa: PLC0415,S404 — argv is a fixed list, never shell=True
 
+        # compute: a zone that could not be read is a failure, not a shorter list. Verbosity: Cloud Run has no such
+        # switch, only a warning, which a quieter gcloud config would hide. No stdin: with an API off, gcloud asks
+        # whether to ENABLE it, and an audit never answers.
         p = subprocess.run(list(argv), capture_output=True, text=True, timeout=60,  # noqa: S603
-                           check=False)
+                           check=False, stdin=subprocess.DEVNULL,
+                           env={**os.environ, "CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR": "false",
+                                "CLOUDSDK_CORE_VERBOSITY": "warning"})
         return p.returncode, (p.stdout or ""), (p.stderr or "")
 
     return _run
 
 
 def _list(run: Callable[[list], Any], kind: str, args: list, project: str, errors: list,
-          absent_when: Optional[Callable[[str], bool]] = None) -> list:
+          absent_when: Optional[Callable[[str, str], bool]] = None) -> list:
     """One `gcloud … list --project <p> --format=json`, through the injected `run` seam. Appends to
     `errors` (and returns `[]`) on any failure, so a caller can tell a failed listing from an empty one.
 
-    `absent_when(stderr)` — an optional predicate naming the ONE non-zero exit that means the resource
+    `absent_when(stderr, project)` — an optional predicate naming the ONE non-zero exit that means the resource
     type genuinely does not exist in this project (see `appengine_app_absent`). It turns that exit into an
-    empty listing; every other non-zero exit stays an error."""
+    empty listing; every other non-zero exit stays an error. An exit 0 that warns its listing is partial is an
+    error too: what it did return is kept, and the error stops it from being read as the whole."""
     try:
         rc, stdout, stderr = run(list(args) + ["--project", project, "--format=json"])
         if rc != 0:
-            if absent_when is not None and absent_when(stderr or ""):
+            if absent_when is not None and absent_when(stderr or "", project):
                 return []
-            reason = (stderr or "").strip().splitlines()[-1:] or [f"exit {rc}"]
-            errors.append((kind, reason[0][:200]))
+            errors.append((kind, _reason(stderr, rc)))
             return []
+        if any(m in (stderr or "").lower() for m in _PARTIAL_LISTING_MARKERS):
+            errors.append((kind, _reason(stderr, rc)))
         return json.loads(stdout or "[]")
     except Exception as e:  # noqa: BLE001 — a failed list is recorded, not swallowed
         errors.append((kind, f"{type(e).__name__}: {e}"))

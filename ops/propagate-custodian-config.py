@@ -207,6 +207,8 @@ def main(argv=None) -> int:
     print(f"# summary: created={counts['created']} updated={counts['updated']} "
           f"unchanged={counts['unchanged']} skipped={counts['skipped']}"
           f"{' (dry-run)' if args.dry_run else ''}", file=sys.stderr)
+    if targets and counts["skipped"] == len(targets):
+        return 1                    # nobody was done: one unreadable record stops them all, and must not look like success
     return 0
 
 

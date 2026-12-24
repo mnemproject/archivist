@@ -15,7 +15,7 @@ import pytest
 from content import directory_machine as dm
 from custodian_toolbox import ToolContext
 from custodian_toolbox.registry import TOOLS, dispatch
-from custodian_toolbox.tools import governance, machines
+from custodian_toolbox.tools import governance, machines, revocation
 from physical.requests import build_request
 
 _B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -199,6 +199,8 @@ class World:
     def call(self, monkeypatch, kind, **kw):
         monkeypatch.setattr(governance, "_live_request_book", lambda *a: self.reqbook)
         monkeypatch.setattr(machines, "directory_book", lambda *_a, **_k: self.directory)
+        # this fake stack opens no databook: the mark itself is tests/test_revocation.py's and test_settled_writers.py's
+        monkeypatch.setattr(revocation, "_record_revoked", lambda *_a, **_k: "handle")
         ctx = ToolContext(stack=self.stack, signer=Signer())
         return dispatch(kind, ctx, {"committed_at": NOW, "deployment": DEP, **kw})
 
@@ -230,6 +232,17 @@ def test_retire_machine_removes_the_seats_of_every_address_on_that_machine(monke
     assert w.directory.read_record(dm.machine_path(ALICE, "studio"))["status"] == "retired"
     assert w.directory.read_record(dm.agent_path(ALICE, "studio", "sup"))["status"] == "retired"
     assert w.directory.read_record(dm.agent_path(ALICE, "laptop", "side"))["status"] == "active"
+
+
+@pytest.mark.parametrize("said, status", [("deferred (ConcurrentChange) — re-run to record it", "incomplete"),
+                                          ("not known: the anchor raised", "incomplete"), ("marked revoked", "done"),
+                                          ("not in the directory", "done")])
+def test_retire_machine_is_not_done_while_an_address_may_still_read_active(monkeypatch, said, status):
+    w = World()
+    monkeypatch.setattr(revocation, "revoke_access",
+                        lambda ctx, *, address, **k: {"status": "done", "address": address, "directory": said})
+    out = w.call(monkeypatch, "retire_machine", person=ALICE, machine="studio")
+    assert out["status"] == status and ("re-run to finish" in out["reason"]) == (status == "incomplete"), out
 
 
 def test_retire_machine_reports_agents_elsewhere_whose_chain_broke(monkeypatch):

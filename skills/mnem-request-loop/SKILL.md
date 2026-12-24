@@ -89,7 +89,7 @@ the **label/purpose string** of the book to create (`create_book`), the **book_u
 under this custodian (`grant_read` / `grant_write` / `stream_capability` — the media/stream book to push to),
 or a **host FQDN** (`retire_domain` — the published host to unmap), or the **new namespace path**
 (`create_namespace`). **Namespaces:** `new_project` and `create_book` take an optional `params.namespace` (the parent namespace path, e.g. `/team`; the toolbox and the autoapprover place the book or project under it from NS2a — it must already exist, active in the ledger and marked on chain, or the ask is routed back with nothing made; the console carries it from NS3, and NS1b makes it required), and a new namespace is its own non-delegable kind, `create_namespace` (target = the new path, params exactly `display`, `sealed`, `admin`). `create_namespace` is in `NON_DELEGABLE_KINDS`, so no
-`decision_policy` rule may cover it. Its performer is the toolbox `create_namespace` tool given the request's
+`decision_policy` rule may cover it. `design_namespaces` (mnem-core 0.26.0: a whole namespace design as one request; target = the base namespace) is in it too: never approve or carry one out from this loop, leave it for the custodian, who approves that exact plan in their console or arann inbox (docs/design/design-namespaces-toolbox.md). The performer of a `create_namespace` is the toolbox `create_namespace` tool given the request's
 `request_uuid`, `requester` and params (NS2b): keyed on the request (a re-drive adopts), `sealed` seals the channel
 on chain, `admin` seats the requester as an actant (a governor of everything placed in it). Each `new_project`,
 `create_book` and `create_namespace` fulfilment records a `governor_check` in its audit (plan §A.4) — whether the

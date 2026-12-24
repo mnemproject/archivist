@@ -27,6 +27,11 @@ from . import mail_archive as ma
 
 GMAIL_MODIFY = "https://www.googleapis.com/auth/gmail.modify"
 INBOX_QUERY = "is:unread in:inbox"                 # FIXED: the caller never supplies a query
+ALERTS_SENDER = "googlealerts-noreply" + "@" + "google.com"
+# while the press_alerts chore is on, alerts are its own: they never take a place in the dispatcher's list
+INBOX_NO_ALERTS_QUERY = f"{INBOX_QUERY} -from:{ALERTS_SENDER}"
+ALERTS_QUERY = f"{INBOX_QUERY} from:{ALERTS_SENDER}"
+PRESS_TAG = "[press]"                              # how the custodian sends a link for the press list: the subject starts so
 # the named searches the run makes (run.md §8g, §8i, §9c; SKILL.md morning mode) — each a FIXED query; `since` is the
 # one with a parameter, a validated date. The label kinds are not a search at all: the threads carrying that label,
 # by its id (exact — no guess at Gmail's search spelling of a label); a label not made yet has no threads. A step's
@@ -112,6 +117,12 @@ def search_query(kind, since=None) -> tuple:
     except ValueError:
         raise ValueError("since is a date, YYYY-MM-DD") from None
     return SEARCHES["since"].format(since=day.strftime("%Y/%m/%d")), None
+
+
+def press_query(notify: str) -> str:
+    """The custodian's own unread mails whose subject MAY start with `[press]`: Gmail's search drops the brackets, so
+    the caller checks the subject itself. `notify` is the deploy's own setting."""
+    return f"{INBOX_QUERY} from:{notify} subject:press"
 
 
 def parse_cursor(value) -> Optional[tuple]:
@@ -360,9 +371,18 @@ class MemoryBox:
             ids = [t for _, t in sorted(hits, reverse=True)]
         elif query in self.searches:
             ids = list(self.searches[query])
-        elif query == INBOX_QUERY:
-            hits = [(thread_key_ms(ms), t) for t, ms in self._threads().items()
-                    if any({"UNREAD", "INBOX"} <= set(m.get("labelIds") or []) for m in ms)]
+        elif query and query.startswith(INBOX_QUERY):
+            # Gmail's own rule: a thread matches when ONE of its messages meets every term
+            terms = query[len(INBOX_QUERY):].split()
+
+            def meets(m: dict) -> bool:
+                # the headers alone: a search never fails on a mail's body
+                about = ma.parse({**m, "payload": {"headers": (m.get("payload") or {}).get("headers") or []}})
+                facts = {"from": about["from"].lower(), "subject": about["subject"].lower()}
+                return {"UNREAD", "INBOX"} <= set(m.get("labelIds") or []) and all(
+                    (t.split(":", 1)[1].lower() in facts[t.lstrip("-").split(":", 1)[0]]) != t.startswith("-")
+                    for t in terms)
+            hits = [(thread_key_ms(ms), t) for t, ms in self._threads().items() if any(meets(m) for m in ms)]
             ids = [t for _, t in sorted(hits, reverse=True)]
         else:
             ids = []

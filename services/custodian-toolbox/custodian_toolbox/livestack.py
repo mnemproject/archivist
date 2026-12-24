@@ -170,16 +170,10 @@ class LiveStack:
         """File an `operator_seat` member record into the custodian's ch1 principal book (PART 2). Opens ch1
         with the CUSTODIAN's own key (`key_for`), ensures the book-local `operator_seat` type is defined,
         and files the record (re-seating the same address supersedes the same leaf). Returns the leaf kuri."""
-        from physical.app_role import OPERATOR_SEAT_LOCAL_TYPE  # noqa: PLC0415 — pure, kept lazy
-
         bk = self._stack.conversation_book(book_uuid, channel_id, key=self._stack.key_for(book_uuid))
-        # Define-once: `Databook.define_type(if_absent=True)` is a no-op (returns None, no leaf) when the type
-        # already resolves and does NOT anchor — so a repeat seat skips the extra finality wait, and a first
-        # seat batches the type-def leaf into the SINGLE anchor `file_operator_seat` does below. (The typed
-        # `define_operator_seat_type`/`_define_record_type` hardcode `if_absent=False` + anchor unconditionally,
-        # which is why we call the exposed `define_type` directly rather than refactor the archivist.)
-        bk.define_type(OPERATOR_SEAT_LOCAL_TYPE, signer=signer, if_absent=True)
-        kuri, _path = bk.file_operator_seat(seat_yobj, signer=signer, committed_at=committed_at)
+        # Pinned to the root it read: ch1 has other writers, and a seat must neither undo theirs nor be undone unseen. The
+        # type leaf rides in the same anchor.
+        kuri, _path = bk.file_operator_seat_pinned(seat_yobj, signer=signer, committed_at=committed_at)
         return kuri
 
     def commission_held_domain(self, book_uuid: str, channel_id: int, *, apex: str, signer: Any,

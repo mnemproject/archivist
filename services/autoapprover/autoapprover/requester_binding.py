@@ -64,6 +64,14 @@ from typing import Any, Optional
 
 class RequesterUnbound(Exception):
     """The request's `requester` is not proven to be the address that filed it. `str()` is the reason."""
+    #: True: the index has not recorded the filing yet, so asking again in a moment can give another answer
+    not_yet = False
+
+
+class NotRecordedYet(RequesterUnbound):
+    """Nothing is known about who filed it, because the index is still behind. A refusal like any other, and the one
+    that passes by itself: the requester has nothing to file again."""
+    not_yet = True
 
 
 #: The fields that ARE the ask (`physical.requests.build_request`). Everything else on a request leaf is the
@@ -111,7 +119,7 @@ def check_requester_binding(req: dict, *, path: str, kuri: str, book: str,
     except Exception as exc:  # noqa: BLE001 — cannot look ⇒ cannot prove ⇒ refuse
         raise RequesterUnbound(f"could not read the index row for {path}: {exc}") from None
     if not row:
-        raise RequesterUnbound(f"the index holds no row for {path}")
+        raise NotRecordedYet(f"it is not recorded yet, try again in a moment (the index holds no row for {path})")
     if row.get("kuri") != kuri:
         raise RequesterUnbound(f"the leaf at {path} moved while it was being decided (book {kuri}, "
                                f"index {row.get('kuri')})")
@@ -123,8 +131,8 @@ def check_requester_binding(req: dict, *, path: str, kuri: str, book: str,
         raise RequesterUnbound(f"the request being decided is not the leaf at {path}")
     filed_kuri = row.get("created_commit")
     if not filed_kuri:
-        raise RequesterUnbound(f"the index has no filing stamp for {path}, so who filed it cannot be shown "
-                               f"— ask the requester to re-file it")
+        raise NotRecordedYet(f"it is not recorded yet, try again in a moment (the index has no filing stamp for {path}, "
+                             f"so who filed it cannot be shown)")
     try:
         commit = json.loads(fetch_object(filed_kuri))
     except Exception as exc:  # noqa: BLE001

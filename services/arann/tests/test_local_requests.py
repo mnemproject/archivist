@@ -130,6 +130,15 @@ def test_an_approval_that_never_reported_back_is_not_repeated_blindly():
     r2.approve_request(SimpleNamespace(signer="w"), {"uuid": FUNDS["uuid"], "again": True})   # the person checked
 
 
+def test_an_ask_routed_in_an_operators_own_book_is_not_answered_here():
+    from arann.toolbox import routed_reasons
+    assert routed_reasons([{"uuid": "a", "route_reason": "own", "request_book": "OWN"},
+                           {"uuid": "b", "route_reason": "shared"}, {"route_reason": "no uuid"}, "junk"]) == {
+                               ("OWN", "a"): "own", "b": "shared"}
+    assert routed_reasons([{"uuid": "a", "route_reason": "shared"},
+                           {"uuid": "a", "route_reason": "own", "request_book": "OWN"}]) == {"a": "shared", ("OWN", "a"): "own"}
+
+
 def test_only_a_request_the_processor_routed_is_answered_here():
     book = Book([FUNDS])
     r = requests(book, Executor("done"), routed={})

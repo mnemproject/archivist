@@ -8,6 +8,10 @@ WHAT IT READS (and only that — agents are directory records, not namespaces, s
   * each repo's codebook: `/git/HEAD` and `/git/refs/tags/…` (`content.git_remote`'s layout), through the
     custodian's keyring.
 
+SEALED NAMESPACES. The page is read by everybody who holds the root namespace's book key, so it says of a sealed
+namespace only that it is there: its name, and a note. Neither its book nor anything below it is opened, listed or
+counted. The chain says what is sealed and what lies below it; a seal or a parent that cannot be read counts as sealed.
+
 A book that cannot be opened or read is LISTED with `head: None` and a note — never an error that hides the
 rest. A namespace whose book cannot be read is listed with no repos and a note.
 
@@ -34,6 +38,38 @@ _GIT_TAGS = "/git/refs/tags/"
 MAX_TAGS = 200
 _SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _BRANCH = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}")
+
+
+OPEN, SEALED, BELOW = "open", "sealed", "below a sealed one"
+
+
+class _Seals:
+    """What the page may open below the root namespace, by the chain (`stack.mnembook`). FAILS CLOSED."""
+
+    def __init__(self, stack: Any, root: Any) -> None:
+        self._chain, self._root, self._known = getattr(stack, "mnembook", None), root, {}
+
+    def _sealed(self, channel: int) -> bool:
+        if channel not in self._known:
+            try:
+                self._known[channel] = self._chain.is_sealed(channel) is not False
+            except Exception:  # noqa: BLE001 — not read: sealed
+                self._known[channel] = True
+        return self._known[channel]
+
+    def place(self, channel: Any, *, namespace: bool) -> str:
+        """OPEN, SEALED (this very namespace is, or where it stands cannot be read), or BELOW a sealed one."""
+        if channel is None or self._root is None:
+            return SEALED
+        try:
+            above = [int(c) for c in self._chain.namespace_ancestors(channel)]
+        except Exception:  # noqa: BLE001
+            return SEALED
+        if self._root not in above:                    # the chain does not have it below the root, whatever a record says
+            return SEALED
+        if any(self._sealed(c) for c in above[:above.index(self._root)]):
+            return BELOW
+        return SEALED if namespace and self._sealed(channel) else OPEN
 
 
 def _fresh(book: Any) -> None:
@@ -112,9 +148,11 @@ def _address(kids: list, child: dict) -> tuple:
     return "name", None
 
 
-def _repo_entry(stack: Any, child: dict, kids: list) -> dict:
+def _repo_entry(stack: Any, child: dict, kids: list, seals: "_Seals") -> dict:
     cid, bk = _ns_channel(child.get("channel_id")), child.get("book_uuid")
     address, why = _address(kids, child)
+    if why and any(seals.place(_ns_channel(k.get("channel_id")), namespace=False) != OPEN for k in kids):
+        why = "the name does not lead to this book alone"         # the reason could name one that is below a seal
     entry = {"name": str(child.get("name") or "").strip() or f"ch{cid}", "channel_id": cid, "book_uuid": bk,
              "address": address, "head": None, "tags": [], "tags_more": 0, "note": None}
     try:
@@ -129,7 +167,7 @@ def _repo_entry(stack: Any, child: dict, kids: list) -> dict:
     return entry
 
 
-def _namespace_entry(stack: Any, reg: dict, root: str) -> dict:
+def _namespace_entry(stack: Any, reg: dict, root: str, seals: _Seals) -> dict:
     from physical.namespace_book import list_children  # noqa: PLC0415 — lazy
 
     path = str(reg.get("path"))
@@ -137,6 +175,8 @@ def _namespace_entry(stack: Any, reg: dict, root: str) -> dict:
     ns = {"name": rel or path.strip("/").rsplit("/", 1)[-1], "path": path,
           "display": reg.get("display") or (reg.get("label") if reg.get("label") not in (None, path) else None),
           "channel_id": _ns_channel(reg.get("channel_id")), "repos": [], "note": None}
+    if path != root and seals.place(ns["channel_id"], namespace=True) != OPEN:
+        return {**ns, "display": None, "note": "sealed: what is in it is not shown here", "sealed": True}
     try:
         book = stack.open_book(reg["book_uuid"], int(reg["channel_id"]))
         kids = list_children(book)
@@ -144,7 +184,8 @@ def _namespace_entry(stack: Any, reg: dict, root: str) -> dict:
         ns["note"] = f"could not read this namespace's book ({type(exc).__name__})"
         return ns
     kids = [k for k in kids if isinstance(k, dict)]
-    ns["repos"] = [_repo_entry(stack, k, kids) for k in kids if k.get("role") == "repo"]
+    ns["repos"] = [_repo_entry(stack, k, kids, seals) for k in kids if k.get("role") == "repo"
+                   and seals.place(_ns_channel(k.get("channel_id")), namespace=False) == OPEN]
     ns["repos"].sort(key=lambda r: (r["name"], r["channel_id"] or 0))
     return ns
 
@@ -158,10 +199,37 @@ def build_tree(stack: Any, inv: Any, path: str) -> tuple:
                     if str(n.get("path") or "").startswith(path.rstrip("/") + "/")
                     and (n.get("status") or "active") == "active"),
                    key=lambda n: str(n.get("path")))
-    root = _namespace_entry(stack, roots[0], path)
+    seals = _Seals(stack, _ns_channel(roots[0].get("channel_id")))
+    shut: list = []                                    # paths of sealed ones: nothing the ledger has below them is named
+    shown: list = []
+    for n in under:
+        at, place = str(n.get("path")), seals.place(_ns_channel(n.get("channel_id")), namespace=True)
+        if place == BELOW or any(at.startswith(s + "/") for s in shut):
+            continue
+        if place == SEALED:
+            shut.append(at)
+        shown.append(n)
+    root = _namespace_entry(stack, roots[0], path, seals)
     tree = {"path": path, "display": root["display"], "note": root["note"], "repos": root["repos"],
-            "namespaces": [_namespace_entry(stack, n, path) for n in under]}
+            "namespaces": [_namespace_entry(stack, n, path, seals) for n in shown]}
     return tree, roots[0], None
+
+
+def index_page_ever_filed(stack: Any, book_uuid: str, channel: Any) -> Optional[str]:
+    """Why the key of this namespace's own book is a person's to give, or None: the book holds an index page, or any
+    version of it ever did. Pages filed before the seals were kept name what is inside sealed namespaces, and a key opens
+    every old version. A history that cannot be read back to its beginning counts as one that did. Reads only. It cannot
+    see a page that a revert of the book took out of its history."""
+    from bootstrap.home_move import _ever_filed  # noqa: PLC0415 — the one reader of a book's whole history
+    from content.cascade import normalize_path  # noqa: PLC0415
+    try:
+        chain, cid, page = stack.mnembook, int(channel), normalize_path(INDEX_PATH)
+        if not chain.channel_custodian_metadata(cid) and not chain.channel_commit_head(cid):
+            return None                                # nothing was ever filed in it
+        found = _ever_filed(stack, (cid, str(book_uuid)), lambda p: p == page)
+    except Exception as exc:  # noqa: BLE001
+        return f"its history could not be read to the end ({type(exc).__name__}), so it may have held an index page"
+    return "it holds, or once held, an index page, which can name repos inside sealed namespaces below it" if found else None
 
 
 @tool(_KIND)

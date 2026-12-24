@@ -809,8 +809,9 @@ def create_namespace(ctx: Any, *, path: Any, configurator: Optional[str] = None,
     path, its parent (`parent`, `parent_channel`), `sealed`, `admin`, what would be minted (`mint`: a channel and
     its book's key, and whether a key-custody record is filed) and `steps`, the audit steps the real call would
     record, in order (the channel and book of an existing or adoptable namespace, when there is one)."""
-    from physical.app_registry import (build_book_registration, build_namespace_registration,  # noqa: PLC0415
-                                       validate_namespace_path)
+    from physical.app_registry import validate_namespace_path  # noqa: PLC0415
+
+    from ..design import acts  # noqa: PLC0415 — the single acts a design's steps share
     from .governance import _dedicated_custody_inventory, _signer_address  # noqa: PLC0415
 
     kind = "create_namespace"
@@ -915,31 +916,24 @@ def create_namespace(ctx: Any, *, path: Any, configurator: Optional[str] = None,
                                 request_uuid=request_uuid, channel_id=None, book_uuid=None, audit=audit,
                                 steps=steps, mint={"channel": True, "book_key": True, "key_custody": custody,
                                                    "keyring_paths": keyring_paths})
-            from content.book_id import book_uuid as _book_uuid  # noqa: PLC0415
             cid = client.create_channel(configurator, signer=signer)     # no triage listener: see the docstring
-            bk = _book_uuid(client.genesis_hash(), cid)
+            bk = acts.book_id(client, cid)
             client.set_book_uuid(cid, bk, signer=signer)
             audit.append({"step": "create_channel", "channel_id": cid, "book_uuid": bk})
             stack.mint_book_key(bk)
-            if hasattr(stack, "save_keyring"):
-                stack.save_keyring(*keyring_paths, verify=True)
-            else:
-                for kp in keyring_paths:
-                    stack.keyring.save(kp)
+            acts.save_key(stack, keyring_paths)
             audit.append({"step": "mint_book_key", "book_uuid": bk})
             custody_inv = _dedicated_custody_inventory(stack, custody_book_uuid=custody_book_uuid,
                                                        custody_channel=custody_channel)
             if custody_inv is not None:
-                audit.append({"step": "register_key_custody", "custody_ref": stack.register_encryption_key(
-                    bk, signer=signer, committed_at=now, inventory=custody_inv, name=f"enckey-{bk}",
-                    stored_on="custodian keyring")})
+                audit.append({"step": "register_key_custody", "custody_ref": acts.record_custody(
+                    stack, custody_inv, bk, signer=signer, committed_at=now)})
             # The book's registration is the COMPLETION record of the book itself (key minted + persisted),
             # stamped with the origin so an interrupted run adopts it instead of making a second channel.
             inv.ensure_book_registration_type(signer=signer, committed_at=now)
-            inv.file_book_registration(build_book_registration(
-                bk, cid, NAMESPACE_BOOK_PROJECT, purpose="namespace", origin_request=origin,
-                origin_requester=requester if request_uuid else None, namespace_channel=parent_ch, role="namespace",
-                description=f"the namespace book of {path} (ch{cid})"), signer=signer, committed_at=now)
+            inv.file_book_registration(acts.namespace_book_record(
+                bk, cid, path, parent=parent_ch, origin=origin, requester=requester if request_uuid else None),
+                signer=signer, committed_at=now)
             audit.append({"step": "register_namespace_book", "channel_id": cid})
 
     # chain: parent first (only a childless channel moves, and a fresh one is), then the mark
@@ -986,9 +980,9 @@ def create_namespace(ctx: Any, *, path: Any, configurator: Optional[str] = None,
         audit.append({"step": "seat_admin", "channel_id": cid, "address": requester})
     if not held:
         inv.ensure_namespace_registration_type(signer=signer, committed_at=now)
-        inv.file_namespace_registration(build_namespace_registration(
-            cid, bk, path, parent_channel=parent_ch, sealed=sealed, origin_request=origin, created_at=now,
-            display=display, origin_requester=requester if request_uuid else None),
+        inv.file_namespace_registration(acts.namespace_record(
+            cid, bk, path, parent=parent_ch, sealed=sealed, origin=origin,
+            requester=requester if request_uuid else None, display=display, created_at=now),
             signer=signer, committed_at=now)
         audit.append({"step": "register_namespace", "channel_id": cid, "path": path})
     out = {"tool": kind, "status": "done", "ledger": stamp, "path": path, "channel_id": cid,
@@ -1043,6 +1037,16 @@ def place_in_namespace(ctx: Any, *, channel_id: Any, namespace_path: Any, role: 
     reg = regs[0]
     if client.is_namespace(cid):
         return _refuse(kind, f"ch{cid} is a namespace on chain, not a book — nothing changed")
+    # AN OPERATOR'S OWN REQUEST BOOK NEVER SITS UNDER A NAMESPACE: whoever writes to the namespace governs every channel
+    # below it. (The custodian's shared one is under /system, where founding puts it.)
+    from physical.request_books import own_request_books  # noqa: PLC0415
+    try:
+        own = {b["channel"] for b in own_request_books(stack, stamp["channel"], getattr(ctx.signer, "ss58_address", None))}
+    except Exception as exc:  # noqa: BLE001
+        return _refuse(kind, f"could not read which books are operators' own request books ({type(exc).__name__}) — "
+                             f"nothing changed")
+    if cid in own:
+        return _refuse(kind, f"ch{cid} is an operator's own request book — nothing changed", code="invalid")
     role = role or _role(reg)
     current = client.channel_parent(cid)
     if current not in (None, ns_ch):
@@ -1065,7 +1069,9 @@ def set_project_namespace(ctx: Any, *, project_id: Any, namespace_path: Any = No
     """Re-file a project's ledger record with the namespace it lives in (`namespace_channel`), or without one
     when `namespace_path` is None (the rollback). A ledger write only — no chain call. Every other field of the
     project record is kept. Idempotent."""
-    from physical.app_registry import build_project, project_id_of  # noqa: PLC0415
+    from physical.app_registry import project_id_of  # noqa: PLC0415
+
+    from ..design.acts import project_record_like  # noqa: PLC0415
 
     kind = "set_project_namespace"
     now = committed_at or _now()
@@ -1092,10 +1098,7 @@ def set_project_namespace(ctx: Any, *, project_id: Any, namespace_path: Any = No
         return {"tool": kind, "status": "done", "ledger": stamp, "project_id": str(project_id),
                 "namespace_channel": ns_ch, "audit": [{"step": "already_filed"}]}
     inv.ensure_project_type(signer=ctx.signer, committed_at=now)
-    rec = build_project(str(project_id), p.get("display_name") or str(project_id), kind=p.get("kind") or "project",
-                        status=p.get("status") or "active", owner=p.get("owner"), outcome=p.get("outcome"),
-                        state=p.get("state"), name=p.get("name"), label=p.get("label"),
-                        description=p.get("description"), namespace_channel=ns_ch)
+    rec = project_record_like(p, namespace_channel=ns_ch)
     inv.file_project(rec, signer=ctx.signer, committed_at=now)
     return {"tool": kind, "status": "done", "ledger": stamp, "project_id": str(project_id),
             "namespace_channel": ns_ch, "audit": [{"step": "refile_project", "namespace_channel": ns_ch}]}

@@ -201,3 +201,24 @@ def test_a_person_asked_for_under_another_prefix_is_the_records_person_once(monk
     out = run(monkeypatch, book, persons=[other, ALICE])
     assert [a["person"] for a in out["actants"]] == [ALICE]
     assert out["actants"][0]["primary_source"] == "availability"
+
+
+@pytest.mark.parametrize("bobs_own", [None, "phone"])
+def test_the_record_of_one_root_is_not_read_for_another_with_the_same_handle(monkeypatch, bobs_own):
+    """A merge leaves one handle with two roots, and `/people/<handle>/availability` is filed by one of them. An
+    address of theirs that is no root (LAPTOP) is asked for as well."""
+    book = directory(machine(), machine(person=BOB, name="phone", address=BOBS))
+    book.records[dm.people_availability_path("k3m9q2xt")] = dm.build_availability(
+        ALICE, main="studio", updated_at="2026-12-02T00:00:00Z")
+    if bobs_own:
+        put_availability(book, BOB, bobs_own)
+    monkeypatch.setattr(machines, "directory_book", lambda *_a, **_k: book)
+    monkeypatch.setattr(machine_reads, "directory_book", lambda *_a, **_k: book)
+    monkeypatch.setattr(machine_reads, "_handle_display", lambda *_a: ("k3m9q2xt", "Alice Example"))
+    got = by_person(dispatch("list_actant_machines", ToolContext(stack=object(), signer=Signer()),
+                             {"deployment": DEP, "persons": [ALICE, BOB, LAPTOP]}))
+    assert (got[ALICE]["primary"], got[ALICE]["primary_source"]) == ("studio", "availability")
+    assert (got[BOB]["primary"], got[BOB]["primary_source"]) == \
+        ("phone", "availability" if bobs_own else "first_machine")
+    assert got[LAPTOP]["machines"] == []
+    assert not any("notes" in a or "unreadable" in a for a in got.values()), got

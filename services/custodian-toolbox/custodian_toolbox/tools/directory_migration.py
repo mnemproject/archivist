@@ -45,7 +45,7 @@ from typing import Any, Optional
 from ..registry import tool
 from .backfill import _bindings, held_back
 from .identity_admin import _operator_seats
-from .onboarding import AnchorRaised, ConcurrentChange, _anchored_root, _now_iso, _open_loaded, _pinned_anchor, \
+from .onboarding import AnchorRaised, ConcurrentChange, _now_iso, _open_settled, _pinned_anchor, \
     anchor_failure
 from .seat_records import digest_of
 
@@ -155,13 +155,15 @@ def _run(ctx: Any, *, directory: dict, deployment: dict, ch1: dict, archive: dic
     stack = getattr(ctx.stack, "raw", ctx.stack)
     stack = stack() if callable(stack) else stack
     try:
-        db = _open_loaded(stack, str(directory["uuid"]), int(directory["channel"]))
-        root = _anchored_root(db)
+        db, root = _open_settled(stack, str(directory["uuid"]), int(directory["channel"]))
         leaves = db.leaf_map()
         records = {p: json.loads(db.retrieve(p)) for p in dm.legacy_paths(leaves)}
         people = di.IdentityDirectory(di.databook_transport(db, signer=ctx.signer), key=db.key,
                                       genesis=deployment["genesis"], deployment=deployment["deployment_name"])
         n_people = len(di.handles_in(leaves))
+    except ConcurrentChange:
+        raise _Refused("the directory kept changing while it was being read — nothing was written",
+                       "run the dry run again.") from None
     except Exception as exc:  # noqa: BLE001
         raise _Refused(f"could not open the directory ({type(exc).__name__}) — nothing was written",
                        "check the directory coordinates and that its key is loaded on this machine, then run the "

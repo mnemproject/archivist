@@ -40,11 +40,12 @@ def directory_book(stack: Any, deployment: Any) -> Any:
         raise DirectoryUnavailable(f"the directory book could not be opened ({type(exc).__name__})") from None
 
 
-def read_directory(stack: Any, deployment: Any, addresses: Iterable[str] = ()) -> list:
+def read_directory(stack: Any, deployment: Any, addresses: Iterable[str] = (), *, db: Any = None) -> list:
     """`content.directory_machine.directory_records` over the deployment's directory: every machine and agent
-    record, plus the 2.0 address entries of `addresses`. Raises `DirectoryUnavailable`."""
+    record, plus the 2.0 address entries of `addresses`. `db`: the directory book a writer already has open, so that it
+    decides from the very read it saves on. Raises `DirectoryUnavailable`."""
     from content.directory_machine import directory_records  # noqa: PLC0415
-    db = directory_book(stack, deployment)
+    db = directory_book(stack, deployment) if db is None else db
     try:
         return list(directory_records(db, addresses=[a for a in addresses if isinstance(a, str)]))
     except Exception as exc:  # noqa: BLE001
@@ -194,7 +195,9 @@ def retire_machine(ctx: Any, *, person: str, machine: str, deployment: dict, rea
     except Exception:  # noqa: BLE001
         broken = None
     unfinished = [r for r in revoked if r.get("status") != "done"]
-    status = "incomplete" if unfinished or kept else "done"
+    unmarked = [r for r in revoked if r.get("status") == "done"
+                and str(r.get("directory") or "").startswith(("deferred", "not known"))]
+    status = "incomplete" if unfinished or unmarked or kept else "done"
     seats = sum(len(r.get("removed") or []) for r in revoked)
     text = (f"{person}'s machine {machine!r} is retired" + (" (it already was)" if anchor is None else "")
             + f"; {len(revoked)} address(es) on it taken off every channel ({seats} seat(s) removed)")
@@ -202,6 +205,9 @@ def retire_machine(ctx: Any, *, person: str, machine: str, deployment: dict, rea
         text += (f"; {len(unfinished)} address(es) NOT fully removed — "
                  + "; ".join(f"{r.get('address')}: {r.get('reason')}" for r in unfinished)
                  + " — re-run to finish")
+    if unmarked:
+        text += (f"; {len(unmarked)} address(es) off every channel but not known to be marked revoked in the "
+                 "directory — " + ", ".join(str(r.get("address")) for r in unmarked) + " — re-run to finish")
     if kept:
         text += (f"; NOT done: {person}'s own root address is listed on this machine and still holds its seats "
                  f"— retiring a machine never revokes the root; the custodian must run revoke_person if the "

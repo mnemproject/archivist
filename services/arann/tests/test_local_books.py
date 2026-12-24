@@ -37,6 +37,9 @@ def test_a_book_is_made_in_a_project_named_by_the_act(tmp_path):
     assert p["custody_book_uuid"] == "inv-book" and p["keyring_path"] == "/k/home-keyring.json"
     with pytest.raises(ValueError, match="names itself"):
         b.create_book(None, {"owning_project": "family"})
+    assert "sealed_namespace_ok" not in p                   # no namespace, so nothing to approve there
+    b.create_book(None, {"namespace": "/press", "purpose": "photos", "request_uuid": "r-2"})
+    assert calls[1][1]["namespace"] == "/press" and calls[1][1]["sealed_namespace_ok"] is True   # the person's own act
 
 
 def test_giving_write_access_seats_writer_and_reader_then_seals_the_key(tmp_path, monkeypatch):
@@ -45,6 +48,23 @@ def test_giving_write_access_seats_writer_and_reader_then_seals_the_key(tmp_path
                                                       "access": "write"})
     assert [(n, p["tier"]) for n, p in calls] == [("grant", "actant"), ("grant", "listener")]
     assert out["key_delivered"] and out["note"] is None
+
+
+def test_a_seat_the_tool_refuses_never_gets_the_key(tmp_path, monkeypatch):
+    sealed = []
+    b, _ = books(tmp_path, monkeypatch=monkeypatch)
+    b._run = lambda name, ctx, p: {"status": "routed", "reason": "that is somebody's own request book"}
+    b._deliverer = lambda ctx: SimpleNamespace(try_deliver=lambda *a: sealed.append(a))
+    with pytest.raises(ValueError, match="own request book; the key was not sealed"):
+        b.give_access(SimpleNamespace(stack=None), {"book_uuid": "b1", "channel_id": 12, "address": ADDR, "access": "write"})
+    assert sealed == []
+
+
+def test_a_write_seat_that_landed_before_the_refusal_is_named(tmp_path, monkeypatch):
+    b, _ = books(tmp_path, monkeypatch=monkeypatch)
+    b._run = lambda name, ctx, p: {"status": "routed", "reason": "no node"} if p["tier"] == "listener" else {}
+    with pytest.raises(ValueError, match="no node; they CAN already write to the book"):
+        b.give_access(SimpleNamespace(stack=None), {"book_uuid": "b1", "channel_id": 12, "address": ADDR, "access": "write"})
 
 
 def test_a_book_whose_key_must_never_leave_is_refused_before_anything_is_signed(tmp_path, monkeypatch):

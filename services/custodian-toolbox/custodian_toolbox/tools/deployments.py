@@ -37,7 +37,7 @@ from ..registry import tool
 from .audit import _actor, _refuse_hand_stamped
 from .deploy import platform_of
 from .inventory import _inventory_cfg, live_inventory
-from .onboarding import AnchorRaised, ConcurrentChange, _anchored_root, _now_iso, _pinned_anchor, anchor_failure
+from .onboarding import AnchorRaised, ConcurrentChange, _now_iso, _pinned_anchor, _settled, anchor_failure
 from .reads import _ns_channel
 from .seat_records import digest_of
 
@@ -204,7 +204,17 @@ def assign_deployment_namespace(*, inventory: Any, signer: Any, service_ref: Any
         return moved
     stamp = committed_at or _now_iso()
     inventory.ensure_cloudrun_type(signer=signer, committed_at=stamp)     # may write a type upgrade: before the pin
-    root = _anchored_root(inventory)                                      # the base the one anchor is pinned to
+    changed = {"tool": TOOL, "status": "failed", "plan_digest": digest,
+               "reason": "the inventory book changed while this was being written; nothing of it landed — "
+                         "read the dry run again and re-run"}
+
+    def at_the_chain() -> Any:
+        inventory.refresh()
+        return inventory
+    try:
+        _inv, root = _settled(at_the_chain)                               # the base the one anchor is pinned to
+    except ConcurrentChange:
+        return changed
     planned, refusal = _plan(inventory, **ask)                            # re-read at that base
     if refusal or digest_of(planned["plan"]) != digest:
         return moved
@@ -212,9 +222,7 @@ def assign_deployment_namespace(*, inventory: Any, signer: Any, service_ref: Any
     try:
         commit = _pinned_anchor(inventory, root, signer=signer, now=stamp)
     except ConcurrentChange:
-        return {"tool": TOOL, "status": "failed", "plan_digest": digest,
-                "reason": "the inventory book changed while this was being written; nothing of it landed — "
-                          "read the dry run again and re-run"}
+        return changed
     except AnchorRaised as exc:                       # never let it out of the tool, and never call it nothing
         return {"tool": TOOL, "status": "failed", "plan_digest": digest, "landed": exc.landed,
                 "reason": anchor_failure(exc, "")}

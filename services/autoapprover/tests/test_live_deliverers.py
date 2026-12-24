@@ -578,3 +578,22 @@ def test_a_pq_seed_recipient_is_deferred_never_sealed_v1(tmp_path, monkeypatch, 
     assert stack.mnembook.head == before                               # no anchor: nothing was filed
     assert _merged_leaves(stack) is None
     assert "never sealed v1" in caplog.text or "refused" in caplog.text
+
+
+def test_a_key_is_wrapped_for_a_designs_reply_and_written_nowhere(tmp_path):
+    """`wrap_for` seals exactly as a delivery does and files nothing; what stops a delivery stops it, loudly."""
+    from content.keydelivery import KeyDeliveryError
+    from content.keygrants import unwrap_content_key
+    priv, pub = generate_recipient_keypair()
+    deliverer, stack = _make(KeyDeliverer, tmp_path, pub.hex())
+    head = stack.mnembook.head
+    assert deliverer.wrap_refusal(OPERATOR) is None
+    env = deliverer.wrap_for(BOOK, OPERATOR)
+    assert env["book_uuid"] == BOOK and list(env["grants"]) == [pub.hex()]
+    assert unwrap_content_key(env, priv, pub) == KEY
+    assert stack.mnembook.head == head
+
+    unproved, _stack2 = _make(KeyDeliverer, tmp_path / "b", pub.hex(), seat_registry=None)
+    assert "seating records" in unproved.wrap_refusal(OPERATOR)
+    with pytest.raises(KeyDeliveryError):
+        unproved.wrap_for(BOOK, OPERATOR)

@@ -31,14 +31,15 @@ import time
 from typing import Callable, Iterable, Optional
 
 SEGMENT_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
-MONTH_RE = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
-DAY_RE = re.compile(r"(0[1-9]|[12]\d|3[01])")
+MONTH_RE = re.compile(r"[0-9]{4}-(0[1-9]|1[0-2])")      # ASCII digits only (\d takes any script's)
+DAY_RE = re.compile(r"(0[1-9]|[12][0-9]|3[01])")
 NAME_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._+-]{0,127}")
 VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _KURI_RE = re.compile(r"blake3://([0-9a-f]{64})")
 _DATED_RE = re.compile(r"(\d{4})\.(\d{2})\.(\d{2})-([1-9]\d{0,5})")
 NONCE_LEN = 12
+MAX_PER_DAY = 16                   # builds a page reads from one day folder (a day holds a handful)
 MAX_SKIPPED = 8                    # unreadable builds `latest` passes over before it gives up
 log = logging.getLogger("getmnem.releases")
 
@@ -131,6 +132,7 @@ class ReleaseBook:
         self._ls, self._read_object, self._hash = list_folder, read_object, hasher
         self._ttl, self._clock = float(latest_ttl), clock
         self._latest: dict = {}
+        self._pages: dict = {}
         self._lock = threading.Lock()
         self._store_ok, self._store_ok_ttl, self._store_seen = store_ok, float(store_ok_ttl), None
 
@@ -258,6 +260,31 @@ class ReleaseBook:
             self._latest[line] = (now, found)
         return found
 
+    def _cached(self, key: tuple, fill: Callable):
+        now = self._clock()
+        with self._lock:
+            hit = self._pages.get(key)
+            if hit and now - hit[0] < self._ttl:
+                self._pages[key] = self._pages.pop(key)       # LRU: a hit goes to the back
+                return hit[1]
+        got = fill()
+        with self._lock:
+            self._pages.pop(key, None)                        # LRU: a refilled entry goes to the back
+            self._pages[key] = (now, got)
+            while len(self._pages) > 64:                      # a bounded cache: months are few, but URLs are free
+                self._pages.pop(next(iter(self._pages)))
+        return got
+
+    def months(self, product: str, channel: str) -> list:
+        """The line's `YYYY-MM` folders, newest first (the line's page)."""
+        line = f"/{product}/{channel}"
+        return self._cached(("months", line), lambda: _months(self, line))
+
+    def month_builds(self, product: str, channel: str, month: str) -> list:
+        """Every readable build filed in `month`, newest first (the month's page)."""
+        line = f"/{product}/{channel}"
+        return self._cached(("month", line, month), lambda: _month_builds(self, line, month))
+
     def artifact(self, product: str, channel: str, month: str, day: str, name: str) -> Optional[dict]:
         """`{"record", "artifact"}` for the file called `name` filed on that day, or None. Reads each record on the
         day (a day holds a handful of builds). A record that cannot be read is passed over, so one build's missing
@@ -282,6 +309,37 @@ class ReleaseBook:
         if gone and not self._gone_is_a_retraction():
             raise BookUnreadable(f"{name}: its records are gone, and so may be the release bucket")
         return None
+
+
+def _months(book: "ReleaseBook", line: str) -> list:
+    return sorted((n for n, f in map(_base, book._ls(line)) if f and MONTH_RE.fullmatch(n)), reverse=True)
+
+
+def _month_builds(book: "ReleaseBook", line: str, month: str) -> list:
+    """`[{"day", "version", "record"}]` of every readable build filed in `month`, newest first. A record that cannot
+    be read is passed over and logged (a page lists what can be downloaded, never what cannot)."""
+    out, unreadable, gone = [], None, False
+    days = sorted((n for n, f in map(_base, book._ls(f"{line}/{month}")) if f and DAY_RE.fullmatch(n)), reverse=True)
+    for day in days[:31]:
+        found = [(v, k) for v, k in book._records_on(f"{line}/{month}/{day}") if version_key(v) != UNORDERED]
+        for v, kuri in sorted(found, key=lambda vk: version_key(vk[0]), reverse=True)[:MAX_PER_DAY]:
+            try:
+                rec = book._record(kuri)
+            except BookUnreadable as e:          # as `artifact`: a retracted record is simply not there
+                log.warning("release line %s: page skips %s/%s %s: %s", line, month, day, kuri, e)
+                if isinstance(e, RecordGone):
+                    gone = True
+                else:
+                    unreadable = e
+                continue
+            if isinstance(rec, dict):
+                out.append({"day": day, "version": v, "record": rec})
+    if not out and unreadable is not None:
+        raise BookUnreadable(f"{line}/{month}: no readable build: {unreadable}")
+    if not out and gone and not book._gone_is_a_retraction():
+        raise BookUnreadable(f"{line}/{month}: its records are gone, and so may be the release bucket")
+    out.sort(key=lambda b: (b["day"], version_key(b["version"])), reverse=True)
+    return out
 
 
 def index_list_folder(get_json: Callable[[str], Optional[dict]], book_uuid: str, *, page: int = 200):

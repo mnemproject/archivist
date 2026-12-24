@@ -30,7 +30,7 @@ from typing import Any, Optional
 
 from ..registry import tool
 from .machines import DirectoryUnavailable, directory_book
-from .onboarding import _anchored_root, _now_iso, _pinned_anchor, anchor_failure
+from .onboarding import ConcurrentChange, _now_iso, _pinned_anchor, _settled, anchor_failure
 from .seat_records import digest_of
 
 #: The fields each tool may change; every other key of a record is closed to it.
@@ -101,12 +101,14 @@ def _edit(ctx: Any, tool_name: str, *, person: Any, machine: Any, agent: Optiona
                 return refused(f"that description is not accepted: {why}")
 
     try:
-        db = directory_book(getattr(ctx.stack, "raw", ctx.stack), deployment)
-        root = _anchored_root(db)                    # the base the one anchor is pinned to, read before the records
+        # loaded AT the root the one anchor is pinned to
+        db, root = _settled(lambda: directory_book(getattr(ctx.stack, "raw", ctx.stack), deployment))
         records = dm.person_records(db, person)
         # the requester is judged on the MERGED directory (every copy of a record, the legacy path and /people/, one
         # reading, retired wins), as the invites and seats do, never on the one copy `person_records` returns
         merged = dm.directory_records(db, addresses=[requested_by, person])
+    except ConcurrentChange:
+        return refused("the directory changed while it was being read; try again. Nothing was written", "routed")
     except DirectoryUnavailable as exc:
         return refused(str(exc), "routed")
     except Exception as exc:  # noqa: BLE001

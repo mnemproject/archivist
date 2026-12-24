@@ -341,9 +341,21 @@ def test_A_POLICY_ALLOWED_CREATE_BOOK_SEATS_THE_NAMED_WRITER_AND_SAYS_WHERE_THE_
     policies = [build_policy("create_book", ALICE, effect="allow", created_at=TODAY, uuid="p-book")]
     proc, request_book, _state, _granter, _sub, _poster, ctx = _mk(reqs, policies)
     # the seat is registered on chain (whitelisted, with a principal book) before its book is asked for
-    ctx.stack.mnembook = type("Chain", (), {"principal_channel_of": lambda self, a: 77 if a == SEAT else None})()
+    seated = []
+
+    class Chain:                       # create_book also seats the custodian on the new book (#1607)
+        def principal_channel_of(self, a):
+            return 77 if a == SEAT else None
+
+        def channel_actants(self, ch):
+            return [a for c, a in seated if c == ch]
+
+        def add_actant(self, ch, address, *, signer):
+            seated.append((ch, address))
+    ctx.stack.mnembook = Chain()
     report = proc.run_cycle()
-    assert report.auto_in_progress == 1
+    assert report.auto_in_progress == 1, report
+    assert seated == [(11, CUSTODIAN)], seated              # the custodian that made the channel, on it
     grants = [c for c in ctx.stack.calls if c[0] == "grant_on_book"]
     assert [g[2] for g in grants] == [SEAT]                     # the space's seat, not the requester
     leaf = request_book._by_uuid["req-space"]

@@ -13,7 +13,12 @@ Each sends ONE command per removed address once that address is fully off, namin
 through every seat a custodian's removal took and no command has named yet. The decision rests on the END STATE,
 not on what one run removed: a run that removes some seats and stops (`failed`) records the channels it removed in
 the address's CARRY (`/cleanup/removed/<aa>/<address_key>.json`), and the run that finishes it (`done`, even one
-that removes nothing more) sends the command for the carry plus its own removals, then clears the carry. NEVER from a request (`remove_address` uses the revocation core, which sends none), never from
+that removes nothing more) sends the command for the carry plus its own removals, then clears what it named. A removed
+channel the chain read shows as still reached STAYS in the carry only when the seat that reaches it is itself on a
+removed channel: that read may answer from before the removal. One reached through a seat nobody removed (its own, on a
+book below, or on a channel above) is dropped: losing that seat some other way must not have its keys wiped, and a
+custodian who later removes it names everything below it. A seat given back by hand takes its channels out of the carry
+(`forget_regranted`). NEVER from a request (`remove_address` uses the revocation core, which sends none), never from
 the autoapprover (it dispatches no removal), and never from a retire filed by the person's own machine: a thief
 holding one machine can take the person's other machines off, but cannot have their keys wiped.
 
@@ -25,7 +30,7 @@ that still reaches the book) is what makes a book it still reaches through anoth
 THE SEQUENCE. A per-address ledger in the directory book, `/cleanup/<aa>/<address_key>/<seq:06d>.json` (sealed with
 the directory book's key): the next command's seq is one more than the highest there. The command is RECORDED
 FIRST (`delivered: false`, under a pinned anchor), then delivered, then marked delivered and the carry cleared. A
-ledger that moved before the record is a concurrent change and nothing is sent; a delivery that fails leaves the
+ledger that moved before the record is read again, and if it keeps moving nothing is sent (the carry is kept); a delivery that fails leaves the
 entry `undelivered` (its seq is spent, the carry kept, a re-run sends the next seq); a delivered command is never
 missing from the ledger, so its seq and `command_id` are never reused.
 
@@ -48,7 +53,7 @@ import json
 from typing import Any, Callable, Iterable, Optional
 
 from ..registry import tool
-from .onboarding import ConcurrentChange, _anchored_root, _now_iso, _open_loaded, _pinned_anchor
+from .onboarding import SETTLE_TRIES, AnchorRaised, ConcurrentChange, _now_iso, _open_loaded, _open_settled, _pinned_anchor
 
 LEDGER_FOLDER = "/cleanup"
 #: `deliver(command) -> bool`: file the signed command into the target's principal book.
@@ -157,6 +162,47 @@ def books_reached(mb: Any, removed_channels: Iterable[int], *, exclude: Iterable
     return [(c, book_uuid(genesis, c)) for c in sorted(out - skip)]
 
 
+def _without_reached(mb: Any, address: str, books: list) -> tuple:
+    """`(books less every one `address` still reaches, {channel reached: the channel whose seat reaches it})`: it reaches a book
+    by a seat on the book's own channel or on any channel above it. The room refuses a command WHOLE when it names one
+    such book (reading room, cleanup check 5). Raises when the chain cannot be read."""
+    from .revocation import _seats  # noqa: PLC0415
+    seated: dict = {}
+    parent: dict = {}
+
+    def reached(c: int) -> Optional[int]:
+        seen, cur = set(), c
+        while cur and cur not in seen:
+            seen.add(cur)
+            if cur not in seated:
+                seated[cur] = bool(_seats(mb, address, [cur]))
+            if seated[cur]:
+                return cur
+            if cur not in parent:
+                parent[cur] = int(mb.channel_parent(cur) or 0)
+            cur = parent[cur]
+        return None
+    by = {int(c): reached(int(c)) for c, _u in books}
+    return [(c, u) for c, u in books if by[int(c)] is None], {c: s for c, s in by.items() if s is not None}
+
+
+def _excluded(mb: Any, address: str, deployment: dict) -> set:
+    """The channels a command never names: the custodian's ch1 and the address's own principal book."""
+    return {deployment.get("custodian_principal_channel"), mb.principal_channel_of(address)}
+
+
+def _waiting(mb: Any, db: Any, address: str, deployment: dict) -> tuple:
+    """`(carried channels a run now would send a command for, carried channels the address still reaches)`. Raises when
+    the carry or the chain cannot be read."""
+    carried = carry(db, address)
+    if not carried:
+        return [], []
+    every = books_reached(mb, carried, exclude=_excluded(mb, address, deployment))
+    free = {c for c, _u in _without_reached(mb, address, every)[0]}
+    mine = [c for c, _u in every if c in set(carried)]          # less the excluded ones: no command is owed for those
+    return [c for c in mine if c in free], [c for c in mine if c not in free]
+
+
 # ---- the ledger ----------------------------------------------------------------------------------------------
 
 def _ledger_folder(address: str) -> str:
@@ -166,22 +212,26 @@ def _ledger_folder(address: str) -> str:
     return f"{LEDGER_FOLDER}/{key[:2]}/{key}"
 
 
+def _ledger_paths(db: Any, address: str) -> list:
+    """`[(seq, path)]` of every command recorded for `address`, oldest first, from the leaf names alone."""
+    folder = _ledger_folder(address) + "/"
+    names = [(p[len(folder):], p) for p in db.leaf_map() if p.startswith(folder)]
+    return sorted((int(n[:-len(".json")]), p) for n, p in names if n.endswith(".json") and n[:-len(".json")].isdigit())
+
+
 def ledger_entries(db: Any, address: str) -> list:
-    """Every ledger entry for `address`, `{command, delivered}`, oldest first (unreadable entries skipped)."""
-    folder = _ledger_folder(address)
-    try:
-        paths = [c.label for c in db.list(folder) if not c.is_folder]     # `label` is the leaf's full path
-    except Exception:  # noqa: BLE001 — no folder yet
-        return []
+    """Every ledger entry for `address`, `{command, delivered}`, oldest first (one that is not an entry is skipped; one
+    that cannot be read raises)."""
     out = []
-    for path in sorted(paths):
+    for _seq, path in _ledger_paths(db, address):
+        raw = db.retrieve(path)
         try:
-            entry = json.loads(db.retrieve(path))
-        except Exception:  # noqa: BLE001
+            entry = json.loads(raw)
+        except ValueError:
             continue
         if isinstance(entry, dict) and isinstance(entry.get("command"), dict):
             out.append(entry)
-    return sorted(out, key=lambda e: int(e["command"].get("seq") or 0))
+    return out
 
 
 def ledger(db: Any, address: str) -> list:
@@ -197,12 +247,12 @@ def _carry_path(address: str) -> str:
 
 
 def carry(db: Any, address: str) -> list:
-    """The channels a custodian's removal took from `address` that no cleanup command has named yet."""
-    try:
-        doc = json.loads(db.retrieve(_carry_path(address)))
-        return sorted({int(c) for c in doc.get("channels") or ()})
-    except Exception:  # noqa: BLE001 — none yet
+    """The channels a custodian's removal took from `address` that no delivered cleanup command has named yet. Empty
+    only when there is no such leaf: one that cannot be read raises, or the next write would drop its channels."""
+    path = _carry_path(address)
+    if not db.has_path(path):
         return []
+    return sorted({int(c) for c in json.loads(db.retrieve(path)).get("channels") or ()})
 
 
 def _write_carry(db: Any, address: str, channels: Iterable[int], signer: Any) -> None:
@@ -233,11 +283,45 @@ def note_removed(ctx: Any, *, address: str, removed_channels: Iterable[int], dep
                           f"fully off, send its command with remove_from_namespace or flag it by hand"}
 
 
+def forget_regranted(ctx: Any, *, address: str, channels: Iterable[int], deployment: dict,
+                     now: Optional[str] = None) -> Optional[str]:
+    """Take `channels`, just given back to `address` by hand, and every channel below them out of its carry: they are its
+    own again, so losing them later some other way must not have their keys wiped. None when done (or there was
+    nothing), else why not. Never raises."""
+    try:
+        back = [int(c) for c in channels]
+        stack = _raw(ctx.stack)
+        for left in reversed(range(SETTLE_TRIES)):
+            db, root = _directory(stack, deployment)
+            have = set(carry(db, address))
+            keep = have and have - {c for c, _u in books_reached(stack.mnembook, back)}
+            if keep == have:
+                return None
+            _write_carry(db, address, keep, ctx.signer)
+            try:
+                _pinned_anchor(db, root, signer=ctx.signer, now=now or _now_iso())
+                return None
+            except ConcurrentChange:
+                if not left:
+                    raise
+    except Exception as exc:  # noqa: BLE001 — the seat stands; said so
+        if isinstance(exc, AnchorRaised) and exc.landed:
+            return None
+        return (f"the channels given back could not be taken off this address's waiting cleanup command "
+                f"({type(exc).__name__})")
+    return None
+
+
 def _directory(stack: Any, deployment: dict) -> tuple:
     from .invites import _directory_coords  # noqa: PLC0415
     d_book, d_ch = _directory_coords(deployment)
-    db = _open_loaded(stack, d_book, d_ch)
-    return db, _anchored_root(db)
+    return _open_settled(stack, d_book, d_ch)
+
+
+def _still_reached_words(channels: Iterable[int]) -> str:
+    n = len(list(channels))
+    return (f"the chain shows this address still reaching {n} of the channels it was removed from, so no command names "
+            f"their books; they are kept, and running the removal again sends it once the address no longer reaches them")
 
 
 def issue_key_cleanup(ctx: Any, *, address: str, removed_channels: Iterable[int], deployment: dict,
@@ -245,67 +329,112 @@ def issue_key_cleanup(ctx: Any, *, address: str, removed_channels: Iterable[int]
     """Send ONE cleanup command to `address`, now fully off, for the books it lost with `removed_channels` AND with
     every channel in its carry (removed by an earlier run that did not finish). INTERNAL: called only by the
     custodian's own tool paths (module docstring). Returns
-    `{status: sent|undelivered|nothing_to_clean|failed, address, command_id?, seq?, books?, expires_at?, reason?}`;
+    `{status: sent|undelivered|nothing_to_clean|failed, address, command_id?, seq?, books?, expires_at?, reason?,
+    still_reached?}`: `still_reached` lists the removed channels the chain read as still reached through a removed seat (no
+    command names them; they stay in the carry);
     it never raises past a removal that has landed."""
     from content import key_cleanup as kc  # noqa: PLC0415
 
     now = now or _now_iso()
     base = {"address": address}
+    lost = {int(c) for c in removed_channels}
+
+    def not_sent(why: str) -> dict:
+        """Nothing was sent. The removal has landed, so a re-run finds nothing removed: the channels go into the carry,
+        or the command would never name them."""
+        note = note_removed(ctx, address=address, removed_channels=lost, deployment=deployment, now=now)
+        if note["status"] == "noted":
+            return {**base, "status": "failed",
+                    "reason": f"{why}; nothing sent — the channels are kept: run the removal again to send it"}
+        if note["status"] == "nothing_noted":            # this run removed nothing: it can promise nothing more
+            return {**base, "status": "failed",
+                    "reason": f"{why}; nothing sent — run the removal again to send what is still kept; a channel an "
+                              f"earlier run said to flag by hand is not among it"}
+        return {**base, "status": "failed", "unsent_channels": sorted(lost),
+                "reason": f"{why}; nothing sent, and the removed channels could not be recorded: a re-run will not "
+                          f"name them, so flag these by hand"}
+
+    def record(db: Any, cmds: list, delivered: bool) -> None:
+        for cmd in cmds:
+            db.file_leaf(f"{_ledger_folder(address)}/{cmd['seq']:06d}.json",
+                         json.dumps({"command": cmd, "delivered": delivered}, sort_keys=True).encode(),
+                         signer=ctx.signer)
     try:
+        custodian = getattr(ctx.signer, "ss58_address", None)
         stack = _raw(ctx.stack)
         mb = stack.mnembook
-        db, root = _directory(stack, deployment)
-        carried = carry(db, address)
-        exclude = {deployment.get("custodian_principal_channel"), mb.principal_channel_of(address)}
-        books = [u for _c, u in books_reached(mb, set(int(c) for c in removed_channels) | set(carried),
-                                              exclude=exclude)]
-        if not books:
-            if carried:
-                _write_carry(db, address, (), ctx.signer)
+        exclude = _excluded(mb, address, deployment)
+        for left in reversed(range(SETTLE_TRIES)):       # a lost anchor reads the ledger again: its seq may be taken
+            db, root = _directory(stack, deployment)
+            carried = carry(db, address)
+            # a kept channel may have been given back since: a book the address reaches again is never named. It is
+            # `held` in the carry instead, when it was REMOVED (module docstring): a read that lags answers from before
+            # the removal, and dropping the channel on its word would lose the command for good
+            gone = lost | set(carried)
+            every = books_reached(mb, gone, exclude=exclude)
+            free, seated = _without_reached(mb, address, every)
+            books = [u for _c, u in free]
+            held = {c for c in gone if seated.get(c) in gone}
+            still = {"still_reached": sorted(held)} if held else {}
+            cmds: list = []
+            if books:
+                if not custodian:
+                    return not_sent("the hand has no signing address")
+                seq = max([n for n, _p in _ledger_paths(db, address)] + [0]) + 1
+                for i in range(0, len(books), kc.MAX_BOOKS):     # one command per address; split only past MAX_BOOKS
+                    body = kc.build_command(genesis=deployment["genesis"], deployment=deployment["deployment_name"],
+                                            target=address, book_uuids=books[i:i + kc.MAX_BOOKS],
+                                            seq=seq + len(cmds), issued_at=now, custodian=custodian)
+                    cmds.append(kc.signed(body, _sign(ctx.signer, kc.command_message(body))))
+                record(db, cmds, False)                  # recorded BEFORE delivery: its seq is never reused
+                # and its channels kept until it is delivered: a re-run finds nothing removed, and sends from these
+                _write_carry(db, address, gone, ctx.signer)
+            elif held != set(carried):
+                _write_carry(db, address, held, ctx.signer)
+            else:
+                break
+            try:
                 _pinned_anchor(db, root, signer=ctx.signer, now=now)
+                break
+            except ConcurrentChange:
+                if not left:
+                    raise
+            except AnchorRaised as exc:
+                if not exc.landed:
+                    raise
+                break                                    # recorded: a re-run would only spend another seq on it
+        if not books and held:
+            return {**base, "status": "nothing_to_clean", **still, "reason": _still_reached_words(held)}
+        if not books:
             return {**base, "status": "nothing_to_clean",
                     "reason": "no book this address lost is one a command may name"}
-        custodian = getattr(ctx.signer, "ss58_address", None)
-        if not custodian:
-            return {**base, "status": "failed", "reason": "the hand has no signing address; nothing sent"}
-        seq = max([int(e["command"].get("seq") or 0) for e in ledger_entries(db, address)] + [0]) + 1
-        cmds = []
-        for i in range(0, len(books), kc.MAX_BOOKS):     # one command per address; split only past MAX_BOOKS
-            body = kc.build_command(genesis=deployment["genesis"], deployment=deployment["deployment_name"],
-                                    target=address, book_uuids=books[i:i + kc.MAX_BOOKS], seq=seq + len(cmds),
-                                    issued_at=now, custodian=custodian)
-            cmds.append(kc.signed(body, _sign(ctx.signer, kc.command_message(body))))
-
-        def record(delivered: bool) -> None:
-            for cmd in cmds:
-                db.file_leaf(f"{_ledger_folder(address)}/{cmd['seq']:06d}.json",
-                             json.dumps({"command": cmd, "delivered": delivered}, sort_keys=True).encode(),
-                             signer=ctx.signer)
-        record(False)                                    # recorded BEFORE delivery: its seq is never reused
-        _pinned_anchor(db, root, signer=ctx.signer, now=now)
         deliver = _cleanup_deliverer(ctx)
         if not all(deliver(cmd) for cmd in cmds):
-            return {**base, "status": "undelivered", "books": len(books), "seq": cmds[0]["seq"],
+            return {**base, **still, "status": "undelivered", "books": len(books), "seq": cmds[0]["seq"],
                     "reason": "the command could not be sealed into the address's principal book (no principal "
                               "book or no verified enc_key): the custodian may rotate the books' keys (Q18); a "
                               "re-run of the removal sends it again"}
     except ConcurrentChange:
-        return {**base, "status": "failed",
-                "reason": "the directory changed before the command was recorded; nothing sent — re-run"}
+        return not_sent("the directory changed before the command was recorded")
     except Exception as exc:  # noqa: BLE001
-        return {**base, "status": "failed", "reason": f"no cleanup command sent ({type(exc).__name__})"}
+        return not_sent(f"no cleanup command was recorded or delivered ({type(exc).__name__})")
     out = {**base, "status": "sent", "command_id": cmds[-1]["command_id"], "seq": cmds[-1]["seq"],
-           "books": len(books), "expires_at": cmds[-1]["expires_at"]}
+           "books": len(books), "expires_at": cmds[-1]["expires_at"], **still}
     if len(cmds) > 1:
         out["command_ids"] = [c["command_id"] for c in cmds]
     try:
-        root2 = _anchored_root(db)
-        record(True)
-        if carried:
-            _write_carry(db, address, (), ctx.signer)
-        _pinned_anchor(db, root2, signer=ctx.signer, now=now)
+        for left in reversed(range(SETTLE_TRIES)):       # on the ledger as it stands after the delivery
+            db, root = _directory(stack, deployment)
+            record(db, cmds, True)
+            # only what THIS command named leaves the carry: a channel held or noted since stays
+            _write_carry(db, address, set(carry(db, address)) - (gone - held), ctx.signer)
+            try:
+                _pinned_anchor(db, root, signer=ctx.signer, now=now)
+                break
+            except ConcurrentChange:
+                if not left:
+                    raise
     except Exception as exc:  # noqa: BLE001 — delivered; its entry still says so
-        from .onboarding import AnchorRaised  # noqa: PLC0415
         if isinstance(exc, AnchorRaised) and exc.landed:
             out["ledger"] = "delivered, and marked delivered in the ledger (the anchor landed, then the call raised)"
         elif isinstance(exc, AnchorRaised):
@@ -313,12 +442,55 @@ def issue_key_cleanup(ctx: Any, *, address: str, removed_channels: Iterable[int]
                              "key_cleanup_status shows which")
         else:
             out["ledger"] = (f"delivered, but not yet marked delivered in the ledger ({type(exc).__name__}): "
-                             f"key_cleanup_status shows it undelivered until a re-run")
+                             f"key_cleanup_status goes on showing it undelivered")
+    return out
+
+
+def send_carried(ctx: Any, addresses: Iterable[str], *, deployment: dict, now: Optional[str] = None) -> list:
+    """A command for each of `addresses` that still waits for one (its carry is not empty): what an earlier run removed
+    and could not send. INTERNAL (the same callers as `issue_key_cleanup`). Never raises."""
+    out = []
+    try:
+        db, _root = _directory(_raw(ctx.stack), deployment)
+        waiting = [a for a in addresses if db.has_path(_carry_path(a)) and carry(db, a)]
+    except Exception as exc:  # noqa: BLE001 — said, never taken for "nothing waits"
+        return [{"address": a, "status": "failed",
+                 "reason": f"whether a cleanup command still waits could not be read ({type(exc).__name__}) — re-run"}
+                for a in addresses]
+    for a in waiting:
+        out.append(issue_key_cleanup(ctx, address=a, removed_channels=(), deployment=deployment, now=now))
+    return out
+
+
+def _would_send_carried(ctx: Any, mb: Any, addresses: list, deployment: dict) -> list:
+    """The preview of `send_carried`: a row for each of `addresses` whose waiting command a real run would send now
+    (`waiting: true`: it removes no seat), or that could not be read. Writes nothing, never raises."""
+    from .invites import _directory_coords  # noqa: PLC0415
+
+    def unread(a: str, exc: Exception) -> dict:          # said, never taken for "nothing waits"
+        return {"address": a, "status": "failed",
+                "reason": f"whether a cleanup command still waits could not be read ({type(exc).__name__})"}
+    if not addresses:
+        return []
+    try:
+        db = _open_loaded(_raw(ctx.stack), *_directory_coords(deployment))
+    except Exception as exc:  # noqa: BLE001
+        return [unread(a, exc) for a in addresses]
+    out = []
+    for a in addresses:
+        try:
+            if _waiting(mb, db, a, deployment)[0]:
+                out.append({"address": a, "status": "would_send", "waiting": True})
+        except Exception as exc:  # noqa: BLE001
+            out.append(unread(a, exc))
     return out
 
 
 def removed_channels(result: dict) -> list:
-    """The channels a revocation result says were removed."""
+    """The channels a revocation result says were removed; when the removals could not be read back, every channel it
+    set out to remove (a command never names a book the address still reaches, so naming one too many is safe)."""
+    if result.get("removed") is None and result.get("unread_channels"):
+        return sorted({int(c) for c in result["unread_channels"]})
     return sorted({int(r["channel_id"]) for r in (result.get("removed") or []) if "channel_id" in r})
 
 
@@ -349,7 +521,8 @@ def remove_from_namespace(ctx: Any, *, path: str, deployment: dict, handle: Opti
                           committed_at: Optional[str] = None) -> dict:
     """The custodian takes a person (every address of theirs: each machine's seat) or ONE address (one machine) off
     ONE namespace's channel, read back, then sends each removed address ONE cleanup command naming the namespace's
-    books. Exactly one of `handle` or `address`. `dry_run` lists the removals and sends nothing.
+    books. Exactly one of `handle` or `address`. `dry_run` lists the removals and sends nothing; its `cleanup` also
+    lists an address already off whose earlier command still waits (`waiting: true`), which a real run sends.
 
     Emits `{tool, status: done|failed|planned|routed, path, channel_id, removals, removed, still_on, cleanup, txs}`:
     `cleanup` holds one `issue_key_cleanup` result per removed address, `txs` one `{address, channel_id, seat, tx}`
@@ -396,8 +569,10 @@ def remove_from_namespace(ctx: Any, *, path: str, deployment: dict, handle: Opti
     removals = [{"address": a, "channel_id": c, "seat": s} for a, (c, s) in seats]
     out = {**base, "channel_id": cid, "removals": removals}
     if dry_run:
+        leaving = {r["address"] for r in removals}
         return {**out, "status": "planned",
-                "cleanup": [{"address": a, "status": "would_send"} for a in sorted({r["address"] for r in removals})]}
+                "cleanup": [{"address": a, "status": "would_send"} for a in sorted(leaving)]
+                + _would_send_carried(ctx, mb, [a for a in targets if a not in leaving], deployment)}
     refused, txs = [], []
     for a in targets:
         mine = [cs for aa, cs in seats if aa == a]
@@ -409,8 +584,10 @@ def remove_from_namespace(ctx: Any, *, path: str, deployment: dict, handle: Opti
     try:
         after = {(a, c, s) for a in targets for c, s in _seats(mb, a, [cid])}
     except Exception as exc:  # noqa: BLE001
-        return {**out, "status": "failed", "reason": f"the access lists could not be read back "
-                                                     f"({type(exc).__name__}); no cleanup sent — re-run"}
+        return {**out, "status": "failed",
+                "cleanup": [note_removed(ctx, address=a, removed_channels=[cid], deployment=deployment, now=now)
+                            for a in sorted({r["address"] for r in removals})],
+                "reason": f"the access lists could not be read back ({type(exc).__name__}); no cleanup sent — re-run"}
     removed = [r for r in removals if (r["address"], r["channel_id"], r["seat"]) not in after]
     still_on = [{"address": a, "channel_id": c, "seat": s} for a, c, s in sorted(after)]
     gone = sorted({r["address"] for r in removed} - {r["address"] for r in still_on})
@@ -418,6 +595,9 @@ def remove_from_namespace(ctx: Any, *, path: str, deployment: dict, handle: Opti
                for a in gone]
     cleanup += [note_removed(ctx, address=a, removed_channels=[cid], deployment=deployment, now=now)
                 for a in sorted({r["address"] for r in removed} - set(gone))]
+    # an address already off this namespace: a command an earlier run could not send goes now
+    cleanup += send_carried(ctx, [a for a in targets if a not in {r["address"] for r in removals}],
+                            deployment=deployment, now=now)
     out.update({"removed": removed, "still_on": still_on, "cleanup": cleanup, "txs": txs})
     if still_on:
         return {**out, "status": "failed", "refused": refused,
@@ -432,9 +612,10 @@ def key_cleanup_status(ctx: Any, *, address: str, deployment: dict, now: Optiona
     `flag: "cleanup not confirmed"`; the custodian may rotate the book's key (Q18). Read only."""
     from content import key_cleanup as kc  # noqa: PLC0415
 
+    from .invites import _directory_coords  # noqa: PLC0415
     now = now or _now_iso()
     try:
-        db, _root = _directory(_raw(ctx.stack), deployment)
+        db = _open_loaded(_raw(ctx.stack), *_directory_coords(deployment))     # a read: it pins nothing
         entries = ledger_entries(db, address)
         carried = carry(db, address)
     except Exception as exc:  # noqa: BLE001
@@ -454,9 +635,18 @@ def key_cleanup_status(ctx: Any, *, address: str, deployment: dict, now: Optiona
     flagged = [r["command_id"] for r in rows if r.get("flag")]
     out = {"tool": "key_cleanup_status", "status": "done", "address": address, "commands": rows, "flagged": flagged}
     if carried:
-        out["carried"] = {"channels": len(carried), "flag": "removal not finished: no command sent yet"}
+        try:
+            owed, held = _waiting(_raw(ctx.stack).mnembook, db, address, deployment)
+        except Exception:  # noqa: BLE001 — who still reaches them is not known: all of them flagged
+            owed, held = carried, []
+        # `carried` is what a command is OWED for (a console raises it as unfinished); a channel the address still
+        # reaches, or was given back, is owed none now and is listed apart
+        if owed:
+            out["carried"] = {"channels": len(owed), "flag": "removed, and no command delivered for these yet"}
+        if held:
+            out["still_reached"] = {"channels": len(held)}
     return out
 
 
-__all__ = ["issue_key_cleanup", "note_removed", "carry", "ledger_entries", "books_reached", "ledger", "removed_channels", "remove_from_namespace",
+__all__ = ["issue_key_cleanup", "note_removed", "forget_regranted", "carry", "ledger_entries", "books_reached", "ledger", "removed_channels", "remove_from_namespace",
            "key_cleanup_status"]

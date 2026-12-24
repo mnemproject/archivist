@@ -198,8 +198,8 @@ def test_a_failed_filing_keeps_the_book_and_the_pending_entry_and_the_next_mint_
 
 
 def test_an_entry_dropped_by_a_stale_writer_is_refiled_on_the_next_flush(tmp_path):
-    """A writer holding an older handle on the home book anchors UNPINNED over the live root and drops an
-    escrow leaf filed after it loaded. The next flush converges the escrow back to the keyring."""
+    """A writer from a release before `Databook.anchor` kept its base, holding an older handle on the home book,
+    anchors over the live root and drops an escrow leaf filed after it loaded. The next flush converges the escrow back to the keyring."""
     s = _stack(tmp_path)
     r = _found(s)
     home_cid, home_bk = r["inv_cid"], r["inv_book_uuid"]
@@ -210,7 +210,8 @@ def test_an_entry_dropped_by_a_stale_writer_is_refiled_on_the_next_flush(tmp_pat
     stale.file_record({"ytype": "/ytypes/keygrants/", "ytype_label": "Key Grants", "name": "x", "label": "x",
                        "description": "x", "uuid": home_bk, "graph": [], "book_uuid": home_bk, "grants": {}},
                       "/keyring/other.yobj", signer=CUST, ytype="/ytypes/keygrants/", public=True)
-    stale.anchor(signer=CUST, committed_at="t9")                  # legacy unpinned anchor: the clobber
+    stale.anchor(signer=CUST, committed_at="t9",                  # what the unpinned anchor used to do: the clobber
+                 from_root=s.mnembook.channel_custodian_metadata(home_cid))
     assert escrow_leaf_path(bk) not in _home(s, home_cid, home_bk).leaf_map()
     out = s.flush_escrow()
     assert bk in out["filed"]
@@ -229,6 +230,77 @@ def test_a_re_mint_supersedes_the_stale_escrow_entry(tmp_path):
     assert second != first and s.escrow_pending == []
     keys = _open_with_words(s, r["inv_cid"], r["inv_book_uuid"])["keys"]
     assert keys[bk] == second
+
+
+def test_a_key_the_keyring_never_got_is_taken_from_the_escrow(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    _found(s)
+    _cid, bk, key = s.provision_book(CUST, signer=CUST)
+    assert s.take_escrowed_key(bk) == key                         # held already: nothing to do
+    _lose_key(s, bk)
+    saved = []
+    monkeypatch.setattr(s, "keyring_paths", ("a", "b"))
+    monkeypatch.setattr(s, "save_keyring", lambda *p, **k: saved.append((p, bk in s.keyring.book_uuids())))
+    assert s.take_escrowed_key(bk) == key == s.key_for(bk) and saved == [(("a", "b"), True)]
+    assert s.take_escrowed_key("no-such-book") is None and "no-such-book" not in s.keyring.book_uuids()
+    s.keyring.set(bk, b"x" * 32)
+    with pytest.raises(ValueError, match="different keys"):
+        s.take_escrowed_key(bk)
+    assert s.key_for(bk) == b"x" * 32
+
+
+def test_the_first_key_filed_is_everybodys(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    r = _found(s)
+    ours, theirs, apply, root = b"o" * 32, b"t" * 32, type(s).apply_escrow, s.mnembook.channel_custodian_metadata
+    raced = []
+
+    def racing(self, home, base, want, **k):
+        if not raced:                                             # another process files between our look and our write
+            raced.append(1)
+            assert self.settle_escrow("bk", theirs) == theirs
+        return apply(self, home, base, want, **k)
+    with monkeypatch.context() as m:
+        m.setattr(type(s), "apply_escrow", racing)
+        assert s.settle_escrow("bk", ours) == theirs == s.escrowed_key("bk")
+    at = root(r["inv_cid"])
+    assert s.settle_escrow("bk", ours) == theirs and root(r["inv_cid"]) == at        # settled: nothing more is written
+    assert "bk" not in s.keyring.book_uuids()                     # settling hands nobody a key
+    key = s.mint_book_key_once("new")
+    assert key == s.key_for("new") == s.escrowed_key("new") == s.mint_book_key_once("new")
+
+
+def test_a_key_that_landed_before_the_error_is_settled(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    _found(s)
+    apply = type(s).apply_escrow
+    monkeypatch.setattr(type(s), "apply_escrow",
+                        lambda self, *a, **k: (apply(self, *a, **k), (_ for _ in ()).throw(OSError("index down")))[1])
+    assert s.settle_escrow("bk", b"o" * 32) == b"o" * 32
+
+
+def test_a_key_dropped_from_the_escrow_as_it_is_made_says_so(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    _found(s)
+    monkeypatch.setattr(type(s), "settle_escrow", lambda self, uuid, key: key)
+    with pytest.raises(LookupError, match="left the escrow"):
+        s.mint_book_key_once("bk")
+    assert "bk" not in s.keyring.book_uuids()
+
+
+def test_a_key_that_cannot_be_settled_is_in_no_keyring(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    _found(s)
+    with monkeypatch.context() as m:
+        m.setattr(type(s), "apply_escrow", lambda *a, **k: (_ for _ in ()).throw(OSError("no node")))
+        with pytest.raises(LookupError, match="no node"):
+            s.mint_book_key_once("bk")
+    assert "bk" not in s.keyring.book_uuids() and s.escrowed_key("bk") is None
+    monkeypatch.setattr(s.mnembook, "principal_channel_of", lambda *_a: None)
+    with pytest.raises(LookupError, match="cannot be read"):
+        s.settle_escrow("bk", b"o" * 32)
+    with pytest.raises(LookupError, match="cannot be read"):
+        s.escrowed_key("bk")                                      # never "there is none"
 
 
 def test_no_key_bytes_reach_any_stored_blob_or_the_index(tmp_path):
@@ -274,7 +346,13 @@ def test_every_production_key_mint_goes_through_mint_book_key():
                 if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "set"
                         and isinstance(node.func.value, ast.Attribute) and node.func.value.attr == "keyring"):
                     offenders.append(f"{path.relative_to(REPO)}::{fn.name}")
-    assert sorted(set(offenders)) == ["services/bootstrap/bootstrap/stack.py::mint_book_key"], offenders
+    # PQ4: `adopt_successor` pins the NEW HOME KEY, which is no book key to escrow: it is granted v2 to the PQ seed and
+    # reopened from the chain before it is set. `merge_escrowed` sets keys it has just read from the escrow, so each is
+    # escrowed already (tests of both in services/bootstrap/tests/test_home_successor.py). So does `take_escrowed_key`.
+    assert sorted(set(offenders)) == ["services/bootstrap/bootstrap/home_move.py::adopt_successor",
+                                      "services/bootstrap/bootstrap/home_move.py::merge_escrowed",
+                                      "services/bootstrap/bootstrap/stack.py::mint_book_key",
+                                      "services/bootstrap/bootstrap/stack.py::take_escrowed_key"], offenders
 
 
 def test_build_live_stack_escrows_by_default_from_its_signer(monkeypatch):

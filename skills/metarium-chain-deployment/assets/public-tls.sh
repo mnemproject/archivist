@@ -56,5 +56,29 @@ nginx -t && systemctl reload nginx
 certbot --nginx -d "${DOMAIN}" --non-interactive --agree-tos -m "${EMAIL}" --redirect
 
 systemctl reload nginx
+
+# Say which key exchange this host really gives (PQ9a in docs/design/post-quantum.md). nginx needs no setting for
+# it: its default (`ssl_ecdh_curve auto`) offers whatever the system OpenSSL offers, and OpenSSL offers the
+# post-quantum hybrid X25519MLKEM768 from 3.5 (Debian 13 has it; Debian 12, Ubuntu 22.04 and 24.04 do not). Naming
+# the group in the vhost on an older OpenSSL would only make `nginx -t` fail. A report: it never fails the setup.
+key_exchange_report() {
+  local version
+  version="$(openssl version 2>/dev/null | cut -d' ' -f1-2)" || true
+  if [ -z "$version" ]; then
+    echo "key exchange: not checked (no openssl command here)"
+  elif ! openssl list -tls-groups 2>/dev/null | grep -q X25519MLKEM768; then
+    echo "key exchange: classical only. ${version} has no X25519MLKEM768 (3.5 or newer does):" \
+         "traffic recorded now could be read by a future quantum computer. It needs a newer OS image."
+  elif timeout 10 openssl s_client -connect 127.0.0.1:443 -servername "$1" -tls1_3 -groups X25519MLKEM768 -brief \
+         </dev/null 2>&1 | grep -q 'CONNECTION ESTABLISHED'; then
+    echo "key exchange: X25519MLKEM768 (post-quantum hybrid), for every client that offers it"
+  else
+    echo "key exchange: ${version} has X25519MLKEM768 but this host did not accept it: look for an" \
+         "ssl_ecdh_curve line in /etc/nginx, and check that nginx listens on 127.0.0.1:443 and was restarted" \
+         "after the OpenSSL upgrade."
+  fi
+}
+key_exchange_report "${DOMAIN}" || true
+
 echo "=== TLS ready: https://${DOMAIN}  (wss://${DOMAIN}) -> ${UPSTREAM} ==="
 echo "test: curl -s -H 'Content-Type: application/json' -d '{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"system_chain\"}' https://${DOMAIN}"

@@ -60,12 +60,23 @@ def _words(state: str, nxt: str, missing: list[str], answer: str, intake: str, a
         return ("Some steps of the seat are done and some are not (" + ", ".join(missing)
                 + "). Finishing the seat adopts the book that exists and makes nothing twice.")
     if nxt == "ask_a_person" and not ambiguous:
-        return ("The seat was started (this person is on the request book) but no record names the book made for "
+        return ("The seat was started (this person is on a book) but no record names the book made for "
                 "them, so it may exist and may not. Nothing was changed. Do not approve again until a person has "
                 "looked: that could make a second book.")
     if nxt == "ask_a_person":
         return "More than one book could be this person's. Nothing was changed; a person must pick one."
     return "We could not read the chain just now. Nothing was changed."
+
+
+def _own_request_book(mb: Any, seat: dict) -> Optional[dict]:
+    """`{uuid, channel}` of the seat's own request book, or None. RAISES on half a book or two different ones."""
+    from physical.app_role import own_request_book  # noqa: PLC0415
+    pair = own_request_book(seat)
+    if pair is None:
+        return None
+    if pair[0] != _principal_book_uuid(mb, pair[1]):        # the canonical uuid of a channel, whatever the book is for
+        raise ValueError("the request book on the seat names two different books")
+    return {"uuid": pair[0], "channel": pair[1]}
 
 
 def seat_status_in(ctx: Any, *, request_uuid: str, joiner: str, deployment: dict, intake_pending: Optional[bool] = None,
@@ -82,23 +93,11 @@ def seat_status_in(ctx: Any, *, request_uuid: str, joiner: str, deployment: dict
 
     intake = "unknown" if intake_pending is None else ("pending" if intake_pending else "accepted")
 
-    # request-book seat (2a): actant AND listener on the request channel
-    if rb_channel > 0:
-        acts, e1 = _safe(lambda: list(mb.channel_actants(rb_channel)))
-        lis, e2 = _safe(lambda: list(mb.channel_listeners(rb_channel)))
-        if e1 or e2:
-            errors.append("request_seat")
-            step("request_seat", None, f"read failed ({e1 or e2})")
-        else:
-            ok = joiner in acts and joiner in lis
-            step("request_seat", ok, "actant and listener on the request channel" if ok else "not seated on the request channel")
-    else:
-        step("request_seat", None, "the deployment names no request channel")
-
     # candidate books for this joiner, from every source that can name one
     cands: dict[int, set] = {}
     stored = None
     ch1 = None
+    own, own_err = None, None              # the joiner's OWN request book, as their seat in ch1 names it
     if ch1_book and ch1_channel > 0:
         ch1, err = _safe(lambda: _open_loaded(stack, ch1_book, ch1_channel, key=stack.key_for(ch1_book)))
         if err:
@@ -119,12 +118,35 @@ def seat_status_in(ctx: Any, *, request_uuid: str, joiner: str, deployment: dict
                 errors.append("operator_seat")
             elif seat and _chan(seat.get("principal_channel")) > 0:
                 cands.setdefault(_chan(seat["principal_channel"]), set()).add("operator_seat in ch1")
+            if seat:
+                own, own_err = _safe(lambda: _own_request_book(mb, seat))
             step("registry", bool(seat) if not err else None,
                  "operator_seat is filed in ch1" if seat else ("ch1 could not be read" if err else "no operator_seat in ch1"))
     else:
         step("registry", None, "the deployment names no ch1 book")
     if ch1 is None and ch1_book and ch1_channel > 0:
         step("registry", None, "ch1 could not be read")
+
+    # request-book seat (2a): actant AND listener on their own request book when their seat names one, else the shared one.
+    # First in the list, though read here: which book it is, only ch1 can say.
+    request_book = own or {"uuid": deployment.get("custodian_request_book"), "channel": rb_channel}
+    rb_channel = request_book["channel"]
+    if own_err:
+        errors.append("request_seat")
+        step("request_seat", None, f"which request book is theirs could not be told ({own_err})")
+    elif rb_channel > 0:
+        acts, e1 = _safe(lambda: list(mb.channel_actants(rb_channel)))
+        lis, e2 = _safe(lambda: list(mb.channel_listeners(rb_channel)))
+        if e1 or e2:
+            errors.append("request_seat")
+            step("request_seat", None, f"read failed ({e1 or e2})")
+        else:
+            ok = joiner in acts and joiner in lis
+            step("request_seat", ok, "actant and listener on the request channel" if ok else "not seated on the request channel")
+    else:
+        step("request_seat", None, "the deployment names no request channel")
+    steps.insert(0, steps.pop())
+
     ptr, err = _safe(lambda: mb.principal_channel_of(joiner))
     if err:
         errors.append("principal_pointer")
@@ -141,7 +163,7 @@ def seat_status_in(ctx: Any, *, request_uuid: str, joiner: str, deployment: dict
     missing: list[str] = []
     if len(cands) > 1:
         out = {"state": "unknown", "steps": steps, "book": None, "answer": answer, "intake": intake,
-               "next": "ask_a_person", "errors": sorted(set(errors)), "candidates": [{"channel_id": c, "found_by": sorted(w)} for c, w in sorted(cands.items())]}
+               "next": "ask_a_person", "errors": sorted(set(errors)), "request_book": request_book, "candidates": [{"channel_id": c, "found_by": sorted(w)} for c, w in sorted(cands.items())]}
         out["words"] = _words("unknown", "ask_a_person", [], answer, intake, ambiguous=True)
         return {"tool": "seat_status", **out}
 
@@ -203,7 +225,20 @@ def seat_status_in(ctx: Any, *, request_uuid: str, joiner: str, deployment: dict
     elif errors and not (book and all(done.get(r) for r in _REQUIRED)):
         state, nxt = "unknown", "wait"
     elif not cands:
-        if done.get("request_seat") is False:
+        started, err = (None, None)
+        if done.get("request_seat") is False and ch1_book and ch1_channel > 0:      # no ch1, no own request books
+            # A joiner who gets their own request book is never on the shared one, so not being on it proves nothing, and
+            # whether they were to get one is not ours to know: the switch may have changed since, and callers do not send
+            # it. The chain does know: a join that died before the seat was recorded left them writing to a channel of the
+            # custodian's that no record explains.
+            from .request_book_records import unexplained_for  # noqa: PLC0415
+            started, err = _safe(lambda: bool(unexplained_for(ctx, deployment, joiner)))
+        if err:
+            errors.append("memberships")
+            state, nxt = "unknown", "wait"
+        elif started:
+            state, nxt = "unknown", "ask_a_person"
+        elif done.get("request_seat") is False:
             # the request-book seat (2a) comes BEFORE provision (3), so no book can exist yet: nothing to adopt
             state, nxt = "not_landed", "re_approve"
         else:
@@ -219,7 +254,7 @@ def seat_status_in(ctx: Any, *, request_uuid: str, joiner: str, deployment: dict
     if state == "landed" and answer == "none" and packet_available:
         answer = "rebuildable"
     return {"tool": "seat_status", "state": state, "steps": steps, "book": book, "answer": answer, "intake": intake,
-            "next": nxt, "errors": sorted(set(errors)), "words": _words(state, nxt, missing, answer, intake)}
+            "request_book": request_book, "next": nxt, "errors": sorted(set(errors)), "words": _words(state, nxt, missing, answer, intake)}
 
 
 @tool("seat_status")

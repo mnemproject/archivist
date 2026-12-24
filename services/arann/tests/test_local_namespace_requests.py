@@ -49,7 +49,7 @@ class NeverExecutor:
         raise AssertionError(f"the Executor ran a by-hand request: {req.get('kind')}")
 
 
-def inbox(tmp_path, reqs, results=None, bound=True, routed=None):
+def inbox(tmp_path, reqs, results=None, bound=True, routed=None, response=lambda answered: True):
     calls = []
     book = MovingBook([dict(r, params=dict(r.get("params") or {})) for r in reqs])
 
@@ -68,7 +68,7 @@ def inbox(tmp_path, reqs, results=None, bound=True, routed=None):
                     inventory_channel=3, keyring_path="/k.json", state_dir=str(tmp_path / "t"),
                     now=lambda: "2026-12-06T05:00:00Z", build=lambda ctx: (book, NeverExecutor()),
                     routed=(lambda: routed) if routed is not None else (lambda: {q["uuid"]: "by hand" for q in reqs}),
-                    dispatch=dispatch, seams=lambda ctx, b: {"bind": bind, "key": "K", "response": "R"})
+                    dispatch=dispatch, seams=lambda ctx, b: {"bind": bind, "key": "K", "response": response})
     return r, calls, book
 
 
@@ -124,6 +124,12 @@ def test_a_refused_create_namespace_stays_open_and_nothing_is_recorded(tmp_path)
 
 # ---- create_book in a namespace, no project ---------------------------------------------------------------------
 
+def test_what_the_tool_says_about_a_seat_in_a_sealed_namespace_reaches_the_person(tmp_path):
+    said = "the custodian HOLDS A SEAT on sealed namespace ch7"
+    r, _calls, _book = inbox(tmp_path, [BOOK_REQ], results={"create_book": {**BOOK_DELIVERED, "sealed_seat": said}})
+    assert said in r.approve_request(CTX, {"uuid": BOOK_REQ["uuid"]})["note"]
+
+
 def test_a_filed_namespace_only_create_book_is_made_by_hand_and_never_by_the_executor(tmp_path):
     r, calls, book = inbox(tmp_path, [BOOK_REQ], results={"create_book": BOOK_DELIVERED})
     out = r.approve_request(CTX, {"uuid": BOOK_REQ["uuid"]})      # NeverExecutor would fail the test
@@ -133,6 +139,7 @@ def test_a_filed_namespace_only_create_book_is_made_by_hand_and_never_by_the_exe
         "5Member", "/team", "data", BOOK_REQ["uuid"])
     assert "owning_project" not in p                                 # no project: none invented
     assert p["own_namespace_only"] is False                         # a human approval: D13's limit is a rule's
+    assert p["sealed_namespace_ok"] is True                         # and a person's: it may list a book inside a seal
     assert p["deliver"] == "K" and p["configurator"] == CUSTODIAN
     assert out["status"] == "done" and out["result"]["book_uuid"] == "bk-41" and out["result"]["project"] is None
     (_u, status, _s, _a, result), = book.updates
@@ -249,3 +256,31 @@ def test_the_processors_own_executor_routes_a_namespace_only_book():
                   configurator_addr=CUSTODIAN, toolbox_ctx=None)
     res = ex.execute(BOOK_REQ, at="2026-12-06")
     assert res.status is ExecStatus.ROUTE and "by hand" in res.reason
+
+
+def test_the_local_approver_is_given_the_request_book_and_the_directory(tmp_path, monkeypatch):
+    """Without them, an approved ask could hand out everyone's correspondence, or a seat on /directory."""
+    import autoapprover.api as api
+    import autoapprover.execute as execute
+    import autoapprover.live as live
+    import autoapprover.requester_binding as binding
+    got = {}
+    monkeypatch.setattr(execute, "Executor", lambda **kw: got.update(kw))
+    monkeypatch.setattr(api, "keyring_label_resolvers", lambda *_a: (None, None))
+    for name in ("KeyDeliverer", "SubstrateChainSubmitter"):
+        monkeypatch.setattr(live, name, lambda *_a, **_k: None)
+    monkeypatch.setattr(live, "StackBookGranter", lambda *_a, **kw: got.update(granter_ch1=kw["ch1_channel"]))
+    monkeypatch.setattr(binding, "BookRequesterBinding", lambda *_a, **_k: None)
+    r, _, _ = inbox(tmp_path, [])
+    monkeypatch.setattr(type(r), "_verify", lambda self: None)
+    raw = SimpleNamespace(conversation_book=lambda *_a: None, repository=None, mnembook=None)
+    book = SimpleNamespace(book_uuid="req-book", channel_id=4)
+    r._executor(SimpleNamespace(stack=SimpleNamespace(raw=raw), signer=None), book)
+    assert got["request_book"] is book
+    assert got["granter_ch1"] == got["seat_channel"] == r.inv_ch         # where each operator's own book is listed
+    # the file `Admissions` writes, as `Admissions` names it
+    adm = tb.Admissions(intake=None, deployment="d", dep={}, custodian=CUSTODIAN, state_dir=r.state_dir)
+    assert execute.seat_deployment(got["directory_env"]) is None                       # no directory made yet
+    with open(adm._dir_path(), "w") as f:
+        f.write('{"uuid": "bk-dir", "channel": 30}')
+    assert execute.seat_deployment(got["directory_env"])["directory_databook"]["channel"] == 30

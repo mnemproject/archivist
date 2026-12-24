@@ -10,7 +10,7 @@ import pytest
 from content import directory_machine as dm
 from custodian_toolbox import ToolContext
 from custodian_toolbox.registry import TOOLS, dispatch
-from custodian_toolbox.tools import governance, machine_agent_edit, machines
+from custodian_toolbox.tools import governance, machine_agent_edit, machines, revocation
 from custodian_toolbox.tools.seat_records import digest_of
 from physical.requests import build_request
 from test_machines import (AT, ALICE, BOB, CUST, DEP, FP, LAPTOP, LOW, NEWBOX, NOW, SIG, STUDIO, SUP, Chain,
@@ -23,7 +23,14 @@ COMMISSION = dict(role="machine_agent", purpose="works the docs codebook", scope
 
 
 class Tree:
-    root_kuri = "ours"
+    """The root of what the book holds: this write's own once something is staged, else the root it was loaded at."""
+
+    def __init__(self, book):
+        self.book = book
+
+    @property
+    def root_kuri(self):
+        return "ours" if self.book.pending else (self.book.loaded_at or self.book.live_root)
 
 
 class Archiver:
@@ -40,7 +47,8 @@ class PinnedDir(DirBook):
 
     def __init__(self):
         super().__init__()
-        self.live_root, self.channel_id, self.anchors, self._tree = "r0", 9, [], Tree()
+        self.live_root, self.channel_id, self.anchors, self._tree = "r0", 9, [], Tree(self)
+        self.loaded_at = None                         # None: at the live root
         self.archiver = Archiver(self)
 
     def anchor(self, *, signer, committed_at, from_root=None):
@@ -64,6 +72,8 @@ class World:
     def call(self, monkeypatch, kind, **kw):
         monkeypatch.setattr(machines, "directory_book", lambda *_a, **_k: self.directory)
         monkeypatch.setattr(machine_agent_edit, "directory_book", lambda *_a, **_k: self.directory)
+        # this fake stack opens no databook; the mark itself is tested in test_revocation.py and test_settled_writers.py
+        monkeypatch.setattr(revocation, "_record_revoked", lambda *_a, **_k: "handle")
         ctx = ToolContext(stack=Stack(self.chain), signer=Signer())
         return dispatch(kind, ctx, {"deployment": DEP, **kw})
 
@@ -148,6 +158,14 @@ def test_a_machine_with_no_description_still_reads_and_retires(monkeypatch):
 
 
 # ---- preview then confirm, one pinned batch ---------------------------------------------------------------------
+
+def test_a_directory_that_moved_while_it_was_read_is_routed_and_nothing_is_written(monkeypatch):
+    w = World()
+    digest = w.edit_machine(monkeypatch, {"good_at": GOOD})["digest"]
+    w.directory.loaded_at = "an-older-root"
+    out = w.edit_machine(monkeypatch, {"good_at": GOOD}, digest=digest)
+    assert out["status"] == "routed" and "try again" in out["reason"] and w.directory.anchors == [], out
+
 
 def test_the_preview_writes_nothing_and_the_write_is_one_pinned_anchor(monkeypatch):
     w = World()

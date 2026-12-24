@@ -461,6 +461,7 @@ class MetariumFake:
             return _Val({"custodian_metadata": self.custodian_metadata.get(params[0]),
                          "functional_metadata": self.functional_metadata.get(params[0]),
                          "configurator": self.configurator.get(params[0]),
+                         "custodian": self.custodian.get(params[0]),
                          "actants": sorted(self.actants.get(params[0], set())),
                          "listeners": sorted(self.listeners.get(params[0], set())),
                          "commit_policy": dict(self.commit_policy.get(params[0]) or _DEFAULT_COMMIT_POLICY),
@@ -503,4 +504,9 @@ class MetariumFake:
         with self._lock:
             if storage == "Arikuris":
                 return [(k.encode("utf-8"), {}) for k in sorted(self.arikuris.get(params[0], set()))]
+            if storage == "Channels":
+                ids = set(range(1, self._cid + 1)) | set(self.actants) | set(self.listeners) | set(self.configurator)
+                return [(c, self._query(module, storage, [c]).value) for c in sorted(ids)]
+            if storage == "PrincipalChannelOf":
+                return sorted(self.inventory_channel.items())
             return []

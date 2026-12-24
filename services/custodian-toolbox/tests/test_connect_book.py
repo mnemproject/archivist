@@ -137,7 +137,7 @@ def _request(**over):
     return req
 
 
-def _run(monkeypatch, *, chain=None, book=None, request=None, live=_UNSET, raises=None, **over):
+def _run(monkeypatch, *, chain=None, book=None, request=None, live=_UNSET, raises=None, raw=None, **over):
     """`request` is what the CONSOLE posts; `live` is what the BOOK holds. They default to the same leaf —
     pass `live=` to make them diverge, which is the state every H1-class failure lives in."""
     chain = chain if chain is not None else _FakeChain()
@@ -146,7 +146,7 @@ def _run(monkeypatch, *, chain=None, book=None, request=None, live=_UNSET, raise
         stored = posted if live is _UNSET else live
         book = _FakeRequestBook(leaf=stored, raises=raises)
     monkeypatch.setattr(governance, "_live_request_book", lambda *a: book)
-    ctx = ToolContext(stack=_FakeLiveStack(_RawStack(chain)), signer=SIGNER)
+    ctx = ToolContext(stack=_FakeLiveStack((raw or _RawStack)(chain)), signer=SIGNER)
     params = {"request": posted, "request_book": "reqbook", "request_channel": 3,
               "committed_at": "2026-08-06T10:00:00Z"}
     params.update(over)
@@ -532,3 +532,18 @@ def test_no_deliverer_wired_is_reported_as_an_INCOMPLETE_grant(monkeypatch):
     out, _chain, _book = _run(monkeypatch)          # no deliver=
     assert out["status"] == "done" and out["key_delivered"] is False
     assert "NOT sealed" in out["key_detail"]
+
+
+def test_the_directory_namespace_is_never_connected(monkeypatch):
+    """By its name in the custodian's ledger: this tool is told nothing about the directory."""
+    def raw(chain):
+        chain.supports_namespaces, chain.is_namespace = (lambda: True), (lambda ch: True)
+        chain.namespace_ancestors = lambda ch, limit=8: []
+        channel = chain.channel_for_book(_request()["target"])
+        stack = _RawStack(chain)
+        stack.inventory = type("Ledger", (), {"channel_id": 9, "list_namespace_registrations": lambda _s, **_k: [
+            {"path": "/directory", "channel_id": channel}]})()
+        return stack
+    out, chain, book = _run(monkeypatch, raw=raw)
+    assert out["status"] == "routed" and "founding namespace /directory" in out["reason"], out
+    assert not [c for c in chain.calls if c[0] in ("add_listener", "add_actant")] and book.statuses == []

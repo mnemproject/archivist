@@ -275,6 +275,8 @@ def _print_checklist(joiner: str, books: list[str], *, promote_custodian: bool, 
               f"--custodian-request-channel <n> --index https://index.<domain> \\", file=sys.stderr)
         print(f"#        --media https://media.<domain> --rpc <rpc> --genesis <0x…> --name <deployment>   "
               f"# PUBLIC leaf; NO builder existed before — do not skip (join gh-audit 2026-07-15)", file=sys.stderr)
+        print(f"#      (someone with their OWN request book: ops/seed-whoami.py --operator {joiner} instead, which "
+              f"takes it from their seat)", file=sys.stderr)
         print(f"#      (their ONLY self-keyed first act is set_principal_channel — Packet 2 reflects that)", file=sys.stderr)
     else:
         print(f"#      (OFFLINE seating without the deposited packet: the joiner's principal is hand-seeded "

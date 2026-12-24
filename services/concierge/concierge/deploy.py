@@ -50,7 +50,7 @@ Env:
   CONCIERGE_TIMEZONE     the tenant's IANA time zone (e.g. Asia/Kolkata; default UTC) — the morning chapter's day
   CONCIERGE_MORNING_HOUR the local hour (0–23, default 7) from which the morning chapter is due
                          (both are DEFAULTS since K1: a filed chores record's schedule wins — no redeploy)
-  CONCIERGE_CHORES_TOKEN optional: the bearer the custodian toolbox holds to fulfil an APPROVED chores request —
+  CONCIERGE_CHORES_TOKEN optional: the bearer the custodian toolbox holds to make the custodian's change to the chores —
                          it opens POST /chores and nothing else (never the hands' own or the step's); unset → 503
   CONCIERGE_RESIDENTS_SETTINGS_TOKEN  optional: the bearer the custodian toolbox holds to fulfil an APPROVED
                          residents settings request — it opens GET/POST /residents/settings and nothing else; unset → 503
@@ -468,7 +468,7 @@ def _configured_app():  # pragma: no cover — live wiring
                       import_books=make_opener(set(team_books),
                                                lambda u, c: ProjectHand(*clone(u, c, "i", cache_writes=False))),
                       import_step_token=os.environ.get("CONCIERGE_IMPORT_STEP_TOKEN", ""),
-                      chores_token=os.environ.get("CONCIERGE_CHORES_TOKEN", ""),
+                      chores_token=os.environ.get("CONCIERGE_CHORES_TOKEN", "").strip(),
                       residents_settings_token=os.environ.get("CONCIERGE_RESIDENTS_SETTINGS_TOKEN", ""),
                       residents_token=os.environ.get("CONCIERGE_RESIDENTS_TOKEN", ""),
                       residents_invite_secret=os.environ.get("CONCIERGE_RESIDENTS_INVITE_SECRET", ""),

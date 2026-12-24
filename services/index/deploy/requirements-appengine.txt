@@ -11,5 +11,7 @@ google-cloud-tasks>=2            # the projection cascade's CloudTasksEnqueuer (
 substrate-interface>=1.7         # sr25519 verify ONLY (connection-free crypto; NO node connection)
 blake3>=0.4                      # content-address checks
 google-cloud-secret-manager>=2   # resolve INDEX_CAPABILITY_KEY_SECRET at runtime (App Engine has no secret mount)
+grpcio>=1.83                     # the TLS inside Google's gRPC clients: below 1.83 it offers only P-256, from 1.83 the
+#                                  post-quantum hybrid X25519MLKEM768 (PQ9, docs/design/post-quantum.md)
 cryptography>=50                 # mnem_core/reqauth.py imports it at module level (boot path); named, not left to google-auth
 certifi>=2024                    # mnem_core http_pool / mnembook (the TLS roots); mnem_core is vendored flat beside content (arann.gcpbuild)

@@ -17,6 +17,8 @@ It serves what `ops/release-code.py publish` uploaded and holds no book key. Eve
 | `GET /<product>/<channel>/latest.json` | anyone | the newest build's release record, `no-cache` |
 | `GET /<product>/<channel>/<YYYY-MM>/<DD>/<name>` | anyone | `302` to a 5-minute V4 signed URL for that build's file |
 | `GET /<product>/<channel>/<YYYY-MM>/<DD>/<name>.sha256` | anyone | `<sha256>  <name>`, from the record, `no-cache` |
+| `GET /<product>/<channel>/`, `GET /<product>/<channel>/<YYYY-MM>/` | anyone | the line's browse pages (HTML) |
+| `GET /<product>/` | anyone | `302` to the product's line page (nightly first) |
 | `GET /healthz` | anyone | liveness |
 
 The `/reading-room/` routes are PUBLIC by the operator's decision (2026-11-29): they serve only the bucket prefix
@@ -36,7 +38,9 @@ link-only.
 The public release-record reads carry CORS for mnem.com's download page only (`cors.py`); no link or admin
 route ever does.
 
-There is no listing: no route enumerates links, products or releases (nor the public prefix). A link that does not open — forged,
+There is no listing of links, products or the public prefix. A CONFIGURED release line has browse pages
+(`/<product>/<channel>/`, `/<product>/<channel>/<YYYY-MM>/`, `/<product>/` → its line): the builds anyone may already
+download, rendered from the records the file route reads. A link that does not open — forged,
 malformed, expired, revoked, or disagreeing with its record — is `401 {"detail": "unauthorized"}`, the same
 bytes every time. Each request reads the record fresh, so a revoke takes effect on the next request.
 
@@ -47,6 +51,7 @@ accepted exception (D3 walls); the service itself logs no token.
 from __future__ import annotations
 
 import hmac
+import html
 import json
 import os
 import re
@@ -355,6 +360,91 @@ def create_app(store, *, admin_token: str, link_secret, public_base: str,
             return JSONResponse(_NO_BUILD, status_code=404)
         return Response(status_code=302, headers={"Location": "/reading-room/nightly/download",
                                                   "Cache-Control": "no-store"})
+
+    # ---- the release lines' browse pages (docs: nightly-publish.md "The release book", R4) -----------------------
+    # Rendered here from the records `latest` and the file route already read: the newest build and the months on
+    # the line's page, every build of a month on the month's page, each linking to the file route and its .sha256.
+    # Only configured lines answer; a build is listed when its record reads and its file passes the file route's
+    # own name and kuri checks (the file object itself is not fetched), and never an unordered version `latest`
+    # would not serve.
+
+    def page(title: str, body: str) -> Response:
+        doc = ('<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
+               '<meta name="viewport" content="width=device-width, initial-scale=1">'
+               f"<title>{html.escape(title)}</title><style>body{{font:15px/1.5 system-ui,sans-serif;max-width:46rem;"
+               "margin:2rem auto;padding:0 1rem;color:#222}a{color:#0b57d0}code{font-size:13px;color:#555}"
+               "li{margin:.25rem 0}</style></head><body>" + body + "</body></html>\n")
+        return Response(content=doc.encode("utf-8"), media_type="text/html; charset=utf-8",
+                        headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff",
+                                 "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
+
+    def build_items(product: str, channel: str, month: str, day: str, rec: dict) -> str:
+        items = []
+        arts = rec.get("artifacts")
+        for a in arts if isinstance(arts, list) else []:
+            name = a.get("name") if isinstance(a, dict) else None
+            if not (isinstance(name, str) and NAME_RE.fullmatch(name)) or releases.key_of(a.get("kuri")) is None:
+                continue
+            route = html.escape(f"/{product}/{channel}/{month}/{day}/{name}")
+            size = a.get("size") if type(a.get("size")) is int and 0 < a["size"] < 2 ** 53 else None
+            items.append(f'<a href="{route}">{html.escape(name)}</a>'
+                         + (f" ({size / 1e6:.1f} MB)" if size else "")
+                         + f' · <a href="{route}.sha256">sha256</a>')
+        return "; ".join(items)
+
+    @app.get("/{product}/")
+    def product_page(product: str):
+        chans = sorted(c for p, _, c in (x.partition("/") for x in lines) if p == product)
+        if not chans:
+            return not_published()
+        chan = "nightly" if "nightly" in chans else chans[0]
+        return Response(status_code=302, headers={"Location": f"/{product}/{chan}/", "Cache-Control": "no-store"})
+
+    @app.get("/{product}/{channel}/")
+    def line_page(product: str, channel: str):
+        if not line_of(product, channel):
+            return not_published()
+        try:
+            found = releases.latest(product, channel)
+            months = releases.months(product, channel)
+        except BookUnreadable:
+            return unreadable()
+        title = f"{product} · {channel}"
+        body = f"<h1>{html.escape(title)}</h1>"
+        if found is None:
+            body += "<p>No build yet.</p>"
+        else:
+            rec = found["record"]
+            v = str(rec.get("version") or "")
+            items = build_items(product, channel, found["month"], found["day"], rec)
+            body += (f"<h2>Newest: {html.escape(v)}</h2><p>{html.escape(found['month'])}-{html.escape(found['day'])}"
+                     f"{': ' + items if items else ''}</p>")
+        if months:
+            body += "<h2>By month</h2><ul>" + "".join(
+                f'<li><a href="/{html.escape(product)}/{html.escape(channel)}/{m}/">{m}</a></li>' for m in months
+            ) + "</ul>"
+        return page(title, body)
+
+    @app.get("/{product}/{channel}/{month}/")
+    def month_page(product: str, channel: str, month: str):
+        if not (line_of(product, channel) and MONTH_RE.fullmatch(month)):
+            return not_published()
+        try:
+            # only a month the line has reaches the month read: a made-up one costs one cached listing, never a
+            # cache entry or a walk of its own (the cache is keyed by real months only)
+            if month not in releases.months(product, channel):
+                return not_published()
+            builds = releases.month_builds(product, channel, month)
+        except BookUnreadable:
+            return unreadable()
+        if not builds:
+            return not_published()
+        title = f"{product} · {channel} · {month}"
+        rows = "".join(f"<li><b>{html.escape(b['version'])}</b> <code>{month}-{b['day']}</code> "
+                       f"{build_items(product, channel, month, b['day'], b['record'])}</li>" for b in builds)
+        body = (f'<p><a href="/{html.escape(product)}/{html.escape(channel)}/">{html.escape(product)} · '
+                f"{html.escape(channel)}</a></p><h1>{html.escape(month)}</h1><ul>{rows}</ul>")
+        return page(title, body)
 
     @app.get("/reading-room/{name:path}")       # :path, so a name with a slash gets the same 404 body
     def room_payload(name: str):

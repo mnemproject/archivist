@@ -48,13 +48,13 @@ def _request(requester=ASHA, scope="book", target=BOOK, uuid="req-k"):
                          params={"scope": scope, key: target})
 
 
-def _loop(requests, *, env=None, bind=BOUND_TO_REQUESTER, deliverer="default", policies=()):
+def _loop(requests, *, env=None, bind=BOUND_TO_REQUESTER, deliverer="default", policies=(), response=None):
     book = FakeRequestBook(requests)
     state = InMemoryStateBook()
     d = Deliverer() if deliverer == "default" else deliverer
     ex = Executor(bind_requester=bind, submitter=None, granter=None, state=state, configurator_addr="5Custodian",
                   toolbox_ctx=ToolContext(stack=object()), placement_env=env if env is not None else _env(),
-                  deliverer=d)
+                  deliverer=d, deliver_response=response)
     router = IntelligenceRouter(state=state, http=FakePoster(), endpoint="https://intelligence.example/route")
     proc = RequestProcessor(request_book=book, policy_book=FakePolicyBook(list(policies)), executor=ex,
                             router=router, cursor_store=InMemoryCursorStore(), state=state, signer="5Custodian",
@@ -208,3 +208,41 @@ def test_an_allow_rule_is_never_what_approves_it(tool):
     forged = {"kind": "request_keys", "effect": "allow", "status": "active", "principal": ASHA, "uuid": "r1"}
     proc, book, _, _ = _loop([_request()], policies=[forged])
     assert proc.run_cycle().routed == 1 and book._by_uuid["req-k"]["status"] == "pending"
+
+
+# ---- a namespace's own book -------------------------------------------------------------------------------------------
+
+NAMED = {"status": "delivered", "reason": "bk-1: delivered", "books": [
+    {"book_uuid": BOOK, "outcome": "delivered", "namespace": {"path": "/berlin/vault/lab", "channel": 13}}]}
+
+
+def test_the_requester_alone_is_told_which_namespace_the_key_is_of(tool):
+    tool(NAMED)
+    sent = []
+    proc, book, state, _ = _loop([_request()], response=lambda leaf: sent.append(leaf) or True)
+    assert proc.run_cycle().auto_delivered == 1
+    assert "namespace: /berlin/vault/lab\nnamespace_channel: 13" in sent[0]["response"] and sent[0]["requester"] == ASHA
+    assert "/berlin/vault" not in str(book._by_uuid["req-k"])            # everybody on the request book reads that
+
+
+@pytest.mark.parametrize("how", ["not delivered", "raises", "unwired"])
+def test_a_name_that_does_not_arrive_undoes_nothing(tool, how):
+    tool(NAMED)
+
+    def response(leaf):
+        if how == "raises":
+            raise ConnectionError("rpc")
+        return False
+    proc, book, _, _ = _loop([_request()], response=None if how == "unwired" else response)
+    assert proc.run_cycle().auto_delivered == 1 and book._by_uuid["req-k"]["status"] == "done"
+    assert "/berlin/vault" not in str(book._by_uuid["req-k"])
+
+
+def test_the_loop_never_says_yes_to_an_index_page(tool):
+    t = tool({"status": "routed", "reason": "bk-1: deferred (it once held an index page; a person decides)",
+              "books": [{"book_uuid": BOOK, "outcome": "deferred", "code": "holds_index_page"}]})
+    sent = []
+    proc, book, _, _ = _loop([_request()], response=lambda leaf: sent.append(leaf) or True)
+    assert proc.run_cycle().routed == 1 and "index_page_ok" not in t.calls[0][1] and sent == []
+    leaf = book._by_uuid["req-k"]
+    assert leaf["status"] == "pending" and "index page" in leaf["result"]["request_keys"]["reason"]

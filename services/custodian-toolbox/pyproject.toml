@@ -11,7 +11,7 @@ dependencies = []
 # importable by path rather than installed, but their third-party deps still have to be in the venv, so the
 # test extra has to carry them (exactly as services/physical and services/bootstrap already do). Omitting
 # them is not a degraded run, it is a COLLECTION failure: 70 of 157 tests never got to execute.
-test = ["pytest>=8", "pytest-xdist>=3.5", "jsonschema>=4.0", "blake3>=0.4", "cryptography>=42", "mnem-core==0.25.0"]  # B10: content re-exports it; from services/_wheels (PIP_FIND_LINKS)
+test = ["pytest>=8", "pytest-xdist>=3.5", "jsonschema>=4.0", "blake3>=0.4", "cryptography>=42", "mnem-core==0.26.0"]  # B10: content re-exports it; from services/_wheels (PIP_FIND_LINKS)
 # `live` = the real-chain runtime the tools bind to when a caller injects a live ctx (a CloudChain +
 # an sr25519 signer + a bootstrap Stack). Tool bodies import these lazily; tests run offline with fakes.
 live = ["substrate-interface>=1.7", "cryptography>=42", "blake3>=0.4", "jsonschema>=4.0"]

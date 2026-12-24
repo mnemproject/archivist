@@ -60,6 +60,38 @@ def _find_request_book(stack) -> "tuple[str, int] | None":
     return None
 
 
+def request_book_for(stack, signer, operator, request_book=None, request_channel=None) -> "tuple[str, int]":
+    """Where `operator` files their asks: their OWN request book when their seat in ch1 names one, else the pair given, else
+    the custodian's shared book from the registrations. The inventory must be the ch1 the chain's pointer names. A given
+    pair that is not their own book REFUSES, and so do a list of own books that cannot be read and a successor of somebody
+    who had one: each would send them to the shared one."""
+    from physical.request_books import own_request_books
+    try:
+        own = next((b for b in own_request_books(stack, stack.inventory.channel_id, signer.ss58_address)
+                    if b["operator_address"] == operator), None)
+        before = next((s["operator_address"] for s in stack.inventory.list_operator_seats(subtree="rotated")
+                       if s.get("rotated_to") == operator and s.get("request_book")), None)
+    except Exception as e:  # noqa: BLE001 — unread is never "they have none"
+        raise SystemExit(f"cannot tell whether {operator} has their own request book ({e}) — run check_request_books, "
+                         "then re-run") from None
+    given = (str(request_book), int(request_channel)) if None not in (request_book, request_channel) else None
+    if own:
+        pair = (own["uuid"], own["channel"])
+        if given and given != pair:
+            raise SystemExit(f"{operator} has their own request book {pair[0]} (channel {pair[1]}), not {given[0]} "
+                             f"(channel {given[1]}) — leave out --request-book and --request-channel")
+        return pair
+    if before:
+        raise SystemExit(f"{operator} took over from {before}, who had their own request book, and has none yet. That one is "
+                         "never passed on, and the shared book would show their asks to others: make them a new one first")
+    derived = given or _find_request_book(stack)
+    if derived is None:
+        raise SystemExit("could not derive the request book from the book registrations (no row whose "
+                         "purpose mentions 'request') — pass --request-book <uuid> --request-channel <n> "
+                         "explicitly (we never guess the correspondence config)")
+    return derived
+
+
 #: What `physical.deployment_config.build_deployment_config` writes when it was given no name: a placeholder,
 #: never an archive's name.
 _UNNAMED_CONFIG = "deployment"
@@ -141,15 +173,7 @@ def project_whoami(stack, signer, operator, *, index_url=None, request_book=None
                          f"set_principal_channel for the custodian first")
     cust_principal_book = book_uuid(stack.mnembook.genesis_hash(), cust_pc)
 
-    if request_book is not None and request_channel is not None:
-        req_book, req_chan = str(request_book), int(request_channel)
-    else:
-        derived = _find_request_book(stack)
-        if derived is None:
-            raise SystemExit("could not derive the request book from the book registrations (no row whose "
-                             "purpose mentions 'request') — pass --request-book <uuid> --request-channel <n> "
-                             "explicitly (we never guess the correspondence config)")
-        req_book, req_chan = derived
+    req_book, req_chan = request_book_for(stack, signer, operator, request_book, request_channel)
 
     cfg = stack.inventory.read_deployment_config()
     if not cfg:

@@ -18,6 +18,9 @@ A service's spec is its `service_config` (1.1.0) in the custodian's inventory bo
          codebook (`--project-uuid --code-book --code-channel --build-context --build-dockerfile`), else the
          live image pinned to the digest its revision runs.
   diff   the TWO-WAY, key-level difference between the spec and the live service. Exit 0 in sync, 1 not.
+  file   the custodian's own act, for a spec that must change before its next deploy: the same changes as `set`.
+         Without --confirm it shows them with a code and files nothing; with that code it files exactly that,
+         on the spec it was shown over. It deploys nothing: the next approved `deploy_service` applies it.
   set    applies --env / --unset-env / --secret / --unset-secret to the current spec, runs the spec walls,
          prints the key-level change and writes the PROPOSED config JSON (--out, default stdout). It files
          NOTHING: a spec change becomes a governed request (services V2), approved in the console.
@@ -383,6 +386,41 @@ def set_spec(inventory: Any, *, service: str, env: Optional[list] = None, unset_
     return proposed
 
 
+# ---- file ----------------------------------------------------------------------------------------------
+
+def file_spec(inventory: Any, *, signer: Any, service: str, env: Optional[list] = None,
+              unset_env: Optional[list] = None, secret: Optional[list] = None, unset_secret: Optional[list] = None,
+              confirm: Optional[str] = None, committed_at: Optional[str] = None, out: Out = print) -> dict:
+    """Show a spec change and its code, or, given that code, file exactly it. The code covers the spec's anchored
+    version and the whole proposed config, so a spec that moved since, or another change, is refused."""
+    import hashlib
+    from physical.cloudrun_live import diff_spec_configs
+    anchored_base(inventory, out)
+    spec = find_spec(inventory, service)
+    if spec is None:
+        raise SpecError(f"no spec named {service!r} — adopt it first")
+    proposed = propose(spec["config"], env=env, unset_env=unset_env, secret=secret, unset_secret=unset_secret,
+                       public_hex=_public_hex(inventory))
+    changes = diff_spec_configs(spec["config"], proposed)
+    if not changes:
+        raise SpecError(f"nothing to change: the spec for {service!r} already says this")
+    over = inventory.service_config_kuri(spec["uuid"])
+    code = hashlib.sha256(json.dumps([over, proposed], sort_keys=True).encode()).hexdigest()[:16]
+    if confirm is not None and confirm != code:
+        raise SpecError("the spec or the change is not the one that code was shown for: look at it again")
+    out(f"{service}: {'filing' if confirm else 'would file'} {len(changes)} change(s) on spec {spec['uuid']} ({over})")
+    for line in changes:
+        out(f"  {line}")
+    if confirm is None:
+        out(f"  NOTHING FILED. To file exactly this: --confirm {code}")
+        return {"code": code, "filed": None}
+    filed = _file_anchored(inventory, "spec", lambda: inventory.file_service_config(
+        {**spec, "config": proposed}, signer=signer, committed_at=committed_at or _now()), out)
+    kuri = (filed or (inventory.service_config_kuri(spec["uuid"]),))[0]
+    out(f"  filed spec: {kuri} — anchored at root {inventory.root_kuri}; nothing deployed")
+    return {"code": code, "filed": kuri}
+
+
 # ---- CLI -----------------------------------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
@@ -410,12 +448,15 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("set", help="PROPOSE a spec change (files nothing: a spec change is a governed request, V2)",
                        description="Apply changes to the current spec and write the PROPOSED config. Files "
                                    "NOTHING — a spec change becomes a governed request (services V2).")
-    s.add_argument("--service", required=True)
-    s.add_argument("--env", action="append", default=[], metavar="K=V", help="set a plain (non-secret) env var")
-    s.add_argument("--unset-env", action="append", default=[], metavar="K")
-    s.add_argument("--secret", action="append", default=[], metavar="K=SECRETNAME[:VERSION]",
-                   help="bind env K to a Secret Manager secret by NAME")
-    s.add_argument("--unset-secret", action="append", default=[], metavar="K")
+    f = sub.add_parser("file", help="show a spec change with a code; with --confirm CODE, file it (deploys nothing)")
+    f.add_argument("--confirm", default=None, metavar="CODE", help="the code the same command showed")
+    for s_ in (s, f):
+        s_.add_argument("--service", required=True)
+        s_.add_argument("--env", action="append", default=[], metavar="K=V", help="set a plain (non-secret) env var")
+        s_.add_argument("--unset-env", action="append", default=[], metavar="K")
+        s_.add_argument("--secret", action="append", default=[], metavar="K=SECRETNAME[:VERSION]",
+                       help="bind env K to a Secret Manager secret by NAME")
+        s_.add_argument("--unset-secret", action="append", default=[], metavar="K")
     s.add_argument("--out", default=None, metavar="FILE", help="write the proposal here (default stdout)")
     return ap
 
@@ -433,6 +474,10 @@ def run(args: argparse.Namespace, *, inventory: Any, signer: Any, runner: Runner
         if args.cmd == "diff":
             return diff(inventory, runner=runner, service=args.service, project=args.project,
                         region=args.region, out=out)
+        if args.cmd == "file":
+            file_spec(inventory, signer=signer, service=args.service, env=args.env, unset_env=args.unset_env,
+                      secret=args.secret, unset_secret=args.unset_secret, confirm=args.confirm, out=out)
+            return 0
         set_spec(inventory, service=args.service, env=args.env, unset_env=args.unset_env, secret=args.secret,
                  unset_secret=args.unset_secret, out_file=args.out, out=out)
         return 0

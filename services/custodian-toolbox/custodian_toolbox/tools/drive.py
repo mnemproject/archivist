@@ -117,12 +117,28 @@ def _hand_addresses(ctx: Any) -> list:
     return out
 
 
+def _own_request_channels(ctx: Any, mb: Any) -> set:
+    """The channels of the operators' own request books, from the custodian's ch1. Refuses when they cannot be read."""
+    from physical.request_books import own_request_books
+
+    from .reads import _estate_coords
+    raw = getattr(ctx.stack, "raw", ctx.stack)
+    try:
+        return {b["channel"] for b in own_request_books(
+            raw, _estate_coords(ctx)[1], getattr(ctx.signer, "ss58_address", None))}
+    except Exception as exc:  # noqa: BLE001
+        raise _Refused(f"could not read which books are operators' own request books ({type(exc).__name__}: {exc}) — "
+                       f"refusing rather than risk one")
+
+
 def _forbidden_book(ctx: Any, mb: Any, cid: int, book_uuid: str, *, request_channel: int, drive_seat: str,
                     configurator: Optional[str]) -> None:
     """Raise when `cid` is a book the drive tools never touch. EVERY read fails closed."""
     if cid == request_channel:
         raise _Refused("that is the tenant's request book — every operator's correspondence; the drive tools never "
                        "touch it")
+    if cid in _own_request_channels(ctx, mb):
+        raise _Refused("that is an operator's own request book — their correspondence; the drive tools never touch it")
     try:
         from .reads import _estate_coords
         ledger_uuid, ledger_channel = _estate_coords(ctx)

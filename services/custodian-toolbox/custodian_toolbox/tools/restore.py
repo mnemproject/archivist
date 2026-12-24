@@ -55,7 +55,7 @@ from typing import Any, Callable, Optional
 
 from ..registry import tool
 from ..seat_record import HOLD_REASONS, NoSeatRegistry, read_seat_on_record, seat_verdict
-from .onboarding import _live_sr25519_verify, refuse_escrow_home, seal_book_key_entry
+from .onboarding import _live_sr25519_verify, escrow_homes, refuse_escrow_home, seal_book_key_entry
 
 #: outcome → the fixed reason the operator sees on a refusal
 REFUSALS = {
@@ -98,10 +98,21 @@ def _client(chain: Any) -> Any:
     return getattr(chain, "client", None) or chain
 
 
-def _label(book_uuid: str, channel: int, principal_channel: int, deployment: dict) -> str:
+def _own_request_channel(stack: Any, address: str, deployment: dict) -> Optional[int]:
+    """The channel of `address`'s own request book, or None when they have none or the list cannot be read: it only names
+    the book in the answer, so it never holds a restore up."""
+    from physical.request_books import own_request_books  # noqa: PLC0415
+    try:
+        return next((b["channel"] for b in own_request_books(_raw(stack), deployment.get("custodian_principal_channel"))
+                     if b["operator_address"] == address), None)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _label(book_uuid: str, channel: int, principal_channel: int, deployment: dict, own_channel: Optional[int] = None) -> str:
     if channel == principal_channel:
         return "principal book"
-    if book_uuid == deployment.get("custodian_request_book"):
+    if book_uuid == deployment.get("custodian_request_book") or channel == own_channel:
         return "request book (mailbox up)"
     return f"book on channel {channel}"
 
@@ -234,6 +245,8 @@ def restore_keyring(*, chain: Any, stack: Any, request: dict, deployment: dict,
     books: list = []
     not_held: list = []
     sealed_channels: list = []
+    own_channel = _own_request_channel(stack, address, deployment)
+    escrow_homes(stack)          # raises when the home cannot be told: to retry, never "the custodian holds none"
     for ch in channels:
         uuid = _book_uuid(genesis, ch)
         try:
@@ -248,7 +261,7 @@ def restore_keyring(*, chain: Any, stack: Any, request: dict, deployment: dict,
         # 6 · sealed to the enc key on record, bound to its own book
         # sealed by the verified principal on record (N3b): v2 to a PQ-native identity, never v1
         keyring.append(seal_book_key_entry(uuid, ch, enc_key, bytes(key), recipient=verdict.get("principal"),
-                                           book_label=_label(uuid, ch, principal_channel, deployment)))
+                                           book_label=_label(uuid, ch, principal_channel, deployment, own_channel)))
         books.append(uuid)
         sealed_channels.append(ch)
     if not keyring:

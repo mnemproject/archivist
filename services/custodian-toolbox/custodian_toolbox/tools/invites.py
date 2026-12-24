@@ -56,12 +56,15 @@ from typing import Any, Optional
 
 from ..registry import tool
 from . import seat_records as sr
-from .onboarding import (ConcurrentChange, _anchored_root, _now_iso, _open_loaded, _pinned_anchor, anchor_failure,
+from .onboarding import (ConcurrentChange, _now_iso, _open_loaded, _open_settled, _pinned_anchor, anchor_failure,
                          refuse_escrow_home, seal_book_key_entry)
 
 #: The note prefix that says the invite could not be READ (a fault, not a decision): the seat records a
 #: follow-up for it rather than seating quietly without the grants.
 UNREADABLE = "the invite could not be read"
+#: How `confirm_invite_at_seat`'s note starts when the directory bars the joiner themselves (not the invite).
+BARRED = "the directory bars this joiner"
+DIRECTORY_UNREAD = "the directory could not be read"       # a fault, not a word against the joiner
 
 #: What the JOINER sees about a grant that did not land (Packet 2, the room). The detail — chain text, a
 #: configurator address — stays in the custodian's audit and the invite record (`grant_book`'s rule: a varying
@@ -182,14 +185,20 @@ def book_refusal(stack: Any, deployment: dict, book_uuid: str, channel: int) -> 
         return f"could not check book {book_uuid}'s channel ({type(exc).__name__})"
     try:
         refuse_escrow_home(stack, book_uuid, where="invite")
-    except ValueError:
-        return f"book {book_uuid} is the custodian's own principal book (the keyring escrow home)"
+    except ValueError as exc:
+        return f"book {book_uuid} is never handed out ({exc})"
     own = {deployment.get("custodian_principal_book"): "the custodian's ch1 ledger",
            deployment.get("custodian_request_book"): "the custodian's request book"}
     d = deployment.get("directory_databook")
     if isinstance(d, dict) and d.get("uuid"):
         own[str(d["uuid"])] = "the directory book"
     own.pop(None, None)
+    try:
+        from physical.request_books import own_request_books  # noqa: PLC0415
+        theirs = own_request_books(_raw(stack), deployment.get("custodian_principal_channel"))
+    except Exception as exc:  # noqa: BLE001
+        return f"could not read which books are operators' own request books ({type(exc).__name__}); refusing"
+    own.update({b["uuid"]: "an operator's own request book" for b in theirs})
     if book_uuid in own:
         return f"book {book_uuid} is {own[book_uuid]}; its key is never handed out through an invite"
     snapshot = getattr(mb, "principal_channels_snapshot", None)
@@ -211,7 +220,7 @@ def _founding_paths() -> tuple:
 
 
 def _protected_channels(raw: Any, deployment: dict) -> set:
-    """The channels of the books an invite never hands out: the ch1 ledger, the request book, the directory (unless
+    """The channels of the books an invite never hands out: the ch1 ledger, the request books (shared and own), the directory (unless
     the deployment says `directory_model: "none"` and names none), the keyring escrow home, and every principal
     book. Raises naming what is missing: a deployment key that is absent or not a real channel is a refusal, never
     a book quietly left out of the walk."""
@@ -229,12 +238,18 @@ def _protected_channels(raw: Any, deployment: dict) -> set:
         if isinstance(value, bool) or ch <= 0:
             raise ValueError(f"the deployment names no {name}, so that book's channel cannot be checked")
         out.add(ch)
+    from physical.request_books import own_request_books  # noqa: PLC0415
+    out |= {b["channel"] for b in own_request_books(raw, deployment.get("custodian_principal_channel"))}
     # the ESCROW HOME, explicitly (its key opens every escrowed key): the escrow custodian's principal channel
     escrow = getattr(raw, "escrow", None)
     if escrow:
         home = raw.mnembook.principal_channel_of(escrow.custodian)
         if home:
             out.add(int(home))
+    pinned = getattr(raw, "pinned_escrow_home", None)
+    successor = pinned() if callable(pinned) else None              # PQ4: the home the escrow moved to
+    if successor:
+        out.add(int(raw.mnembook.channel_for_book(successor)))
     snapshot = getattr(raw.mnembook, "principal_channels_snapshot", None)
     if snapshot is None:
         raise RuntimeError("this hand cannot list principal books")
@@ -399,26 +414,27 @@ def _check_namespaces(ctx: Any, stack: Any, deployment: dict, namespaces: list, 
     return out, None
 
 
-def _open_people(stack: Any, deployment: dict) -> Any:
-    """The deployment's IDENTITY directory, for reads (no signer). Raises naming why there is none."""
+def _open_people(stack: Any, deployment: dict, *, db: Any = None) -> Any:
+    """The deployment's IDENTITY directory, for reads (no signer), over `db` when the caller has the directory book open.
+    Raises naming why there is none."""
     from content import directory_identity as di  # noqa: PLC0415
 
     directory, model = sr.directory_model(deployment)
     if model != "identity":
         raise ValueError("attach_handle needs the archive's identity directory (directory_model \"identity\")")
-    db = _open_loaded(stack, directory["uuid"], int(directory["channel"]))
+    db = _open_loaded(stack, directory["uuid"], int(directory["channel"])) if db is None else db
     return di.IdentityDirectory(di.databook_transport(db, signer=None), key=db.key,
                                 genesis=deployment["genesis"], deployment=deployment["deployment_name"])
 
 
-def _check_machine_of(stack: Any, deployment: dict, handle: Optional[str]) -> Optional[str]:
+def _check_machine_of(stack: Any, deployment: dict, handle: Optional[str], *, db: Any = None) -> Optional[str]:
     """None when a machine invite may add a machine to the person `handle` names (or names none), else the refusal:
     the directory must know them, and they must be active. Whether a machine of theirs confirms the joiner is the
     seat's check (`machine_confirm`), made when someone arrives."""
     if not handle:
         return None
     try:
-        identity = _open_people(stack, deployment).identity(handle)
+        identity = _open_people(stack, deployment, db=db).identity(handle)
     except Exception as exc:  # noqa: BLE001 — cannot check → refuse (fail closed)
         return str(exc) if isinstance(exc, ValueError) else \
             f"the directory could not be read to check machine_of ({type(exc).__name__})"
@@ -435,12 +451,13 @@ def _check_machine_of(stack: Any, deployment: dict, handle: Optional[str]) -> Op
         from .machines import read_directory  # noqa: PLC0415
         addresses = [a["address"] for a in identity.get("addresses") or () if isinstance(a, dict)
                      and a.get("status") == "active" and isinstance(a.get("address"), str)]
-        if not machine_seat.interactive_addresses(read_directory(stack, deployment, addresses), handle):
+        if not machine_seat.interactive_addresses(read_directory(stack, deployment, addresses, db=db), handle):
             if not addresses:
                 return (f"the person {handle} has no active address; a machine of theirs cannot be admitted. Use a "
                         f"new-person or recovery invite for them (attach_handle) instead")
-            return (f"the person {handle} has no interactive machine to admit a new one: tick one of their machines as a "
-                    f"workstation first (a headless or unticked machine cannot admit)")
+            return (f"the person {handle} has no interactive machine to admit a new one: open one of their machines in "
+                    f"the console (Machines) and choose \"Mark as a workstation\" first, if a person sits at it (a "
+                    f"headless or unticked machine cannot admit)")
     except Exception as exc:  # noqa: BLE001 — cannot check → refuse (fail closed)
         return f"the directory could not be read to check the person's machines ({type(exc).__name__})"
     return None
@@ -474,6 +491,7 @@ def machine_of_refusal(stack: Any, deployment: dict, invite: dict, joiner: str, 
     cancelled = pending_cancel_refusal(
         stack, invite, request_book=deployment.get("custodian_request_book"),
         request_channel=deployment.get("custodian_request_channel"),
+        ch1_channel=deployment.get("custodian_principal_channel"),
         person_addresses=[a["address"] for a in (identity or {}).get("addresses") or ()
                           if isinstance(a, dict) and a.get("status") == "active"])
     if cancelled:
@@ -482,14 +500,14 @@ def machine_of_refusal(stack: Any, deployment: dict, invite: dict, joiner: str, 
                                 verify=verify)
 
 
-def _check_attach(stack: Any, deployment: dict, handle: Optional[str]) -> Optional[str]:
+def _check_attach(stack: Any, deployment: dict, handle: Optional[str], *, db: Any = None) -> Optional[str]:
     """None when the invite may bind its joiner to the person `handle` names (or names none), else the refusal."""
     if not handle:
         return None
     from content import invites as iv  # noqa: PLC0415
 
     try:
-        people = _open_people(stack, deployment)
+        people = _open_people(stack, deployment, db=db)
         identity = people.identity(handle)
     except Exception as exc:  # noqa: BLE001 — cannot check → refuse (fail closed)
         return str(exc) if isinstance(exc, ValueError) else \
@@ -550,13 +568,20 @@ def create_invite(ctx: Any, *, deployment: dict, invite_id: str, invited_by: str
                                               inventory_channel=inventory_channel)
         if not refusal:
             doc["grants"]["namespaces"] = resolved
-    if not refusal:
-        refusal = (_check_attach(stack, deployment, doc.get("attach_handle"))
-                   or _check_machine_of(stack, deployment, doc.get("machine_of")))
     if refusal:
         return _routed(refusal + "; nothing was filed")
-    db = _open_loaded(stack, d_book, d_ch)
-    root = _anchored_root(db)
+    try:
+        db, root = _open_settled(stack, d_book, d_ch)
+    except ConcurrentChange:
+        return _routed("the directory kept changing while this was being filed; nothing was filed; try again")
+    except Exception as exc:  # noqa: BLE001 — cannot check the person → refuse (fail closed)
+        return _routed(f"the directory could not be read ({type(exc).__name__}); nothing was filed")
+    # the PERSON is checked on the very read the invite is saved on: a revocation before it is seen here, and one after
+    # it makes the pinned save fail
+    refusal = (_check_attach(stack, deployment, doc.get("attach_handle"), db=db)
+               or _check_machine_of(stack, deployment, doc.get("machine_of"), db=db))
+    if refusal:
+        return _routed(refusal + "; nothing was filed")
     existing = _load_invite(db, invite_id)
     if existing is not None and existing.get("state") != "open":
         return _routed(f"invite {invite_id} is already {existing['state']}; mint a new link; nothing was filed")
@@ -566,7 +591,10 @@ def create_invite(ctx: Any, *, deployment: dict, invite_id: str, invited_by: str
         return {"tool": "create_invite", "status": "planned", "path": iv.invite_path(invite_id),
                 "replaced": existing is not None, "invite": iv.public_view(doc, now),
                 "joiner_preview": iv.joiner_preview(doc, now)}
-    path = _file_invite(db, doc, signer=ctx.signer, now=now, root=root)
+    try:
+        path = _file_invite(db, doc, signer=ctx.signer, now=now, root=root)
+    except ConcurrentChange:
+        return _routed("the directory kept changing while this was being filed; nothing was filed; try again")
     return {"tool": "create_invite", "status": "done", "path": path, "replaced": existing is not None,
             "invite": iv.public_view(doc, now), "joiner_preview": iv.joiner_preview(doc, now)}
 
@@ -629,17 +657,18 @@ def revoke_invite(ctx: Any, *, deployment: dict, invite_id: str, revoked_by: str
     now = now or _now_iso()
     try:
         d_book, d_ch = _directory_coords(deployment)
-        db = _open_loaded(ctx.stack, d_book, d_ch)
-        root = _anchored_root(db)
+        db, root = _open_settled(ctx.stack, d_book, d_ch)
         doc = _load_invite(db, invite_id)
         if doc is None:
             return _routed(f"no invite {invite_id} in the directory")
         if doc.get("state") == "revoked":
             return {"tool": "revoke_invite", "status": "done", "already": True, "invite": iv.public_view(doc, now)}
         doc = iv.mark_revoked(doc, by=revoked_by, now=now)
+        _file_invite(db, doc, signer=ctx.signer, now=now, root=root)
+    except ConcurrentChange:
+        return _routed("the directory kept changing while this was being filed; the invite was NOT revoked; try again")
     except ValueError as exc:
         return _routed(str(exc))
-    _file_invite(db, doc, signer=ctx.signer, now=now, root=root)
     return {"tool": "revoke_invite", "status": "done", "invite": iv.public_view(doc, now)}
 
 
@@ -691,20 +720,60 @@ def read_invite_for(stack: Any, params: dict, *, now: str, joiner: Optional[str]
     return doc, None
 
 
+def joiner_refused_now(stack: Any, deployment: dict, joiner: str, *, db: Any = None,
+                       binds_to: Optional[str] = None) -> Optional[str]:
+    """Why `joiner` may be given nothing right now, or None. Read from the identity directory (`db` when the caller has it
+    open) at step 6e, minutes after the seat was planned: an address it lists as anything but `pending` or `active`
+    (revoked, rotated), or whose person is not active, is refused, and so is one whose record names nobody (damaged: it may
+    be a revoked one). One it does not list is NOT refused here: the directory step may only have been deferred
+    (a book that moved, an RPC fault), and on mnem.com a seat cannot be run again to pick the grants up. When that step
+    was adding the address to a person already here (`binds_to`), it is THEIR status that counts. A directory that cannot
+    be read refuses. Never raises."""
+    from content import directory_identity as di  # noqa: PLC0415
+
+    try:
+        if db is None:
+            db = _open_loaded(stack, *_directory_coords(deployment))
+        people = _open_people(stack, deployment, db=db)
+        who = people.resolve(joiner)
+        if who is None and db.has_path(di.address_path(joiner)):
+            return "the directory's record of this address cannot be read"
+        person = who["identity"] if who else people.identity(binds_to) if binds_to else None
+    except Exception as exc:  # noqa: BLE001
+        return f"{DIRECTORY_UNREAD} to check this address is not revoked ({type(exc).__name__})"
+    if who is None and binds_to is None:
+        return None
+    if who is not None and who["status"] not in ("pending", "active"):
+        return f"this address is {who['status']} in the directory"
+    if person is None:
+        return f"the person {binds_to} this address was being added to is not in the directory"
+    status = person.get("status", "active")
+    return None if status == "active" else (f"the person this address {'belongs' if who else 'was being added'} to is "
+                                            f"{status} in the directory")
+
+
 def confirm_invite_at_seat(stack: Any, *, deployment: dict, invite_id: str, joiner: str, approved: list,
                            now: str, approved_attach: Optional[str] = None,
-                           approved_machine_of: Optional[str] = None) -> tuple:
+                           approved_machine_of: Optional[str] = None, binds_to: Optional[str] = None) -> tuple:
     """`(fresh invite | None, note | None)` read again at step 6e, minutes after the seat began: still
     usable for this joiner, and still granting EXACTLY what the custodian approved (`approved` = the preview's
     `grants_summary`, `approved_attach` = the person it bound). A revoke, an edit, an expiry, or another
-    arrival's seat in between → None with the reason, and nothing is granted. Never raises."""
+    arrival's seat in between → None with the reason, and nothing is granted. So does a joiner whose address or person
+    was revoked meanwhile (`joiner_refused_now`, from the same read), whatever the invite names. `binds_to`: the person
+    the directory step was adding this address to, when that did not land. Never raises."""
     from content import invites as iv  # noqa: PLC0415
 
     try:
         d_book, d_ch = _directory_coords(deployment)
-        doc = _load_invite(_open_loaded(stack, d_book, d_ch), invite_id)
+        db = _open_loaded(stack, d_book, d_ch)
+        doc = _load_invite(db, invite_id)
+        barred = (joiner_refused_now(stack, deployment, joiner, db=db, binds_to=binds_to)
+                  if sr.directory_model(deployment)[1] == "identity" else None)
     except Exception as exc:  # noqa: BLE001
         return None, f"{UNREADABLE} again at seat time ({type(exc).__name__}); nothing was granted"
+    if barred:
+        said = barred if barred.startswith(DIRECTORY_UNREAD) else f"{BARRED}: {barred}"
+        return None, f"{said}; nothing was granted"
     if doc is None:
         return None, f"invite {invite_id} is gone from the directory; nothing was granted"
     why = _usable(doc, joiner=joiner, now=now)
@@ -999,6 +1068,14 @@ def apply_invite_grants(ctx: Any, *, invite: dict, joiner: str, custodian: str, 
             # (not written on the row: `applied` rows are the invite record's and Packet 2's own shape)
             catch_up_services(ctx, joiner, channel=channel)
         applied.append(row)
+    # a book given back is owed no cleanup command any more (a namespace's seat says so through `close_on_reseat`)
+    back = [int(r["channel"]) for r in applied if r["kind"] == "book" and r["outcome"] != "failed"]
+    back += [int(b["channel"]) for r in applied if r["kind"] == "project" for b in r.get("books") or ()]
+    if back and dep.get("directory_databook"):
+        from .key_cleanup import forget_regranted  # noqa: PLC0415
+        why = forget_regranted(ctx, address=joiner, channels=back, deployment=dep, now=now)
+        if why:
+            print(f"[invite_grants] {why}", file=sys.stderr, flush=True)
     return {"applied": applied, "keyring": keyring}
 
 
@@ -1064,8 +1141,7 @@ def mark_invite_used(stack: Any, *, deployment: dict, invite: dict, joiner: str,
     for attempt in (1, 2):
         try:
             d_book, d_ch = _directory_coords(deployment)
-            db = _open_loaded(stack, d_book, d_ch)
-            root = _anchored_root(db)
+            db, root = _open_settled(stack, d_book, d_ch)
             fresh = _load_invite(db, invite_id)
             if fresh is None:
                 return {"step": "invite_used", "skipped": True, "deferred": True,
@@ -1098,6 +1174,6 @@ def mark_invite_used(stack: Any, *, deployment: dict, invite: dict, joiner: str,
 
 __all__ = ["create_invite", "list_invites", "revoke_invite", "invite_preview", "read_invite_for", "confirm_invite_at_seat",
            "machine_of_refusal",
-           "apply_invite_grants", "for_the_joiner", "mark_invite_used", "book_refusal", "namespace_refusal",
+           "apply_invite_grants", "joiner_refused_now", "for_the_joiner", "mark_invite_used", "book_refusal", "namespace_refusal",
            "agent_refusal", "seat_only",
            "UNREADABLE"]

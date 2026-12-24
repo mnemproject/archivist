@@ -44,7 +44,7 @@ from typing import Any, Optional
 
 from ..registry import tool
 from .identity_admin import _raw
-from .onboarding import AnchorRaised, ConcurrentChange, _anchored_root, _now_iso, _open_loaded, _pinned_anchor
+from .onboarding import AnchorRaised, ConcurrentChange, _now_iso, _open_loaded, _open_settled, _pinned_anchor
 from .seat_records import digest_of
 
 #: an address entry's path: four single-character shards of the address, then the address (`address_path`)
@@ -467,8 +467,8 @@ def rename(ctx: Any, *, directory: dict, deployment: dict, apply: bool = False, 
     stamp = now or _now_iso()
     signer = getattr(ctx, "signer", None)
     raw = _raw(ctx)
-    db = _open_loaded(raw, str(directory["uuid"]), int(directory["channel"]))
-    root = _anchored_root(db)                           # the ONE base the anchor is pinned to
+    db, root = _open_settled(raw, str(directory["uuid"]), int(directory["channel"]))
+    # `root` is the ONE base the anchor is pinned to
     planned = _plan(db, signer=signer, deployment=deployment, stamp=stamp)
     report, digest = planned["report"], _plan_digest(planned["report"])
     if not apply:

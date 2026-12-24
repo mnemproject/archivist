@@ -30,9 +30,11 @@ class RouteResult:
     reason: str
 
 
-def request_summary(request: dict, *, reason: str) -> dict:
-    """The public metadata the intelligence service needs to pick up a routed request. No secrets."""
+def request_summary(request: dict, *, reason: str, request_book: Optional[str] = None) -> dict:
+    """The public metadata the intelligence service needs to pick up a routed request. No secrets. `request_book` is the
+    one it was filed in when that is an operator's own; absent, it is the shared one."""
     return {
+        **({"request_book": request_book} if request_book else {}),
         "uuid": request.get("uuid"),
         "kind": request.get("kind"),
         "target": request.get("target"),
@@ -52,8 +54,9 @@ class IntelligenceRouter:
         self._http = http
         self._endpoint = endpoint
 
-    def route(self, request: dict, *, reason: str, at: str) -> RouteResult:
-        summary = request_summary(request, reason=reason)
+    def route(self, request: dict, *, reason: str, at: str,
+              request_book: Optional[str] = None) -> RouteResult:
+        summary = request_summary(request, reason=reason, request_book=request_book)
         entry = dict(summary)
         entry["routed_at"] = at
         result: RouteResult

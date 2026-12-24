@@ -57,6 +57,9 @@ class ToolContext:
     # newly seated actant up through the first. Absent (None) ⇒ nothing is delivered and the act still happens.
     service_copies: Any = None
     deliver_deployment: Any = None
+    # THE CONCIERGE'S DOOR (`tools.concierge_chores.ConciergeDoor`): its address and the chores bearer, resolved by the
+    # caller. None ⇒ the two chores tools answer that this hand is not connected to one.
+    concierge: Any = None
 
     def signer_for(self, address: Any) -> Any:
         """The keypair this hand holds for `address`, or None. `signer` and `sudo_signer` count without

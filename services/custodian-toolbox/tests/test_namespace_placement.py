@@ -48,6 +48,12 @@ class Chain:
     def is_sealed(self, ch):
         return ch in self.sealed
 
+    def namespace_ancestors(self, ch, limit=8):
+        out, cur = [], self.parent.get(ch)
+        while cur is not None and len(out) < limit:
+            out, cur = out + [cur], self.parent.get(cur)
+        return out
+
     def channel_configurator(self, ch):
         return CUST
 
@@ -101,6 +107,13 @@ class Ledger:
 
     def list_namespace_registrations(self, *_, include_retired=False, **__):
         return [n for n in self.namespaces if include_retired or n.get("status", "active") == "active"]
+
+    def file_temporary_seats(self, recs, **_):
+        self.seat_notes = {**getattr(self, "seat_notes", {}), **{r["uuid"]: dict(r) for r in recs}}
+
+    def list_temporary_seats(self, channel_id):
+        return [r for r in getattr(self, "seat_notes", {}).values()
+                if r["status"] == "open" and r["channel_id"] == channel_id]
 
     def file_book_registration(self, reg, **_):
         # appended, as the real ledger keeps each project's copy (its dedupe answers "active wins")
@@ -179,8 +192,11 @@ class Stack:
     def mint_book_key(self, bk):
         self.calls.append(("mint_book_key", bk))
 
-    def save(self, path):
+    def save(self, path, *, merge=False):
         self.calls.append(("keyring.save", path))
+
+    def has(self, bk):  # noqa: ARG002
+        return False
 
     def grant_on_book(self, cid, addr, *, tier, content_signer, sudo_signer, addr_signer):
         self.calls.append(("grant_on_book", cid, addr))
@@ -652,19 +668,330 @@ def test_an_already_held_seat_is_said_in_the_audit_as_not_ours():
     assert any(a["step"] == "custodian_already_seated" for a in out["audit"])
 
 
-def test_a_sealed_namespace_is_refused_with_nothing_seated():
-    ctx, stack, chain = _strict_ctx()
+@pytest.fixture(autouse=True)
+def _no_waiting(monkeypatch):
+    monkeypatch.setattr(governance, "_SEAT_RECHECK_S", (0.0, 0.0))
+
+
+def _sealed_ctx(*, asked_by=CUST, **kw):              # both consoles' "new namespace" act files the custodian
+    ctx, stack, chain = _strict_ctx(**kw)
     chain.sealed = {NS_CH}
-    with pytest.raises(RuntimeError) as e:
-        _book(ctx)
-    assert "sealed" in str(e.value)
+    stack.inventory.namespaces = [{**n, "origin_requester": asked_by} for n in stack.inventory.namespaces]
+    return ctx, stack, chain
+
+
+def _made(stack):
+    return [c for c in stack.calls if c[0] == "create_book_under"]
+
+
+def test_a_sealed_namespace_is_refused_before_any_book_is_made():
+    ctx, stack, chain = _sealed_ctx()
+    out = _book(ctx)
+    assert out["status"] == "routed" and "sealed" in out["reason"] and "no book was made" in out["reason"]
+    assert _made(stack) == [] and stack.inventory.registrations == [] and chain.writes == []
     assert _seat_calls(stack) == [] and chain.writers[NS_CH] == {ALICE}
+
+
+def test_a_persons_approval_seats_the_custodian_on_a_sealed_namespace_for_the_write_only():
+    ctx, stack, chain = _sealed_ctx()
+    out = _book(ctx, sealed_namespace_ok=True)
+    assert out["namespace_channel"] == NS_CH and stack.ns_books["bk-ns"].records
+    assert _seat_calls(stack) == [("add_actant", NS_CH, CUST), ("remove_actant", NS_CH, CUST)]
+    assert chain.writers[NS_CH] == {ALICE} and chain.sealed == {NS_CH}
+    seat = next(a for a in out["audit"] if a["step"] == "seat_custodian")
+    assert seat["sealed"] is True and seat["temporary"] is True and "approval" in seat["by"]
+    assert any(a["step"] == "unseat_custodian" for a in out["audit"])
+    assert f"sealed namespace ch{NS_CH}" in out["reason"] and "gone again" in out["reason"]     # said to the person
+
+
+class _Killed(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("how", [RuntimeError, _Killed])
+def test_the_seat_on_a_sealed_namespace_comes_off_when_the_write_fails_or_is_interrupted(how):
+    ctx, stack, chain = _sealed_ctx()
+
+    def die(*a, **k):
+        raise how("stopped")
+    stack.open_book("bk-ns", NS_CH).file_record = die
+    with pytest.raises(how):
+        _book(ctx, sealed_namespace_ok=True)
+    assert _seat_calls(stack) == [("add_actant", NS_CH, CUST), ("remove_actant", NS_CH, CUST)]
+    assert chain.writers[NS_CH] == {ALICE}
+
+
+def test_a_seat_that_will_not_come_off_a_sealed_namespace_fails_loudly():
+    ctx, stack, chain = _sealed_ctx()
+    chain.fail_remove = True
+    with pytest.raises(governance.NamespaceSeatLeft) as e:
+        _book(ctx, sealed_namespace_ok=True)
+    assert "STILL seated" in str(e.value)
+    # the seat that stayed is NOT permission: nothing unapproved may write there, this request or another
+    with pytest.raises(RuntimeError, match="human decision"):
+        _book(ctx)
+    other = _book(ctx, request_uuid="req-2")
+    assert other["status"] == "routed" and "human decision" in other["reason"] and len(_made(stack)) == 1
+    # and the next approved run uses it and takes it away
+    chain.fail_remove = False
+    out = _book(ctx, sealed_namespace_ok=True)
+    assert out["status"] in ("in_progress", "delivered") and chain.writers[NS_CH] == {ALICE}
+    assert any(a["step"] == "custodian_seat_left_behind" for a in out["audit"])
+    assert "gone again" in out["reason"]
+
+
+def _note(status="open", address=CUST):
+    from physical.temporary_seat import build_temporary_seat
+    return build_temporary_seat(NS_CH, address, status, at="2026-12-22T00:00:00Z")
+
+
+@pytest.mark.parametrize("asked_by", [ALICE, CUST, None])
+def test_a_seat_left_by_a_run_that_was_killed_is_removed_by_the_next_approved_run(asked_by):
+    ctx, stack, chain = _sealed_ctx(asked_by=asked_by)
+    chain.writers = {NS_CH: {ALICE, CUST}}
+    stack.inventory.file_temporary_seats([_note()])
+    out = _book(ctx, sealed_namespace_ok=True)
+    assert _seat_calls(stack) == [("remove_actant", NS_CH, CUST)] and chain.writers[NS_CH] == {ALICE}
+    assert stack.ns_books["bk-ns"].records and "gone again" in out["reason"]
+    assert stack.inventory.list_temporary_seats(NS_CH) == []
+
+
+@pytest.mark.parametrize("asked_by", [ALICE, CUST, None])
+@pytest.mark.parametrize("note", [None, _note("closed"), _note(address="5OldKey")])
+def test_a_seat_with_no_open_note_of_ours_is_left_and_said(asked_by, note):
+    ctx, stack, chain = _sealed_ctx(asked_by=asked_by)
+    chain.writers = {NS_CH: {ALICE, CUST}}
+    if note:
+        stack.inventory.file_temporary_seats([note])
+    out = _book(ctx, sealed_namespace_ok=True)
+    assert _seat_calls(stack) == [] and chain.writers[NS_CH] == {ALICE, CUST}
+    assert "HOLDS A SEAT" in out["reason"] and "HOLDS A SEAT" in out["sealed_seat"]
+
+
+def test_a_seat_the_custodians_old_key_left_is_reported_and_its_note_kept():
+    ctx, stack, chain = _sealed_ctx()
+    chain.writers = {NS_CH: {ALICE, "5OldKey"}}
+    stack.inventory.file_temporary_seats([_note(address="5OldKey")])
+    out = _book(ctx, sealed_namespace_ok=True)
+    assert "ANOTHER KEY (5OldKey) STILL HOLDS A SEAT" in out["reason"] and "gone again" in out["reason"]
+    assert [n["address"] for n in stack.inventory.list_temporary_seats(NS_CH)] == ["5OldKey"]
+
+
+def test_a_noted_seat_comes_off_even_after_the_namespace_was_unsealed():
+    ctx, stack, chain = _sealed_ctx()
+    chain.sealed.discard(NS_CH)
+    chain.writers = {NS_CH: {ALICE, CUST}}
+    stack.inventory.file_temporary_seats([_note()])
+    assert "gone again" in _book(ctx)["reason"] and chain.writers[NS_CH] == {ALICE}
+
+
+def test_a_note_that_cannot_be_closed_is_said(monkeypatch):
+    ctx, stack, chain = _sealed_ctx()
+    real = stack.inventory.file_temporary_seats
+
+    def only_open(recs, **k):
+        if recs[0]["status"] == "closed":
+            raise RuntimeError("declined")
+        return real(recs, **k)
+    stack.inventory.file_temporary_seats = only_open
+    out = _book(ctx, sealed_namespace_ok=True)
+    assert "could not be closed" in out["sealed_seat"] and chain.writers[NS_CH] == {ALICE}
+
+
+def test_a_namespace_under_a_sealed_one_is_sealed_too(monkeypatch):
+    ctx, stack, chain = _sealed_ctx()
+    chain.sealed = {77}
+    monkeypatch.setattr(chain, "namespace_ancestors", lambda ch, limit=8: [77] if ch == NS_CH else [])
+    out = _book(ctx)
+    assert out["status"] == "routed" and "under sealed namespace ch77" in out["reason"] and _seat_calls(stack) == []
+    assert "gone again" in _book(ctx, sealed_namespace_ok=True)["reason"]
+
+
+def test_the_note_is_open_before_the_seat_is_asked_for_and_a_note_that_cannot_be_filed_seats_nobody(monkeypatch):
+    ctx, stack, chain = _sealed_ctx()
+    real, seen = chain.add_actant, []
+
+    def add(ch, a, *, signer):
+        if ch == NS_CH:
+            seen.append([n["status"] for n in stack.inventory.list_temporary_seats(NS_CH)])
+        return real(ch, a, signer=signer)
+    monkeypatch.setattr(chain, "add_actant", add)
+    _book(ctx, sealed_namespace_ok=True)
+    assert seen == [["open"]] and stack.inventory.list_temporary_seats(NS_CH) == []
+
+    ctx, stack, chain = _sealed_ctx()
+
+    def cannot(recs, **_):
+        raise RuntimeError("the ledger is unreadable")
+    stack.inventory.file_temporary_seats = cannot
+    with pytest.raises(RuntimeError, match="unreadable"):
+        _book(ctx, sealed_namespace_ok=True)
+    assert _seat_calls(stack) == [] and chain.writers[NS_CH] == {ALICE}
+
+
+def test_a_removal_that_failed_because_the_seat_was_already_gone_is_not_a_seat_left(monkeypatch):
+    ctx, stack, chain = _sealed_ctx()
+
+    def beaten(ch, a, *, signer):
+        chain.writers[ch].discard(a)                         # another run took it away first
+        raise RuntimeError("NodeDoesNotExistInChannelActantSet")
+    monkeypatch.setattr(chain, "remove_actant", beaten)
+    out = _book(ctx, sealed_namespace_ok=True)
+    assert out["status"] in ("in_progress", "delivered") and chain.writers[NS_CH] == {ALICE}
+
+
+def test_an_interrupt_while_waiting_for_a_lost_answer_still_says_the_seat_may_land(monkeypatch):
+    ctx, stack, chain = _sealed_ctx()
+    real = chain.add_actant
+
+    def lost(ch, a, *, signer):
+        if ch != NS_CH:
+            return real(ch, a, signer=signer)
+        raise TimeoutError("no answer")
+
+    def stop(_s):
+        raise KeyboardInterrupt()
+    monkeypatch.setattr(chain, "add_actant", lost)
+    monkeypatch.setattr(governance, "_sleep", stop)
+    with pytest.raises(governance.NamespaceSeatLeft, match="may still land"):
+        _book(ctx, sealed_namespace_ok=True)
+    assert len(stack.inventory.list_temporary_seats(NS_CH)) == 1          # the next approved run knows whose it is
+
+
+def _refusals():
+    from custodian_toolbox.signing import SigningError
+    from mnem_core.mnembook.client import ApprovalDenied, ChainError, ExtrinsicNotSent, ExtrinsicSentUnread, SeatRefused
+    return SigningError, ApprovalDenied, ChainError, ExtrinsicNotSent, SeatRefused, ExtrinsicSentUnread
+
+
+def test_only_a_real_refusal_is_an_answer():
+    *refused, unread = _refusals()
+    assert not any(governance._may_still_land(k.__new__(k)) for k in refused) and not governance._may_still_land(None)
+    assert governance._may_still_land(unread.__new__(unread)) and governance._may_still_land(TimeoutError())
+
+
+def test_a_seat_that_lands_after_its_answer_was_lost_is_found_and_removed(monkeypatch):
+    ctx, stack, chain = _sealed_ctx()
+    real, looks = chain.add_actant, []
+
+    def lost(ch, a, *, signer):
+        if ch != NS_CH:
+            return real(ch, a, signer=signer)               # the book's own seat is not the one under test
+        raise TimeoutError("no answer")
+
+    def lands_late(_s):
+        looks.append(1)
+        if len(looks) == 2:
+            real(NS_CH, CUST, signer=SIGNER)
+    monkeypatch.setattr(chain, "add_actant", lost)
+    monkeypatch.setattr(governance, "_sleep", lands_late)
+    with pytest.raises(RuntimeError) as e:
+        _book(ctx, sealed_namespace_ok=True)
+    assert not isinstance(e.value, governance.NamespaceSeatLeft) and chain.writers[NS_CH] == {ALICE}
+
+
+def test_a_seat_whose_answer_was_lost_and_never_showed_is_never_called_safe(monkeypatch):
+    ctx, stack, chain = _sealed_ctx()
+    real = chain.add_actant
+
+    def lost(ch, a, *, signer):
+        if ch != NS_CH:
+            return real(ch, a, signer=signer)
+        raise TimeoutError("no answer")
+    monkeypatch.setattr(chain, "add_actant", lost)
+    with pytest.raises(governance.NamespaceSeatLeft, match="may still land"):
+        _book(ctx, sealed_namespace_ok=True)
+
+
+def test_a_seat_the_chain_refused_is_an_answer_and_waits_for_nothing(monkeypatch):
+    ctx, stack, chain = _sealed_ctx()
+
+    class ChainError(Exception):
+        pass
+
+    real = chain.add_actant
+
+    def refused(ch, a, *, signer):
+        if ch != NS_CH:
+            return real(ch, a, signer=signer)
+        raise ChainError("BadOrigin")
+    monkeypatch.setattr(chain, "add_actant", refused)
+    monkeypatch.setattr(governance, "_sleep", lambda s: pytest.fail("waited for a seat the chain refused"))
+    with pytest.raises(RuntimeError, match="BadOrigin") as e:
+        _book(ctx, sealed_namespace_ok=True)
+    assert not isinstance(e.value, governance.NamespaceSeatLeft)
+
+
+def test_a_book_left_half_made_in_a_sealed_namespace_is_adopted_and_finished_by_an_approval():
+    """Seen live 2026-12-22: the book was made and registered, then the sealed namespace refused its listing."""
+    ctx, stack, chain = _sealed_ctx()
+    ns_book = stack.open_book("bk-ns", NS_CH)
+    ns_book.fail = True
+    with pytest.raises(RuntimeError):
+        _book(ctx, sealed_namespace_ok=True)
+    ns_book.fail = False
+    with pytest.raises(RuntimeError, match="sealed"):           # without the approval the re-drive changes nothing
+        _book(ctx)
+    before = _seat_calls(stack)
+    delivered = []
+    ns = next(n for n in stack.inventory.list_namespace_registrations() if int(n["channel_id"]) == NS_CH)
+    ns["path"] = "/renamed"                                     # the ledger's word for where it is, never the ask's
+    out = _book(ctx, sealed_namespace_ok=True, deliver=lambda bk, who: delivered.append((bk, who)) or True)
+    assert len(_made(stack)) == 1 and ns_book.records
+    assert out["status"] == "delivered" and delivered == [(out["book"]["book_uuid"], ALICE)]
+    assert (out["namespace"], out["namespace_channel"]) == ("/renamed", NS_CH)      # a re-drive's reply says where it is
+    assert out["role"] and "project" in out
+    assert _seat_calls(stack)[len(before):] == [("add_actant", NS_CH, CUST), ("remove_actant", NS_CH, CUST)]
+    assert chain.writers[NS_CH] == {ALICE}
+
+
+@pytest.mark.parametrize("kw, why", [({"own_namespace_only": True}, "standing rule"),
+                                     ({"request_uuid": None}, "no request_uuid")])
+def test_the_approval_cannot_ride_a_standing_rule_or_name_no_request(kw, why):
+    ctx, stack, chain = _sealed_ctx()
+    out = _book(ctx, sealed_namespace_ok=True, **kw)
+    assert out["status"] == "routed" and why in out["reason"]
+    assert _made(stack) == [] and _seat_calls(stack) == []
+
+
+@pytest.mark.parametrize("value", ["true", 1, None, "false"])
+def test_only_a_plain_true_is_an_approval(value):
+    ctx, stack, chain = _sealed_ctx()
+    with pytest.raises(ValueError):
+        _book(ctx, sealed_namespace_ok=value)
+    assert _made(stack) == [] and _seat_calls(stack) == []
+
+
+def test_a_sealed_namespace_this_hand_does_not_configure_is_refused_even_with_the_approval(monkeypatch):
+    ctx, stack, chain = _sealed_ctx()
+    monkeypatch.setattr(chain, "channel_configurator", lambda ch: "5Someone")
+    out = _book(ctx, sealed_namespace_ok=True)
+    assert out["status"] == "routed" and "only its configurator" in out["reason"]
+    assert _made(stack) == [] and _seat_calls(stack) == []
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_a_seal_that_cannot_be_read_makes_no_book(monkeypatch, approved):
+    ctx, stack, chain = _sealed_ctx()
+
+    def unreadable(ch):
+        raise RuntimeError("rpc is down")
+    monkeypatch.setattr(chain, "is_sealed", unreadable)
+    with pytest.raises(RuntimeError, match="rpc is down"):
+        _book(ctx, sealed_namespace_ok=approved)
+    assert _made(stack) == [] and _seat_calls(stack) == []
+
+
+def test_a_seat_on_a_sealed_namespace_is_not_an_approval():
+    ctx, stack, chain = _sealed_ctx(admin_only=False)
+    for kw in ({}, {"own_namespace_only": True, "requester_directory": lambda who: ("active", [])}):
+        out = _book(ctx, **kw)
+        assert out["status"] == "routed" and _made(stack) == [] and _seat_calls(stack) == []
 
 
 def test_a_namespace_this_hand_does_not_configure_is_refused_with_nothing_seated(monkeypatch):
     ctx, stack, chain = _strict_ctx()
     monkeypatch.setattr(chain, "channel_configurator", lambda ch: "5Someone")
-    with pytest.raises(RuntimeError) as e:
-        _book(ctx)
-    assert "only its configurator" in str(e.value)
+    out = _book(ctx)
+    assert out["status"] == "routed" and "only its configurator" in out["reason"] and _made(stack) == []
     assert _seat_calls(stack) == []

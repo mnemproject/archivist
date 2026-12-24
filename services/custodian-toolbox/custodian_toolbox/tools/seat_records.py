@@ -52,6 +52,15 @@ class WaitingForAdmission(SeatRefused):
         self.info = info
 
 
+class UnexplainedChannels(SeatRefused):
+    """A refusal a person can answer: `joiner` writes to `channels`, which no record explains (`own_request_book`). The
+    preview says what is in them (`unexplained_info`); a seat only refuses, and does not spend time on it."""
+
+    def __init__(self, message: str, joiner: str, channels: list) -> None:
+        super().__init__(message)
+        self.joiner, self.channels = joiner, channels
+
+
 def _confirmer_gone(conf: Any, invite: dict, joiner: str, person: Optional[dict], records: list, verify: Any) -> bool:
     """True when `conf` is a well-formed confirmation of THIS joiner on THIS invite whose confirmer is no longer an active,
     interactive address of the person, AND whose signature verifies for that confirmer (an admission that was never
@@ -274,6 +283,10 @@ def digest_of(view: dict) -> str:
     return "sha256:" + hashlib.sha256(_canonical(view)).hexdigest()
 
 
+#: What a preview shows for a request book the seat makes for this joiner alone.
+OWN_REQUEST_BOOK = "their own, made at the seat"
+
+
 def _stable_whoami(whoami: dict) -> dict:
     w = json.loads(json.dumps(whoami))
     w.pop("updated_at", None)
@@ -293,6 +306,7 @@ def seat_machine(params: dict, invite: Optional[dict], *, identity: bool = True)
     `kind` is the invite's `machine_kind` (`unclassified` when it names none: an Add-person, recovery or plain invite,
     and every plain join) unless the custodian TICKS the card: `params.machine_kind: "workstation"` ("an interactive
     workstation with a person at it") is the ONLY way a seat writes `workstation`, and only over `unclassified`.
+    (On a machine already seated, the custodian's `directory_mark_workstation` is the same tick made later.)
     `params.headless_actant: true` is the custodian seating a headless machine as a namespace actant by hand (Q10),
     only for a `cloud_vm` / `cloud_run` machine. Both are in the digest. Raises `SeatRefused` on anything else."""
     from content.directory_machine import HEADLESS_KINDS, UNCLASSIFIED_KIND  # noqa: PLC0415
@@ -363,7 +377,8 @@ def seat_machine_name(address: str) -> str:
 def plan_seat(*, params: dict, principal: dict, stack: Any, rb_book: str, rb_channel: int,
               relay_token_issued: bool, now: str, prefill: Optional[dict] = None,
               prefill_note: Optional[str] = None, invite: Optional[dict] = None,
-              invite_note: Optional[str] = None, verify: Any = None) -> dict:
+              invite_note: Optional[str] = None, verify: Any = None, own_request_book: bool = False,
+              channel_answers: Optional[list] = None) -> dict:
     """Everything the seat will write for this joiner, without writing it.
 
     Returns `{version, joiner, tier, whoami, directory, writes, notes, digest}`. `whoami` is the record exactly
@@ -394,6 +409,8 @@ def plan_seat(*, params: dict, principal: dict, stack: Any, rb_book: str, rb_cha
         relay_url=dep.get("relay_url", ""), relay_token="", updated_at=now)
     if not existing:
         whoami["principal_book"] = {"uuid": NEW_BOOK, "channel": NEW_BOOK}
+    if own_request_book:            # made at the seat, like the principal book: said, and in the digest, without coordinates
+        whoami["custodian"].update(request_book=OWN_REQUEST_BOOK, request_channel=OWN_REQUEST_BOOK)
     if relay_token_issued:
         whoami["deployment"]["relay_token"] = RELAY_TOKEN_SHOWN
 
@@ -406,6 +423,33 @@ def plan_seat(*, params: dict, principal: dict, stack: Any, rb_book: str, rb_cha
     if dep.get("custodian_principal_book") and dep.get("custodian_principal_channel"):
         writes.append({"book": "custodian principal book (ch1)", "path": "/members/active/<seat>.yobj",
                        "what": f"operator seat ({tier})"})
+
+    if own_request_book:
+        claimed = next((a["channel"] for a in channel_answers or () if a["said"] == "their request book"), None)
+        writes.append({"book": "their own request book", "path": "/", "what": "made for this joiner; only they and the "
+                       "custodian read it" if claimed is None else f"channel {claimed}, put back on record as theirs. "
+                       "Nothing takes it off again: look at what it holds"})
+    for a in channel_answers or ():
+        if a["said"] == "their principal book":
+            notes.append(f"channel {a['channel']} is taken as their principal book, and what the archive keeps for them goes "
+                         "there: look at what it holds")
+            if a["holds"] is None:
+                notes.append(f"something was filed on channel {a['channel']} and never saved, so what it holds cannot be shown")
+            elif a["may_be_their_request_book"]:
+                notes.append(f"nothing of theirs is in channel {a['channel']} yet, so it may as well be their request book: "
+                             "taking the one for the other swaps the two")
+            continue
+        if a["said"] == "their request book" and a["holds"] is None:
+            notes.append(f"something was filed on channel {a['channel']} and never saved, so what it holds cannot be shown")
+        if a.get("may_be_their_principal_book"):
+            notes.append(f"channel {a['channel']} is said to be none of theirs, but it says it is their principal book: "
+                         "if it is, a second one is made and this one is left behind")
+        if a["may_be_their_request_book"] is None:
+            notes.append(f"channel {a['channel']} is said to be none of theirs, and it could not be looked into: if it is their "
+                         "request book, a second one is made")
+        if a["said"] == "none of theirs" and a["may_be_their_request_book"]:
+            notes.append(f"channel {a['channel']} is said to be none of theirs, but only they and the custodian are on it: "
+                         "if it is their request book, a second one is made and what they sent is split between the two")
 
     lo_why = listener_only_refusal(params, invite)
     if lo_why:
@@ -453,6 +497,9 @@ def plan_seat(*, params: dict, principal: dict, stack: Any, rb_book: str, rb_cha
             people = di.IdentityDirectory(di.databook_transport(db, signer=None), key=db.key,
                                           genesis=dep["genesis"], deployment=dep["deployment_name"])
             known = people.resolve(joiner)
+            if known is None and db.has_path(di.address_path(joiner)):
+                raise SeatRefused("the directory's record of this address cannot be read, so nothing says it is not a "
+                                  "revoked one; the custodian looks at it first; nothing was written")
             handle = known["handle"] if known else people.planned_handle(joiner)
             cands, unchecked = candidates(people, db.leaf_map(), decl) if known is None else ([], 0)
             unreadable = None
@@ -541,6 +588,7 @@ def plan_seat(*, params: dict, principal: dict, stack: Any, rb_book: str, rb_cha
             from .machine_invites import pending_cancel_refusal  # noqa: PLC0415
             cancelled = pending_cancel_refusal(
                 stack, invite, request_book=rb_book, request_channel=rb_channel,
+                ch1_channel=dep.get("custodian_principal_channel"),
                 person_addresses=[a["address"] for a in (person or {}).get("addresses") or ()
                                   if isinstance(a, dict) and a.get("status") == "active"])
             if cancelled:
@@ -662,7 +710,9 @@ def plan_seat(*, params: dict, principal: dict, stack: Any, rb_book: str, rb_cha
                             if k not in ("existing", "source", "principal_copy", "candidates", "attach", "attach_via")}}
     if invite_view is not None:                       # absent → the digest of a plain seat is unchanged
         stable["invite"] = invite_view
-    return {"version": PREVIEW_VERSION, "joiner": joiner, "tier": tier, "whoami": whoami, "directory": dir_view,
+    said = {"channel_answers": channel_answers} if channel_answers else {}      # absent → every other digest is unchanged
+    stable.update(said)
+    return {**said, "version": PREVIEW_VERSION, "joiner": joiner, "tier": tier, "whoami": whoami, "directory": dir_view,
             "invite": invite_view_card if invite_view is not None else None, "writes": writes, "notes": notes,
             "digest": digest_of(stable)}
 
@@ -673,13 +723,9 @@ def file_identity_copy(open_book: Any, *, principal_book: str, principal_channel
     exactly that document. Returns the path or "unchanged". Raises on failure (the CALLER decides whether that
     is a follow-up)."""
     from content import directory_identity as di  # noqa: PLC0415
-    from .onboarding import _anchored_root, _pinned_anchor  # noqa: PLC0415
+    from .onboarding import _loaded, _pinned_anchor, _settled  # noqa: PLC0415
 
-    pb = open_book(str(principal_book), int(principal_channel), key=principal_key)
-    for reload in (getattr(pb, "resume", None), getattr(pb, "refresh", None)):
-        if reload is not None:
-            reload()
-    root = _anchored_root(pb)
+    pb, root = _settled(lambda: _loaded(open_book(str(principal_book), int(principal_channel), key=principal_key)))
     have = pb.retrieve(di.PRINCIPAL_IDENTITY_PATH) if pb.has_path(di.PRINCIPAL_IDENTITY_PATH) else None
     if have is not None and json.loads(have) == doc:
         return "unchanged"
@@ -717,6 +763,9 @@ def followups(audit: list) -> list:
                 retry = ("join_accept again, after a fresh seat_preview: the seat's ch1 step did not land either, so "
                          "refile_identity refuses to create (no operator record says whether the seat was binding "
                          "this address to a person already here)")
+            if e.get("refused_status") or e.get("refused"):      # never a way around a revocation
+                retry = ("nothing to run again: the directory refuses this address (revoked, or its record is damaged). The "
+                         "custodian looks at the person there first, and gives access again only if it was a mistake")
             row = {"step": step, "reason": e.get("detail") or "deferred", "retry": retry}
             if step == "directory_identity" and e.get("binds_to"):
                 row["binds_to"] = e["binds_to"]
@@ -775,7 +824,13 @@ def seat_preview(ctx: Any, **params: Any) -> dict:
         si = ob.read_seat_inputs(stack, params, ch1_book=dep.get("custodian_principal_book"),
                                  ch1_channel=dep.get("custodian_principal_channel"), now=now,
                                  joiner=principal.get("address") or packet.get("address"))
-        plan = plan_seat(params=params, principal=principal, stack=stack, rb_book=rb_book,
+        from ..own_request_book import due, heard  # noqa: PLC0415 — it imports this module
+        params, said = heard(ctx, dep, principal.get("address") or packet.get("address"), params)
+        own = due(ctx, dep, principal, joiner=principal.get("address") or packet.get("address"),
+                  custodian=params.get("custodian"), shared_only=params.get("listener_only") is True,
+                  params=params)
+        plan = plan_seat(params=params, principal=principal, stack=stack, rb_book=rb_book, own_request_book=own,
+                         channel_answers=said,
                          rb_channel=int(rb_channel), relay_token_issued=issued, now=now,
                          prefill=si["prefill"], prefill_note=si["prefill_note"], invite=si["invite"],
                          invite_note=si["invite_note"],
@@ -784,6 +839,10 @@ def seat_preview(ctx: Any, **params: Any) -> dict:
     except WaitingForAdmission as exc:      # still a refusal (nothing seats), plus what a console needs to say so plainly
         return {"tool": "seat_preview", "status": "refused", "reason": str(exc),
                 "waiting_for_admission": exc.info}
+    except UnexplainedChannels as exc:
+        from ..own_request_book import unexplained_info  # noqa: PLC0415
+        return {"tool": "seat_preview", "status": "refused", "reason": str(exc),
+                "unexplained_channels": unexplained_info(ctx, params.get("deployment") or {}, exc.joiner, exc.channels)}
     except SeatRefused as exc:
         return {"tool": "seat_preview", "status": "refused", "reason": str(exc)}
     except KeyError as exc:
@@ -872,7 +931,7 @@ def refile_identity(stack: Any, *, address: str, directory: dict, deployment: di
     (`ops/propagate-custodian-config.py`). The result says `operator_record: "none (custodian's word)"` then."""
     from content import directory_identity as di  # noqa: PLC0415
 
-    from .onboarding import _anchored_root, _open_loaded, _pinned_anchor, file_seat_machine  # noqa: PLC0415
+    from .onboarding import _open_settled, _pinned_anchor, file_seat_machine  # noqa: PLC0415
 
     if machine_kind not in (None, "unclassified"):
         return {"status": "refused", "handle": None, "created": False, "copy": None,
@@ -889,7 +948,7 @@ def refile_identity(stack: Any, *, address: str, directory: dict, deployment: di
 
     raw = getattr(stack, "raw", None)
     raw = raw() if callable(raw) else (raw or stack)
-    db = _open_loaded(raw, str(directory["uuid"]), int(directory["channel"]))
+    db, root = _open_settled(raw, str(directory["uuid"]), int(directory["channel"]))
     people = di.IdentityDirectory(di.databook_transport(db, signer=signer), key=db.key,
                                   genesis=deployment["genesis"], deployment=deployment["deployment_name"])
     known = people.resolve(address)
@@ -939,7 +998,6 @@ def refile_identity(stack: Any, *, address: str, directory: dict, deployment: di
         if seated is None or address not in set(seated(pb_ch) or ()):
             return {"status": "refused", "handle": None, "created": False, "copy": None,
                     "reason": f"{address} is not seated on that principal book; nothing was written"}
-        root = _anchored_root(db)
         names = {k: create[k] for k in ("full_name", "first_name", "last_name") if create.get(k)}
         email = di.usable_email(create.get("email"))
         kw = dict(address=address, actor=actor, now=now, **names, email=email, email_confirmed=False,
@@ -968,9 +1026,15 @@ def refile_identity(stack: Any, *, address: str, directory: dict, deployment: di
     if not pb:
         return {"status": "missing", "handle": handle, "created": created, "copy": None,
                 "reason": "the directory names no principal book for this address; pass principal_book"}
-    copy = file_identity_copy(getattr(raw, "open_book"), principal_book=str(pb["uuid"]),
-                              principal_channel=int(pb["channel"]), principal_key=raw.key_for(str(pb["uuid"])),
-                              doc=doc, signer=signer, now=now)
+    try:
+        copy = file_identity_copy(getattr(raw, "open_book"), principal_book=str(pb["uuid"]),
+                                  principal_channel=int(pb["channel"]), principal_key=raw.key_for(str(pb["uuid"])),
+                                  doc=doc, signer=signer, now=now)
+    except Exception as exc:  # noqa: BLE001
+        if not created:
+            raise
+        from .onboarding import copy_deferred  # noqa: PLC0415
+        copy = copy_deferred(exc)            # the person IS in the directory: never answered as "nothing landed"
     # ONE PERSON, EVERY KEY: the person's other addresses read the same document (a copy already current is
     # "unchanged" and costs no write).
     others = {a: r for a, r in refresh_copies(raw, people, handle, signer=signer, now=now).items() if a != address}

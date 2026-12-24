@@ -47,10 +47,13 @@ def _handle_display(stack: Any, deployment: dict, person: str) -> tuple:
         return None, None
 
 
-def _availability(book: Any, person: str, handle: Optional[str] = None) -> Optional[dict]:
+def _availability(book: Any, person: str, handle: Optional[str] = None, others: Iterable[str] = ()) -> Optional[dict]:
     """The person's availability record from BOTH path families (the `/people/` one needs the handle). Two
     records that name different `main` machines disagree, and a disagreement names no primary: it raises, which
-    the caller reports as `unreadable` (never a guess)."""
+    the caller reports as `unreadable` (never a guess).
+
+    A handle can have several addresses (a person with two roots after a merge): the `/people/` record is of the root
+    it names, so one that names another of `others` (the persons with machines of their own) is not this one's."""
     from content import directory_machine as dm  # noqa: PLC0415
     paths = [dm.availability_path(person)] + ([dm.people_availability_path(handle)] if handle else [])
     found = []
@@ -61,6 +64,10 @@ def _availability(book: Any, person: str, handle: Optional[str] = None) -> Optio
         if not (isinstance(rec, dict) and rec.get("ytype") == dm.AVAILABILITY_YTYPE):
             # a record IS there but is not an availability record: never fall back to a guessed primary
             raise ValueError(f"the record at {path} is not an availability record")
+        of = rec.get("person")
+        if (path != paths[0] and isinstance(of, str) and not dm.same_address(of, person)
+                and any(dm.same_address(of, o) for o in others)):
+            continue
         found.append(rec)
     if len(found) == 2 and found[0].get("main") != found[1].get("main"):
         raise ValueError("the two availability records (/actants/ and /people/) name different main machines")
@@ -149,7 +156,7 @@ def _list_person_machines_pinned(ctx: Any, name: str, *, deployment: dict, perso
     for person in wanted:
         handle, display = _handle_display(stack, deployment, person)
         try:
-            avail, why = _availability(book, person, handle), None
+            avail, why = _availability(book, person, handle, found), None
         except Exception as exc:  # noqa: BLE001
             avail, why = None, f"the availability record could not be read ({type(exc).__name__}: {exc})"
         try:

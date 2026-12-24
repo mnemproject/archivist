@@ -237,12 +237,57 @@ for a duck-typed seam — there, find the file that must hold the caller and gre
 | `import-dir --as <dir> --branch main --from <path>` | Stage an ENTIRE directory tree into the working copy in **ONE cascade** (parallel seal, then a single `apply_leaves`) — the standard way to bring in many files (`git ls-files` when `<path>` is a repo, else a filesystem walk; submodule gitlinks + symlinks skipped). Never loop `file`. |
 | `file --as <dir> --branch main --path p --data-file f` | Edit ONE file in the working copy (`/worktrees/<branch>/…`), sealed + filed **locally only**. For many files use the one-cascade bulk import, NOT a `file` loop (per-call re-cascade — discontinued for bulk). |
 | `rm --as <dir> --branch main --path p` | `git rm` — remove a file from the working copy, **locally only**; the next commit records it `removed` and a push ships the deletion. Tree-membership retirement, NOT deaccession: the bytes + every prior anchored root are untouched. Fails loud (`NotInTree`) on a path that isn't filed. |
-| `commit --as <dir> --branch main -m "msg"` | Snapshot the worktree into a vcs commit + advance the ref — **buffered on the fork, no chain**. |
+| `commit --as <dir> --branch main -m "msg"` | Snapshot the worktree into a vcs commit + advance the ref — **buffered on the fork, no chain**. `--link PREDICATE TARGET` (repeatable, mnem-core 0.26.0) links the commit to a document, e.g. `--link intent:achieves blake3://<plan>`; a link is stored unencrypted, and a `--shallow` worktree refuses it. |
 | `push --as <dir> --branch main [--on-conflict defer]` | FF or reconcile-by-merge back to origin; exits non-zero on `conflicts`/`halted_exhausted` (retry or open a PR). On a landed push it ALSO syncs the main-tree projection to the master index (`MNEM_INDEX_URL`) so path→kuri resolves against the anchored root — best-effort, warns with the manual `sync-index-projection.py` fallback if it can't (the anchor still landed). |
 | `fetch --as <dir>` | Pull origin's live closure into the local store; advances the fork base; **moves no local ref** (your buffered commits survive — deliberately not the Follower's projection refresh). |
 | `checkout --as <dir> --refish main --to <path>` | Materialize a ref's WHOLE tree onto disk — the working copy. **A `clone` does NOT write one**: it replicates sealed blobs into `<dir>/store` and loads a tree over them, so `<dir>` holds `kilai.json` + indexes and not one line of source. Anything that needs the book AS FILES (a build, a deploy, an editor) must check it out. All-or-nothing: a leaf that will not decrypt, or a ref that resolves to nothing, refuses and writes NOTHING rather than leaving a source tree with holes in it. Refused on a `--shallow` worktree (no branches, no local content). |
 | `branches / log / status / diff / read` | Local, chain-free reads of the fork (`read` is ONE file; `checkout` is the whole tree). |
 | `serve --as <dir>` | The local read surface (`ops/kilai-serve.sh` → index + media + the keyless `/<book>/vcs/<ref>/<path>` route) — serves buffered, un-pushed commits too. |
+
+## Work on a kilai code book the git way (`ops/codebook-dev.py`)
+
+For a whole build on a code book: clone it once, work in a local git folder (branches, worktrees, local merges), and
+send the result as ONE kilai commit and ONE push. It uses the verbs above and `ops/kilai-as-operator.py`, and files
+only what changed, so it avoids the `import-dir` trap (every file re-staged) described further down.
+
+```bash
+python ops/codebook-dev.py start  --deployment <D> [--identity <I>] --book <uuid> --channel <N> --to <dir>
+python ops/codebook-dev.py finish --to <dir> --plan <path> --build <path> -m "<message>"   # signs nothing
+python ops/codebook-dev.py push   --to <dir> --digest <digest>                              # on the person's yes only
+```
+
+- **Which books.** Only a kilai code book (`/repo/meta/repo.yobj`). A book with `/git/refs` is refused: use the git
+  remote (the codebook-as-git-origin subskill below). A book whose files and `main` commit disagree is refused too:
+  see "THE REF/TREE DIVERGENCE CHECK".
+- **`finish`** needs a clean local `main` that holds the plan and the build record. The build record is JSON whose
+  `plan` is the `--plan` path and whose `base_commit` is the commit `start` printed. It prints the batch (the full
+  signing address, the archive, the chain's genesis, the channel, the book, every file and its change, the message,
+  the whole build record, the links) and a digest over all of it. Show all of it. It can be run again at any time.
+- **`push`** sends that exact batch or nothing. If the book moved since `start`, it refuses, merges nothing and prints
+  how to bring the changes in, in a NEW folder. This differs from `kilai.py push`, which reconciles by merge.
+  Afterwards it clones the book again and compares the commit, its links and every file with the local `main`.
+- **Exit codes:** 0 done; 1 an unexpected error; 2 refused, this run sent nothing; 3 uncommitted toolchain; 4 outcome
+  unknown, do not retry; 5 landed, read-back failed (the same command reads back again, without a second push), or an
+  earlier batch of this folder landed instead of this one; 130 stopped by Ctrl-C with nothing sent.
+- **After exit 4,** read the chain before anything else. The same push command then settles it. If the commit landed,
+  it completes the push (the commit object, the index) and reads it back. If it did not, it refuses to send again
+  without `--after-unknown`. When `main` has changed since, replace the batch with `finish … --after-unknown` and show
+  the new one. Pass that flag only when the person is sure the first push did not land. The tool remembers every
+  push that got no answer, so if an earlier one lands late, `finish` and `push` both say so and complete that one.
+- **What the content addresses are.** `Plan: <path> <address>` and `Build: <path> <address>` in the message, and the
+  `intent:achieves` and `rel:references` links when the installed mnem-core takes `graph`, name the STAGED LEAF: the
+  sealed object filed at `/worktrees/main/<path>` in that commit's tree. It is not a hash of the file's text, and
+  sealing the same text again gives another address. The path, the address and the message are stored unencrypted.
+- **Refused by name, never dropped:** symlinks, submodules, executable files and a backslash in a file name. A kilai
+  leaf is a path and its bytes. New files that a `.gitignore` leaves out are not sent; `finish` lists them, so read
+  that list.
+- **A rename that only changes capitals** (`util.py` to `Util.py`) is invisible to git on a disk that treats the two as
+  one name (macOS). `finish` refuses it and prints the commands that fix it. It also warns when another worktree of
+  the folder has one, since a merge from there carries the old name.
+- **The seed** goes to the program's environment, as with `ops/kilai-as-operator.py`. The same user can read a running
+  process's starting environment (`ps eww`), so do not run it on a machine account you share.
+- **A secret in a finished batch** is not undone by a second `finish`: on an archive kept in Google Cloud Storage the
+  push uploads the clone's whole store, sealed leftovers included. Start again in a new folder.
 
 ## Delegating to kilai from another skill
 

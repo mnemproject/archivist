@@ -25,7 +25,8 @@ version + 1 (`build_term(previous=…)`), extend and clear are + 1.
 2. due only when the clock says `now >= ends_at + SWEEP_GRACE` (E4). A caller's `now` can only make the clock
    EARLIER, never later than this host's (`min`), so a skewed caller never removes a seat early;
 3. the never-expirable list, again, at run time;
-4. the chain's sets: not seated → the term is closed `already_off` and NO command is sent;
+4. the chain's sets: not seated → the term is closed `already_off`, and no command is sent but one an earlier run
+   removed for and could not send (`key_cleanup.send_carried`);
 5. seated → `key_cleanup.remove_from_namespace` with `address` (read back, the cleanup command sent as that tool
    sends it), then the term is closed `expired` with the removal's tx, the read-back and the command id.
 
@@ -70,10 +71,11 @@ Nothing here reads key material; every write is signed by `ctx.signer`."""
 from __future__ import annotations
 
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from ..registry import tool
+from .key_cleanup import _still_reached_words, forget_regranted, send_carried as kt_send_carried
 from .onboarding import AnchorRaised, ConcurrentChange, _now_iso, _pinned_anchor, anchor_failure
 
 ACTIONS = ("set", "extend", "clear")
@@ -424,13 +426,63 @@ def _close(ctx: Any, deployment: dict, address: str, channel: int, version: int,
     return {"status": "failed", "reason": f"the directory kept changing ({type(last).__name__}); re-drive it"}
 
 
+#: How long after its end a term is kept open to send its cleanup command again: under the hour after which both sweeps
+#: raise an open term as a seat STILL ON (`OVERDUE_AFTER`), which it is not, less a sweep or two.
+SEND_RETRY = timedelta(minutes=40)
+
+
+def _cleanup_retry(rows: list, term: dict) -> Optional[str]:
+    """Why a cleanup command was not sent, when trying again may send it, or None. Two cases: the send failed with its
+    channels kept, or the chain read still shows the seat that is off (it lags). `unsent_channels` is not such a case:
+    another try would find nothing to send."""
+    return next((str(c.get("reason") or "the chain still shows the seat") for c in rows
+                 if (c.get("status") == "failed" and not c.get("unsent_channels"))
+                 or term["channel"] in (c.get("still_reached") or ())), None)
+
+
+def _once_more(ctx: Any, rows: list, address: str, deployment: dict, clock: str) -> list:
+    """`rows` after one more try at what still waits, for a sweep that comes too late to leave it to the next one. A
+    command the first try did send stays listed."""
+    again = kt_send_carried(ctx, [address], deployment=deployment, now=clock)
+    return [c for c in rows if c.get("status") == "sent"] + again if again else rows
+
+
+def _may_wait(term: dict, clock: str) -> bool:
+    """Whether the term may stay open for another sweep to send its command: only within `SEND_RETRY` of its end. A
+    fault that lasts must not hold it open; what is kept is sent by the custodian's next removal."""
+    return _parse(clock) < _parse(term["ends_at"]) + SEND_RETRY
+
+
+def _cleanup_note(what: str, rows: list, *, late: bool = False) -> dict:
+    """`{reason}` for a term that closed with something about its command the custodian must know: not delivered, not
+    sent, some books left out, or (`late`) sent now for an earlier sweep. Nothing for a plain command, sent."""
+    said = [str(c.get("reason")) for c in rows if c.get("status") in ("undelivered", "failed")]
+    if said:
+        return {"reason": f"{what}, but its cleanup command did not reach the machine: {said[0]}"}
+    held = {c for r in rows for c in r.get("still_reached") or ()}
+    sent = any(c.get("status") == "sent" for c in rows)
+    if held:
+        return {"reason": f"{what}; {'a cleanup command was sent, but ' if sent else ''}"
+                          f"{_still_reached_words(held)}"}
+    if late and sent:
+        return {"reason": f"{what}, and the cleanup command an earlier removal could not send was sent now"}
+    return {}
+
+
+def _sent_command(rows: list, address: str) -> Optional[str]:
+    return next((c["command_id"] for c in rows if _same(c.get("address"), address) and c.get("status") == "sent"
+                 and c.get("command_id")), None)
+
+
 @tool("expire_seat")
 def expire_seat(ctx: Any, *, address: str, channel: Any, version: Any, deployment: dict,
                 now: Optional[str] = None, inventory_book_uuid: Optional[str] = None,
                 inventory_channel: Any = None) -> dict:
     """End ONE seat whose term is due: the sweep's act, carrying the term `version` it read (§4 steps 1–5, module
     docstring). Removes nothing unless the term is still open at that version, past `ends_at + 5 minutes` on the
-    earlier of the caller's and this host's clocks, and not on the never-expirable list.
+    earlier of the caller's and this host's clocks, and not on the never-expirable list. A cleanup command that failed
+    before it was recorded keeps the term open for `SEND_RETRY` after its end (`failed`: the next sweep sends it); after
+    that, or when it cannot be delivered, the term closes and `reason` says so.
 
     Emits `{tool, status: done|not_due|refused|failed, outcome?: expired|already_off|renewed, address, channel,
     version, term?, removal?, cleanup?, reason?}`."""
@@ -497,12 +549,25 @@ def expire_seat(ctx: Any, *, address: str, channel: Any, version: Any, deploymen
         except Exception as exc:  # noqa: BLE001
             return {**base, "status": "failed", "reason": f"the access lists could not be read ({type(exc).__name__})"}
         if seated is None:
-            closed = _close(ctx, deployment, address, channel, version, how="already_off", at=clock, read_back=True)
+            # what an earlier run could not send goes FIRST: a closed term is never swept again
+            cleanup = kt.send_carried(ctx, [address], deployment=deployment, now=clock)
+            unsent = _cleanup_retry(cleanup, term)
+            if unsent and _may_wait(term, clock):
+                return {**base, "status": "failed", "outcome": "already_off", "term": _summary(term),
+                        "cleanup": cleanup,
+                        "reason": f"the seat is off, but its cleanup command was not sent, so the term stays open and "
+                                  f"the next sweep tries again: {unsent}"}
+            if unsent:
+                cleanup = _once_more(ctx, cleanup, address, deployment, clock)
+            closed = _close(ctx, deployment, address, channel, version, how="already_off", at=clock, read_back=True,
+                            cleanup_command=_sent_command(cleanup, address))
             if closed["status"] == "moved":
                 return renewed(closed.get("term"))
             if closed["status"] != "closed":
-                return {**base, "status": "failed", "outcome": "already_off", "reason": closed.get("reason")}
-            return {**base, "status": "done", "outcome": "already_off", "term": closed["term"], "cleanup": []}
+                return {**base, "status": "failed", "outcome": "already_off", "cleanup": cleanup,
+                        "reason": closed.get("reason")}
+            return {**base, "status": "done", "outcome": "already_off", "term": closed["term"], "cleanup": cleanup,
+                    **_cleanup_note("the seat was already off; the term is closed", cleanup, late=True)}
         # the term once more, right before the chain write: an extend that landed since step 1 keeps the seat
         try:
             db, _root = _directory(ctx, deployment)
@@ -519,18 +584,26 @@ def expire_seat(ctx: Any, *, address: str, channel: Any, version: Any, deploymen
             return {**base, "status": "failed", "removal": removal,
                     "reason": removal.get("reason") or "the seat could not be removed; the term stays open"}
         txs = [t["tx"] for t in removal.get("txs") or () if t.get("tx")]
-        sent = [c.get("command_id") for c in removal.get("cleanup") or ()
-                if _same(c.get("address"), address) and c.get("status") == "sent" and c.get("command_id")]
+        cleanup = removal.get("cleanup") or []
+        off = {**base, "outcome": "expired", "removal": {k: removal.get(k) for k in ("removed", "still_on", "txs")},
+               "cleanup": cleanup}
+        unsent = _cleanup_retry(cleanup, term)
+        if unsent and not _may_wait(term, clock):         # a sweep that comes late has no next one: once more, now
+            cleanup = _once_more(ctx, cleanup, address, deployment, clock)
+            off["cleanup"] = cleanup
+        elif unsent:
+            return {**off, "status": "failed", "term": _summary(term),
+                    "reason": f"the seat is off, but its cleanup command was not sent, so the term stays open and the "
+                              f"next sweep tries again: {unsent}"}
         closed = _close(ctx, deployment, address, channel, version, how="expired", at=clock,
                         tx=txs[0] if txs else None, read_back=not removal.get("still_on"),
-                        cleanup_command=sent[0] if sent else None)
-        out = {**base, "outcome": "expired", "removal": {k: removal.get(k) for k in ("removed", "still_on", "txs")},
-               "cleanup": removal.get("cleanup") or []}
+                        cleanup_command=_sent_command(cleanup, address))
         if closed["status"] != "closed":
-            return {**out, "status": "failed", "term": closed.get("term"),
+            return {**off, "status": "failed", "term": closed.get("term"),
                     "reason": f"the seat is off, but the term was not closed: {closed.get('reason')} — re-drive "
                               f"it (it will read the seat off and close the term already_off)"}
-        return {**out, "status": "done", "term": closed["term"]}
+        return {**off, "status": "done", "term": closed["term"],
+                **_cleanup_note("the seat was removed at its end; the term is closed", cleanup)}
 
 
 # ---- a hand re-seat closes the term ------------------------------------------------------------------------------
@@ -568,9 +641,12 @@ def close_on_reseat(ctx: Any, deployment: Optional[dict], address: Any, channel:
     `held_before` None (the seat read failed): an open term is NOT closed and the answer is `{status: "skipped",
     reason: "seat read failed: …"}`; with no open term there is nothing to report, as for any other re-seat.
 
+    It also takes what was given back out of the address's waiting cleanup command (`key_cleanup.forget_regranted`).
+
     Returns None when there is nothing to do (`held_before`, no deployment or one with no directory book
     (`directory_model: "none"`), no term, a term already closed, an address that is not a key); otherwise
-    `{status: closed|moved|failed|skipped, term?, reason?}`. NEVER raises and never undoes the seat: a `failed` or `moved`
+    `{status: closed|moved|failed|skipped, term?, reason?, waiting_command?}` (the last: why the waiting command still
+    names what was given back). NEVER raises and never undoes the seat: a `failed` or `moved`
     answer is for the caller's report, and the custodian can close the term with `set_seat_term` clear. The close runs
     under this chain's lock, so it never interleaves with an `expire_seat` in this process; the pinned anchor and the
     version check catch what crosses processes.
@@ -582,23 +658,29 @@ def close_on_reseat(ctx: Any, deployment: Optional[dict], address: Any, channel:
     principal channels, never a namespace channel a term is set on)."""
     if held_before is True or not isinstance(deployment, dict) or not deployment.get("directory_databook"):
         return None
+    forgot, also = None, {}
     try:
         if _key(address) is None or isinstance(channel, bool) or not isinstance(channel, int) or channel <= 0:
             return None
         at = _later(None)
         with _chain_lock(deployment.get("genesis", "")):
             db, _root = _directory(ctx, deployment)
+            # given back: no longer owed a cleanup command, whatever becomes of the term
+            why = forget_regranted(ctx, address=address, channels=[channel], deployment=deployment, now=at)
+            if why:
+                forgot = {"status": "failed", "reason": why}
+                also = {"waiting_command": why}
             _leaf, term, present = _read_leaf(db, address, channel)
             if term is None:
                 return ({"status": "failed", "reason": "the leaf at this seat's term path does not read as a seat "
-                                                        "term; check it"} if present else None)
+                                                        "term; check it"} if present else forgot)
             if term["status"] != "open":
-                return None
+                return forgot
             if held_before is None:
-                return {"status": "skipped", "term": _summary(term),
+                return {**also, "status": "skipped", "term": _summary(term),
                         "reason": "seat read failed: the seat could not be read before the add, so the open term "
                                   "was not closed; close it with set_seat_term clear if this was a re-seat"}
-            return _close(ctx, deployment, term["address"], channel, term["version"], how="reseated", at=at)
+            return {**_close(ctx, deployment, term["address"], channel, term["version"], how="reseated", at=at), **also}
     except Exception as exc:  # noqa: BLE001
         return {"status": "failed", "reason": f"the open term could not be closed ({type(exc).__name__})"}
 

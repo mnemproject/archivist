@@ -35,7 +35,7 @@ from .manifest import REPO_ROOT, Manifest
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 MARK = ".arann-code-complete"
 #: what a release changes that a shared venv cannot follow per service
-DEPENDENCY_PATHS = ("services/*/pyproject.toml", "services/_wheels", "ops/setup.sh")
+DEPENDENCY_PATHS = ("services/*/pyproject.toml", "services/_wheels", "ops/setup.sh", "ops/venv-deps.sh")
 
 
 class CodeError(RuntimeError):

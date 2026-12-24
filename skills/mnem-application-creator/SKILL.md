@@ -238,8 +238,9 @@ itself may already exist.** The console's "do not blind-retry" text is its stock
 **What to do:** file no second ask and do not reconcile by hand. Tell the person the book was most likely made and
 the namespace record is pending; once the fix is deployed they **approve the same request again** (the re-drive
 adopts the registered book; first confirm by one ledger read that it is registered).
-Even after the fix, `create_book` is still refused, with nothing seated or written, when the namespace is sealed or
-the custodian hand is not its configurator (`_write_namespace_records_seated`): a human decision, not a retry.
+Even after the fix, `create_book` is refused, before any book is made, when the custodian hand is not the namespace's
+configurator, or when the namespace is sealed and no PERSON approved that very request (`sealed_namespace_ok`, set by
+a console where a person approves one request by hand; never by a standing rule).
 **Delete this section when the fix is confirmed deployed everywhere.**
 
 ## Updating an app

@@ -81,6 +81,19 @@ def find_principal_in(book: Any, key: bytes) -> Optional[dict]:
     return None
 
 
+#: `KeyDeliverer._recipient`'s states, in words for a person
+_WRAP_REFUSALS = {
+    "no_principal": "it has no principal book",
+    "no_registry": "this hand is not told where the seating records are",
+    "verdict_failed": "its seating record could not be read",
+    "held": "its principal book does not match its seating record",
+    "no_book_key": "this hand holds no key to its principal book",
+    "no_root": "nothing was ever written to its principal book",
+    "load_failed": "its principal book could not be read",
+    "no_enc_key": "it has published no encryption key that checks out",
+}
+
+
 class KeyDeliverer:
     """`execute.Deliverer` over content.keydelivery — the automatic half of directive 5.
 
@@ -256,6 +269,25 @@ class KeyDeliverer:
             return True
         return None if unreadable else False
 
+    def wrap_refusal(self, address: str) -> Optional[str]:
+        """Why no key could be wrapped for `address` now, or None. Reads only: `design_plan` asks it before anything
+        is made, so a design whose requester cannot receive the keys is sent back instead of half built."""
+        state, _book, _principal, _enc = self._recipient("(a new book)", address)
+        return None if state == "ok" else _WRAP_REFUSALS.get(state, f"its principal book could not be used ({state})")
+
+    def wrap_for(self, book_uuid: str, address: str) -> dict:
+        """The `keygrants` envelope that hands `book_uuid`'s key to `address` alone, sealed exactly as `try_deliver`
+        seals it, and WRITTEN NOWHERE: a design's one reply carries it. Raises `KeyDeliveryError` when it cannot be
+        sealed; never falls back to a weaker seal or an unverified key."""
+        from content.keydelivery import KeyDeliveryError, deliver_key
+        if self._is_escrow_home(book_uuid, address):
+            raise KeyDeliveryError("this is the key of the keyring escrow home, which is never handed to anyone")
+        state, _book, principal, _enc = self._recipient(book_uuid, address)
+        if state != "ok":
+            raise KeyDeliveryError(_WRAP_REFUSALS.get(state, f"its principal book could not be used ({state})"))
+        return deliver_key(book_uuid, self._stack.key_for(book_uuid), principal, address, verify=self._verify,
+                           hybrid=hybrid_delivery_enabled())
+
     def try_deliver(self, book_uuid: str, requester_address: str) -> bool:
         from content.keydelivery import KeyDeliveryError, deliver_key
         from content.keygrants import KEYGRANTS_TYPE_DOC
@@ -328,6 +360,8 @@ class KeyDeliverer:
         """True when `book_uuid` is the escrow home (the configured custodian's principal book) and the
         requester is someone other than that custodian. Fails CLOSED: if escrow is configured but the home
         cannot be resolved, a delivery is not attempted for a book that might be it."""
+        if str(book_uuid).startswith("escrow-home:"):         # content.home_successor.PIN_PREFIX: never a book
+            return True
         raw = getattr(self._stack, "raw", self._stack)        # a LiveStack adapter carries no escrow surface
         cfg = getattr(raw, "escrow", None)
         if not cfg or requester_address == cfg.custodian:

@@ -142,7 +142,7 @@ def _space(ns: dict, *, chain: str, title: Optional[str] = None) -> str:
         out.append(f'<p class="note">{_e(ns.get("note"))}</p>')
     if repos:
         out.append('<ul class="repos">' + "".join(_repo(r, chain=chain, ns_path=path) for r in repos) + "</ul>")
-    else:
+    elif not ns.get("sealed"):                        # nobody looked in a sealed one: nothing is said of it
         out.append('<p class="empty">No repos here yet.</p>')
     out.append("</section>")
     return "".join(out)

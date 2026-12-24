@@ -89,6 +89,8 @@ from .tools import top_up as _top_up_tools  # noqa: E402,F401
 from .tools import machines as _machines_tools  # noqa: E402,F401
 # `machine_agent_edit` (directory_edit_machine / directory_edit_agent; PT2, MC2) imports `machines` (the directory seam).
 from .tools import machine_agent_edit as _machine_agent_edit_tools  # noqa: E402,F401
+# `machine_workstation` (directory_mark_workstation): the custodian's workstation tick on a machine already seated.
+from .tools import machine_workstation as _machine_workstation_tools  # noqa: E402,F401
 # `commission_agent` (AG1): preview-then-confirm commission of a machine agent; inert (a tool, not a request kind).
 from .tools import commission_agent as _commission_agent_tools  # noqa: E402,F401
 # `machine_reads` (list_actant_machines, O16) reads the directory through `directory_cache.directory_snapshot` (READ
@@ -115,6 +117,10 @@ from .tools import directory_migration as _directory_migration_tools  # noqa: E4
 from .tools import directory_reads as _directory_reads_tools  # noqa: E402,F401
 # `namespace_seats` (list_namespace_seats, O17) reads the ledger and chain helpers of `reads`.
 from .tools import namespace_seats as _namespace_seats_tools  # noqa: E402,F401
+# `seat_custodian` (seat_custodian_on_books: a dry run, and a digest-guarded apply) reads the ledger and chain helpers of `reads` and `governance`.
+from .tools import seat_custodian as _seat_custodian_tools  # noqa: E402,F401
+# `request_book_records` (check_request_books, repair_request_book) reads `reads` and, lazily, `onboarding`.
+from .tools import request_book_records as _request_book_records_tools  # noqa: E402,F401
 # `seat_records` registers `seat_preview` and `refile_identity`; it imports `onboarding` helpers lazily.
 from .tools import seat_records as _seat_records_tools  # noqa: E402,F401
 # `shelf` (file_shelf_records) imports `onboarding` helpers and, lazily, `governance` — listed after both.
@@ -137,6 +143,8 @@ from .tools import vcs as _vcs_tools  # noqa: E402,F401
 from .tools import system_services as _system_services_tools  # noqa: E402,F401
 # `service_installs` (file_service_installs, list_service_installs; auto-update S3): what build each service runs.
 from .tools import service_installs as _service_installs_tools  # noqa: E402,F401
+# `concierge_chores` (concierge_chores, set_concierge_chores; chores K3/K4): the concierge's chores, through its own door.
+from .tools import concierge_chores as _concierge_chores_tools  # noqa: E402,F401
 # `service_keys` (mint_service_key; PR I3, Q22): a deployed service's own key into Secret Manager, through the ONE
 # shared pre-send check (`gcp_secret_checks`, which arann's gcpkeys uses too).
 from .tools import service_keys as _service_keys_tools  # noqa: E402,F401
@@ -161,3 +169,5 @@ from .tools import tool_timing as _tool_timing_tools  # noqa: E402,F401
 from .tools import seat_status as _seat_status_tools  # noqa: E402,F401
 # `seat_answer_rebuild` (SR3: make Packet 2 again for a landed seat) imports `onboarding` (the seal), `seat_status`.
 from .tools import seat_answer_rebuild as _seat_answer_rebuild_tools  # noqa: E402,F401
+
+from .tools import design as _design_tools  # noqa: E402,F401

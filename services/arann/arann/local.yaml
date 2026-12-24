@@ -599,6 +599,8 @@ spec:
         SESSION_REQUEST_CHANNEL: "{founding:books.custodian.req_cid}"
         SESSION_PRINCIPAL_BOOK_UUID: "{founding:books.custodian.inv_book_uuid}"
         SESSION_PRINCIPAL_CHANNEL: "{founding:books.custodian.inv_cid}"
+        # the same file the toolbox above keeps the setting in (`set_request_books`), so a join is seated the same way here
+        SESSION_OWN_REQUEST_BOOKS_FILE: "{data}/toolbox/request-books.json"
         MNEM_OPERATOR_MNEMONIC_FILE: "{data}/secrets/console-custodian-key"
         MNEM_TOOLBOX_URL: "http://127.0.0.1:{port:8078}"
         MNEM_TOOLBOX_TOKEN_FILE: "{data}/secrets/console-hand-token"

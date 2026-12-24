@@ -105,7 +105,7 @@ def _is_breaking(message: str) -> bool:
 
 
 #: A change to any of these between two versions means the venvs must be rebuilt (`ops/setup.sh`).
-DEPENDENCY_FILES = ("pyproject.toml", "uv.lock", "setup.sh")
+DEPENDENCY_FILES = ("pyproject.toml", "uv.lock", "setup.sh", "venv-deps.sh")
 
 
 def _deps_changed(changed: list[str]) -> bool:

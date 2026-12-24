@@ -10,7 +10,7 @@ from autoapprover.state import InMemoryStateBook
 from custodian_toolbox import ToolContext
 from custodian_toolbox.tools import machines
 from physical.requests import build_request
-from test_delivery import _Deliverer, _Granter, _Submitter
+from test_delivery import _Deliverer, _Granter, _RequestBook, _Submitter
 
 CA = "2026-12-07T10:00:00Z"
 _B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -64,10 +64,12 @@ def executor(chain, env, monkeypatch):
     monkeypatch.setattr(machines, "directory_book", lambda *_a, **_k: _Dir())
     granter = _Granter()
     _cid, bk = granter.create_book("5Custodian")
+    granter.created[bk] = 77                                        # the channel the chain maps it to
     stack = type("S", (), {"mnembook": chain})()
     ex = Executor(bind_requester=BOUND_TO_REQUESTER, submitter=_Submitter(), granter=granter,
                   state=InMemoryStateBook(), configurator_addr="5Custodian", deliverer=_Deliverer(ok=True),
-                  toolbox_ctx=ToolContext(stack=stack, signer=object()), placement_env=env)
+                  toolbox_ctx=ToolContext(stack=stack, signer=object()), placement_env=env,
+                  request_book=_RequestBook())
     return ex, bk
 
 

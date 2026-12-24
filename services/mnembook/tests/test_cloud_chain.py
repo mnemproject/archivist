@@ -111,6 +111,20 @@ def test_ensure_funded_transfers_shortfall():
     assert fc.calls == [("transfer", "5J", 800, "sudo")]   # exactly the shortfall
 
 
+@pytest.mark.parametrize("answer", [ConnectionError("dropped"), None, {}, {"data": None}, {"data": {}}])
+def test_ensure_funded_sends_nothing_when_the_balance_cannot_be_read(answer):
+    fc = FakeClient()
+
+    def query(module, fn, params):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    fc.query = query
+    with pytest.raises(ChainError, match="could not read the balance of 5J"):
+        CloudChain(fc).ensure_funded("5J", 1_000, signer="sudo")
+    assert fc.calls == []
+
+
 def test_ensure_actant_skips_when_seated():
     cc = CloudChain(FakeClient(actants={5: ["5J"]}))
     assert cc.ensure_actant(5, "5J", signer="cfg").skipped

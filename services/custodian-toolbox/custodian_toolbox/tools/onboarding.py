@@ -337,7 +337,11 @@ def _open_loaded(stack: Any, book: str, channel: int, *, key: Any = None) -> Any
     open_book = getattr(raw_stack, "open_book", None)
     if open_book is None:
         raise RuntimeError("this needs a stack that can open books (Stack.open_book)")
-    db = open_book(str(book), int(channel), key=key) if key is not None else open_book(str(book), int(channel))
+    return _loaded(open_book(str(book), int(channel), key=key) if key is not None else open_book(str(book), int(channel)))
+
+
+def _loaded(db: Any) -> Any:
+    """`db`, loaded: the local projection first, then the chain-anchored root."""
     for reload in (getattr(db, "resume", None), getattr(db, "refresh", None)):
         if reload is not None:
             reload()
@@ -346,13 +350,65 @@ def _open_loaded(stack: Any, book: str, channel: int, *, key: Any = None) -> Any
 
 def _anchored_root(db: Any) -> str:
     """The chain's anchored root of `db`'s channel, read right after loading — the base every anchor of this
-    write is PINNED to, so a writer that lands in between makes our anchor fail instead of being silently
-    overwritten (`Databook.anchor`'s unpinned default reads the live root at CAS time and clobbers)."""
+    write is PINNED to, so a writer that lands in between makes our anchor fail: what this write decided,
+    it decided from the book as it was (`Databook.anchor` would re-apply it on top of the new one)."""
     return db.archiver.mnembook.channel_custodian_metadata(db.channel_id) or ""
+
+
+def _settled_root(db: Any) -> str:
+    """`_anchored_root`, for a write whose DECISION is read from `db`: raises `ConcurrentChange` when the chain moved on
+    from the root `db` was loaded at. Pinning to the newer root would pass the anchor's check and drop what the other
+    writer landed in between (a revocation, say)."""
+    root = _anchored_root(db)
+    tree = getattr(db, "_tree", None)
+    if tree is not None and (tree.root_kuri or "") != root:           # an empty load counts: its first anchor may have landed
+        raise ConcurrentChange("the book changed while it was being read; try again")
+    return root
+
+
+#: How many times a writer opens a book that moves while it is being read, before it refuses.
+SETTLE_TRIES = 3
+
+
+def _settled(opened: Callable[[], Any]) -> tuple:
+    """`(db, root)`: the book `opened()` gives (loaded), and the root to pin this write to, which is the root it was
+    loaded at. A book that moves meanwhile is opened again, up to `SETTLE_TRIES` times (nothing has been decided from
+    it yet), then `ConcurrentChange`. EVERY writer that pins its anchor starts here, or calls `_settled_root` right
+    before its first write when its checks came first; `_anchored_root` alone says where the chain is, not what was read.
+
+    A channel that holds NOTHING while this machine's projection holds a root is a first save that never landed: the two
+    would differ for ever, so that leftover is set aside (`Databook.base_on_anchored`) and the write starts from the
+    empty book the chain has."""
+    never_saved = False
+    for left in reversed(range(SETTLE_TRIES)):
+        db = opened()
+        if never_saved:
+            db.base_on_anchored()
+        try:
+            return db, _settled_root(db)
+        except ConcurrentChange:
+            if not left:
+                raise
+            never_saved = not _anchored_root(db)
+    raise AssertionError("unreachable")
+
+
+def _open_settled(stack: Any, book: str, channel: int, *, key: Any = None) -> tuple:
+    """`_open_loaded` for a write: `(db, root)`, see `_settled`."""
+    return _settled(lambda: _open_loaded(stack, book, channel, **({"key": key} if key is not None else {})))
 
 
 class ConcurrentChange(RuntimeError):
     """The book moved between our load and our anchor: nothing of ours landed over the other writer's."""
+
+
+class AddressRefused(RuntimeError):
+    """The directory step refused the joiner's address because of its `status` there (revoked, rotated, or a record that
+    names nobody)."""
+
+    def __init__(self, status: str, message: Optional[str] = None):
+        super().__init__(message or f"this address is {status} in the directory")
+        self.status = status
 
 
 class AnchorRaised(RuntimeError):
@@ -368,7 +424,10 @@ class AnchorRaised(RuntimeError):
 
 def anchor_failure(exc: BaseException, fallback: str) -> str:
     """The reason a handler gives for `exc`: an `AnchorRaised` says whether the write landed (and never "could
-    not" or "nothing landed" when it did); any other exception keeps the handler's own `fallback`."""
+    not" or "nothing landed" when it did); a `ConcurrentChange` says that it did not and to try again; any other
+    exception keeps the handler's own `fallback`."""
+    if isinstance(exc, ConcurrentChange):
+        return "the book changed while this was being made; nothing of this write landed; try again"
     if isinstance(exc, AnchorRaised):
         return f"{exc}; it is in the book: read it back before doing it again" if exc.landed else str(exc)
     return fallback
@@ -421,8 +480,7 @@ def file_invite_prefill(stack: Any, *, ch1_book: str, ch1_channel: int, invite_i
         raise ValueError("the custodian's ch1 principal book is not configured")
     doc = ip.build_prefill(invite_id=invite_id, first_name=first_name, last_name=last_name, email=email,
                            issued_by=issued_by, issued_at=now)
-    db = _open_loaded(stack, ch1_book, int(ch1_channel))
-    root = _anchored_root(db)
+    db, root = _open_settled(stack, ch1_book, int(ch1_channel))
     path = ip.prefill_path(invite_id)
     db.file_leaf(path, ip.prefill_bytes(doc), signer=signer, ytype="/ytypes/invite_prefill/")
     _pinned_anchor(db, root, signer=signer, now=now)
@@ -447,8 +505,7 @@ def consume_invite_prefill(stack: Any, *, ch1_book: str, ch1_channel: int, invit
     still reach the sealed bytes — deleting content is deaccession, a separate act.)"""
     from content import invite_prefill as ip  # noqa: PLC0415
 
-    db = _open_loaded(stack, ch1_book, int(ch1_channel))
-    root = _anchored_root(db)
+    db, root = _open_settled(stack, ch1_book, int(ch1_channel))
     path = ip.prefill_path(invite_id)
     if db.has_path(path):
         db.unfile_records([path])
@@ -533,11 +590,8 @@ def directory_identity_register(stack: Any, *, directory: dict, dep: dict, princ
         open_book = getattr(raw_stack, "open_book", None)
         if open_book is None:
             raise RuntimeError("the identity directory needs a stack that can open books (Stack.open_book)")
-        db = open_book(d_book, d_ch)
-        for reload in (getattr(db, "resume", None), getattr(db, "refresh", None)):    # load before the first read
-            if reload is not None:
-                reload()
-        d_root = _anchored_root(db)
+        # loaded before the first read, and settled: every check below reads THIS snapshot, and the anchor pins it
+        db, d_root = _settled(lambda: _loaded(open_book(d_book, d_ch)))
         people = di.IdentityDirectory(di.databook_transport(db, signer=signer), key=db.key,
                                       genesis=dep["genesis"], deployment=dep["deployment_name"])
         entry = {"step": "directory_identity", "skipped": False}
@@ -547,11 +601,14 @@ def directory_identity_register(stack: Any, *, directory: dict, dep: dict, princ
         names, email = decl["names"], decl["email"]      # a malformed email is left off, never echoed
         declared_email = decl.get("email_note")
         known = people.resolve(joiner)
+        if known is None and db.has_path(di.address_path(joiner)):
+            # damaged, and maybe a revoked one's: `create` would make a new person of it and list it as active
+            raise AddressRefused("damaged", "the directory's record of this address cannot be read")
         if known is not None:
             # ANOTHER DEVICE OF SOMEONE ALREADY HERE (the custodian added this address to them), or a re-seat:
             # the person exists; nothing is created.
             if known["status"] not in ("pending", "active"):
-                raise RuntimeError(f"this address is {known['status']} in the directory")
+                raise AddressRefused(known["status"])
             handle = known["handle"]
             entry["existing"] = True
             # a row added before its seat (or by the backfill) names no principal book yet: it is this one now
@@ -649,6 +706,11 @@ def directory_identity_register(stack: Any, *, directory: dict, dep: dict, princ
             out["binds_to"] = attach
             if machine_of:
                 out["machine_of"] = machine_of
+        if isinstance(exc, AddressRefused):
+            out["refused_status"] = exc.status          # step 6e: no invite of any kind grants to this address
+        elif type(exc).__name__ == "AlreadyInDirectory":
+            # the address is someone's already, though its record did not lead to them: it may be a revoked one
+            out["refused_status"] = "already in the directory"
         if isinstance(exc, AnchorRaised):
             # never "deferred" as if nothing were written: the directory record may be there (landed True) or
             # nobody can tell (None). Still no `landed`, so the invite's grants stay skipped (fail closed); the
@@ -661,7 +723,10 @@ def file_seat_machine(db: Any, people: Any, *, handle: str, joiner: str, kind: s
                       signer: Any, now: str) -> str:
     """File the `machine` record (1.3.0) of the address a seat just bound to `handle`, UNANCHORED (the caller's
     pinned anchor lands it with the address): owner `{handle}`, `kind` as the plan approved, keyed at the old path
-    by the person's first address ever bound (fixed for life), filed at both path families (`file_machine`).
+    by the person's first address ever bound (fixed for life), filed at both path families (`file_machine`). That
+    address is only the KEY their machines are grouped under, so it is used even when it is revoked: another key would
+    split the person's machines and stop all of them self-publishing (`governance._root_refusal`). It costs the new
+    machine nothing: an address a seat bound is judged by its own row (`seat_keys.identity_refusal`).
     A machine already listing `joiner` is left as it is (a re-run). Returns what happened, for the audit."""
     import re  # noqa: PLC0415
 
@@ -711,22 +776,32 @@ def file_actant_copy(stack: Any, *, record: dict, joiner: str, principal_book: s
         return {"step": "file_actant_copy", "skipped": True, "deferred": True, "detail": str(exc)[:200]}
 
 
-def refuse_escrow_home(stack: Any, book_uuid: str, *, where: str) -> None:
-    """K2 D5 — never seal the keyring ESCROW HOME's key (the custodian's own principal book) to anyone: it opens
-    every escrowed book key on chain. `stack` may be the `LiveStack` adapter the tools are handed in production
-    (it has no `escrow_home_book`), so this reaches the raw Stack via `.raw` first — a guard that only looked at
-    the adapter never fired. FAILS CLOSED: escrow configured but the home not resolvable → refuse."""
+def escrow_homes(stack: Any) -> tuple:
+    """`(principal home, successor)`: the book the keyring is escrowed in, and the one the escrow moved to (PQ4). Each
+    is a uuid or None. The successor is read from the keyring's own pin, so it is known with escrow off too. `stack`
+    may be the `LiveStack` adapter the tools are handed in production (it has no `escrow_home_book`), so this reaches
+    the raw Stack via `.raw` first. RAISES when either cannot be told."""
     raw = getattr(stack, "raw", stack)
-    if not getattr(raw, "escrow", None):
-        return
+    pinned = getattr(raw, "pinned_escrow_home", None)
+    successor = pinned() if callable(pinned) else None
+    return (raw.escrow_home_book() if getattr(raw, "escrow", None) else None), successor
+
+
+def refuse_escrow_home(stack: Any, book_uuid: str, *, where: str) -> None:
+    """K2 D5 — never hand out the keyring ESCROW HOME (the custodian's own principal book): its key opens every
+    escrowed book key on chain. Nor the successor the escrow moved to (PQ4): a second writer there stops all escrow.
+    FAILS CLOSED: a home that cannot be resolved (`escrow_homes`) refuses."""
     try:
-        home = raw.escrow_home_book()
+        home, successor = escrow_homes(stack)
     except Exception as exc:  # noqa: BLE001 — cannot tell → refuse rather than risk handing out the home key
         raise ValueError(f"{where}: cannot resolve the keyring escrow home, so {book_uuid}'s key is not "
                          f"handed out") from exc
     if home and book_uuid == home:
         raise ValueError(f"{where}: {book_uuid} is the custodian's own principal book (the keyring escrow "
                          f"home); its key is never handed to another principal")
+    if successor and book_uuid == successor:
+        raise ValueError(f"{where}: {book_uuid} is the book the keyring escrow moved to; only the custodian may write "
+                         f"it, so nobody else is ever seated there")
 
 
 class SudoRefused(PermissionError):
@@ -839,15 +914,9 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
             "(self/principal signature invalid, or enc_key does not match the signed principal)")
 
     # ── THE REQUEST-BOOK SEAM ────────────────────────────────────────────────────────────────────────────
-    # `(rb_book, rb_channel)` is the ONE place this flow decides which request book is the joiner's mailbox up.
-    # Everything downstream reads it — the seat (2a), the sealed key (4a), and the advertised whoami (6) — so
-    # it is a SINGLE SWITCH:
-    #   • TODAY  → the custodian's ONE shared request book (`dep[...]`); every operator files into it.
-    #   • LATER  → a PER-OPERATOR request book: provision a fresh book here (custodian configurator, joiner
-    #              actant+listener — a `provision_book` call like step 3) and return ITS `(uuid, channel)`
-    #              instead. No other line in join_accept changes; the seat/key/whoami follow automatically.
-    #              (Processor side of the switch: the request-loop must drain ANY request book under the
-    #              custodian, not one hardcoded channel — see docs/per-operator-request-books.md.)
+    # `(rb_book, rb_channel)` is the joiner's mailbox up. The seat (2a), the sealed key (4a) and the advertised whoami (6) all
+    # read it, so they can never name two books. It is the custodian's ONE shared request book, or the joiner's OWN
+    # (`own_request_book.due`), which is made right after the principal book (3a) and takes the pair's place there.
     # The book is the joiner's mailbox up and is REQUIRED: build_whoami reads these as required keys, and a
     # seated member with no request seat is a tier-0 stranger. Resolve + validate HERE — before any chain
     # write — so a misconfigured deployment is refused cleanly, not with a mid-flow KeyError. A falsy /
@@ -875,8 +944,19 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
     # before any chain write (step 1's scribe_add, step 3's non-idempotent provision). A joiner the custodian cannot
     # seal for (a PQ-native record when this build cannot seal v2: `KeyDeliveryError`, never v1) is refused with
     # nothing written. The entry is the one step 4a delivers (pure crypto; nothing in between changes it).
+    from .. import own_request_book as orb  # noqa: PLC0415 — it imports this package's chain tools
+    octx = ToolContext(chain=chain, signer=signer, stack=stack)
+    params, said = orb.heard(octx, dep, joiner, params)
+    if said and not params.get("preview_digest"):
+        raise sr.SeatRefused("what a person says of these channels counts only in a preview they approved "
+                             "(preview_digest); nothing was written")
+    own = orb.due(octx, dep, principal, joiner=joiner, custodian=custodian,
+                  shared_only=params.get("listener_only") is True or principal_namespace == "unnamed",
+                  params=params)
+    # (an own book has no key yet: the same seal is tried on throwaway bytes, and 3a makes the real entry)
     try:
-        rb_entry = seal_book_key_entry(rb_book, int(rb_channel), enc_key, rb_key, recipient=principal,
+        rb_entry = seal_book_key_entry(rb_book, int(rb_channel), enc_key, os.urandom(32) if own else rb_key,
+                                       recipient=principal,
                                        book_label="request book (mailbox up)")
     except Exception as exc:  # noqa: BLE001 — KeyDeliveryError / a record that does not match its packet
         raise ValueError(f"join_accept refuses to seat {joiner}: its book keys cannot be sealed to its verified "
@@ -914,7 +994,8 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
     plan = sr.plan_seat(params=params, principal=principal, stack=stack, rb_book=rb_book,
                         rb_channel=int(rb_channel), relay_token_issued=bool(relay_token), now=now,
                         prefill=prefill, prefill_note=prefill_note, invite=invite,
-                        invite_note=seat_inputs["invite_note"], verify=verify)
+                        invite_note=seat_inputs["invite_note"], verify=verify, own_request_book=own,
+                        channel_answers=said)
     approved = params.get("preview_digest")
     if approved and approved != plan["digest"]:
         raise sr.SeatRefused(
@@ -924,7 +1005,7 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
     directory, model = sr.directory_model(dep)
 
     # The chain tools now take an injected ToolContext (ctx.chain + ctx.signer); build a lightweight
-    # one from the chain arm of this seat (no stack needed for the scribe/fund/grant prereqs).
+    # one from this seat's parts. `grant` reads the operators' own request books through the stack.
     # TWO-KEY SPLIT (sudo ≠ custodian, e.g. an imported/BYO tenant): the PARTICIPATION-GATE prereqs are
     # SUDO acts — `scribe_add` is a Root call (no ScribeAdmin) and `fund` issues balance from the sudo
     # account — so they sign with `sudo_signer`. Everything downstream (the channel/book ops: `grant`,
@@ -937,7 +1018,13 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
     # write, and the custodian seats it by hand.
     listener_only = params.get("listener_only") is True
     _sudo_cctx = ToolContext(chain=chain, signer=NO_SUDO if listener_only else (sudo_signer or signer))
-    _cctx = ToolContext(chain=chain, signer=signer)
+    _cctx = ToolContext(chain=chain, signer=signer, stack=stack)
+
+    # 0a · ASK THE REQUEST-BOOK QUESTION FIRST: a seat that `grant` would refuse at 2a stops here, before anyone is
+    #      whitelisted or paid. 2a asks again, since the answer may change in between.
+    refusal = None if own else chain_tools._own_request_book_refusal(_cctx, int(rb_channel), joiner, ch1_channel)
+    if refusal:
+        raise sr.SeatRefused(f"join_accept cannot seat {joiner} on the request book: {refusal}. Nothing was written")
 
     # 1 · scribe_add — whitelist the joiner (idempotent: already-a-scribe → skipped no-op) [SUDO]
     a = chain_tools.scribe_add(_sudo_cctx, address=joiner)
@@ -959,10 +1046,18 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
     #      leaves only those idempotent prereqs above — it can NEVER orphan the joiner's freshly provisioned
     #      principal channel (provision is NOT idempotent; a re-run would mint a second book). Fail-fast is
     #      therefore clean + resumable here, unlike a failure after provision.
-    a = chain_tools.grant(_cctx, channel_id=int(rb_channel), address=joiner, tier="actant")
-    _record("request_seat_actant", a, skipped=a.get("skipped", False))
-    a = chain_tools.grant(_cctx, channel_id=int(rb_channel), address=joiner, tier="listener")
-    _record("request_seat_listener", a, skipped=a.get("skipped", False))
+    #      A seat `grant` REFUSES stops the join here too: carrying on would report a member who cannot file.
+    #      A joiner with their own request book is seated on that one alone, at 3a.
+    for seat_as in () if own else ("actant", "listener"):
+        a = chain_tools.grant(_cctx, channel_id=int(rb_channel), address=joiner, tier=seat_as,
+                              ch1_channel=ch1_channel)
+        if a.get("status") in ("routed", "failed", "refused"):
+            raise sr.SeatRefused(
+                f"join_accept could not seat {joiner} on the request book (channel {rb_channel}): {a.get('reason')}. "
+                + ("They can already write to it, though not read it. " if seat_as == "listener" else "")
+                + ("" if params.get("existing") else "No book was made for them. ")
+                + "Run it again once that is fixed")
+        _record(f"request_seat_{seat_as}", a, skipped=a.get("skipped", False))
 
     # 3 · provision — the CUSTODIAN creates the joiner's principal book (joiner actant+listener). NOT
     #     idempotent (a re-run makes a SECOND channel), so a resumed seat ADOPTS the recorded book coords
@@ -977,7 +1072,12 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
     if existing:
         channel_id, book_uuid = existing["channel_id"], existing["book_uuid"]
         refuse_escrow_home(stack, book_uuid, where="join_accept")
-        key = stack.key_for(book_uuid)
+        if params.get(orb.PRINCIPAL) is None:
+            key = stack.key_for(book_uuid)
+        else:                                   # named by a person: the join that made it may have stopped anywhere
+            if on_provisioned is not None:
+                on_provisioned({"channel_id": int(channel_id), "book_uuid": str(book_uuid)})
+            key = orb.adopt_principal(_cctx, dep, joiner, book_uuid, int(channel_id), custodian=custodian)
         _record("provision", skipped=True, kuri=book_uuid)
     else:
         from physical.system_namespaces import UNNAMED  # noqa: PLC0415 — pure, lazy
@@ -989,6 +1089,31 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
         _record("provision", skipped=False, kuri=book_uuid)
         if on_provisioned is not None:
             on_provisioned({"channel_id": int(channel_id), "book_uuid": str(book_uuid)})
+
+    def _seat() -> dict:
+        """The joiner's `operator_seat`, filed at 6b (at 3a for a joiner with their own request book)."""
+        from physical.app_role import build_operator_seat  # noqa: PLC0415 — pure, kept lazy (import-light module)
+        # `enc_key` is the VERIFIED Packet-1 key (step 0): the custodian's own record of where this
+        # operator's book keys may be sealed later (a restore seals only to it).
+        # `binds_to` (operator_seat 1.3.0): the existing person this seat binds the address to, written HERE,
+        # in ch1, before the directory step, so a deferred directory step leaves it standing and
+        # `refile_identity` refuses to create a second person for the address.
+        bound = plan["directory"].get("attach")
+        bound = bound if isinstance(bound, str) and bound not in ("new", "existing") else None
+        return build_operator_seat(joiner, tier, channel_id, seated_at=now, enc_key=enc_key, binds_to=bound,
+                                   machine_of=plan["directory"].get("machine_of") if bound else None)
+
+    # 3a · THE JOINER'S OWN REQUEST BOOK (`own_request_book`). Their seat is recorded first and is NOT best effort: a book
+    #      that is off the list is neither read nor protected, and the record is how a stopped join is found again.
+    if own:
+        kuri = orb.file_seat(stack, dep, _seat(), signer=signer, now=now)
+        audit.append({"step": "register_operator", "skipped": False, "landed": True, "kuri": kuri})
+        rb_book, rb_channel, rb_key, made = orb.make(_cctx, dep, _seat(), custodian=custodian, now=now,
+                                                     claim=params.get(orb.CLAIM))
+        for step in made:
+            audit.append(step)
+        rb_entry = seal_book_key_entry(rb_book, int(rb_channel), enc_key, rb_key, recipient=principal,
+                                       book_label="request book (mailbox up)")
 
     # 4 · SECRET EXCHANGE (mandatory — the piece the old detour skipped): seal the book's OWN content key
     #     to the joiner's Packet-1 enc_key, producing the Packet-2 keyring entry. Without this the joiner
@@ -1072,25 +1197,16 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
     #      the durable `operator_seat` member record (physical.app_role) into ch1 — keyed by the joiner's
     #      ss58 (deterministic `operator_seat_uuid`), so a re-seat SUPERSEDES the same leaf (idempotent).
     #      The toolbox holds the custodian key, so `stack.file_operator_seat` writes ch1 directly.
-    from physical.app_role import build_operator_seat  # noqa: PLC0415 — pure, kept lazy (import-light module)
-
     #      BEST-EFFORT (never fail the seat): the on-chain anchor + Packet-2 keyring are ALREADY built above,
     #      but the CALLER only posts Packet 2 (the sealed keyring) AFTER this returns. So a raise here — a
     #      rotated address hitting the canonical NEVER-REINSTATE ValueError, a bad tier, or a transient ch1
     #      anchor error — would seat the joiner on-chain yet leave them with `keyring:[]`, the exact bug this
     #      flow exists to prevent. Mirror the projection step: on failure record `deferred` + warn, NEVER raise.
-    if ch1_book and ch1_channel:  # 0/None → no real ch1 channel; skip cleanly (never target channel 0)
+    if own:
+        pass                      # on record since 3a
+    elif ch1_book and ch1_channel:  # 0/None → no real ch1 channel; skip cleanly (never target channel 0)
         try:
-            # `enc_key` is the VERIFIED Packet-1 key (step 0): the custodian's own record of where this
-            # operator's book keys may be sealed later (a restore seals only to it).
-            # `binds_to` (operator_seat 1.3.0): the existing person this seat binds the address to, written HERE,
-            # in ch1, before the directory step, so a deferred directory step leaves it standing and
-            # `refile_identity` refuses to create a second person for the address.
-            bound = plan["directory"].get("attach")
-            bound = bound if isinstance(bound, str) and bound not in ("new", "existing") else None
-            seat = build_operator_seat(joiner, tier, channel_id, seated_at=now, enc_key=enc_key, binds_to=bound,
-                                       machine_of=plan["directory"].get("machine_of") if bound else None)
-            seat_kuri = stack.file_operator_seat(ch1_book, int(ch1_channel), seat,
+            seat_kuri = stack.file_operator_seat(ch1_book, int(ch1_channel), _seat(),
                                                  signer=signer, committed_at=now)
             audit.append({"step": "register_operator", "skipped": False, "landed": True, "kuri": seat_kuri})
         except Exception as exc:  # noqa: BLE001 — best-effort: the seat + Packet 2 must complete regardless
@@ -1177,17 +1293,27 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
     if invite is not None:
         from . import invites as inv_tools  # noqa: PLC0415 — invites imports this module
 
-        handle = next((e.get("handle") for e in audit if e.get("step") == "directory_identity"), None)
-        # READ IT AGAIN: the seat has run for minutes since the preview. A revoke, an edit, an expiry or another
-        # arrival's seat in between wins, and nothing is granted (the approval was for what the card showed).
+        dir_entry = next((e for e in audit if e.get("step") == "directory_identity"), None)
+        handle = (dir_entry or {}).get("handle")
+        # READ IT AGAIN: the seat has run for minutes since the preview. A revoke (of the invite, or of the joiner), an
+        # edit, an expiry or another arrival's seat in between wins, and nothing is granted (the approval was for
+        # what the card showed).
         fresh, why = inv_tools.confirm_invite_at_seat(stack, deployment=dep, invite_id=invite["invite_id"],
                                                       joiner=joiner, approved=(plan.get("invite") or {}).get("grants"),
                                                       now=now,
                                                       approved_attach=(plan.get("invite") or {}).get("attach_handle"),
-                                                      approved_machine_of=(plan.get("invite") or {}).get("machine_of"))
-        dir_entry = next((e for e in audit if e.get("step") == "directory_identity"), None)
+                                                      approved_machine_of=(plan.get("invite") or {}).get("machine_of"),
+                                                      binds_to=(dir_entry or {}).get("binds_to"))
         if fresh is None:
-            audit.append({"step": "invite_grants", "skipped": True, "deferred": True, "detail": why})
+            refused = {"refused": True} if why.startswith(inv_tools.BARRED) else {}
+            audit.append({"step": "invite_grants", "skipped": True, "deferred": True, "detail": why, **refused})
+            if dir_entry:
+                dir_entry.update(refused)           # its follow-up must not suggest seating them again either
+        elif (dir_entry or {}).get("refused_status"):
+            # whatever the invite names: this address was revoked (or replaced) while its seat ran
+            audit.append({"step": "invite_grants", "skipped": True, "deferred": True, "refused": True,
+                          "detail": f"the directory refused this address ({dir_entry['refused_status']}); none of the "
+                                    "invite's grants were applied"})
         elif (fresh.get("attach_handle") or fresh.get("machine_of")) and not (dir_entry and dir_entry.get("landed")):
             # the invite names the PERSON, and the directory did not bind this address to them (the re-check at
             # the write refused, or the step was deferred): no seats without the directory record they belong to
@@ -1235,6 +1361,9 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
     elif seat_inputs["invite_unreadable"]:
         audit.append({"step": "invite_grants", "skipped": True, "deferred": True,
                       "detail": seat_inputs["invite_note"]})
+
+    if own:             # last, before they are told where to file: ch1 may have been written over since 3a
+        orb.confirm(_cctx, dep, _seat(), (rb_book, int(rb_channel)), custodian=custodian, now=now, key=rb_key)
 
     # 7 · the Packet-2 join_response the CALLER posts to the intake — WITH the sealed keyring (the fix).
     deployment_name = packet.get("deployment") or dep["deployment_name"]

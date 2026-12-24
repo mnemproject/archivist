@@ -63,10 +63,11 @@ READ_TOOLS = frozenset({"chain_status", "list_books", "list_projects", "list_boo
                         "preview", "requests", "projects", "book_access", "revoke_preview", "access_check",
                         "people", "person", "person_preview", "discover_choices", "door_status", "namespace_request", "top_up_unsettled",
                         "system_services_state", "checkout_system_head", "list_service_installs", "seat_terms",
-                        "list_seat_terms"})
+                         "list_seat_terms", "design_plan", "check_request_books", "request_book_setting"})
 #: arann's own acts that need no chain context (they speak to the archive's intake only) and no write lock
 NO_CONTEXT = frozenset({"joining", "decline", "directory_status", "door_status", "top_up_unsettled",
                         "clear_top_up_payment", "confirm_top_up_payment",
+                        "design_pause",               # asks a running design to stop after the step it is on
                         "seat_terms", "pause_seat_terms", "resume_seat_terms"})   # the processor's lane switch
 #: how long a toolbox write waits for the archive's one-writer lock (the processor's seat-terms lane holds it for one
 #: `expire_seat` at a time)
@@ -209,6 +210,16 @@ def _close(ctx: Any) -> None:
 
 # ---- admissions (L3): the archive's own intake, and mnem.com's join_accept ---------------------------------
 
+def channel_answers(params: dict) -> dict:
+    """What the custodian said on the preview of a channel no record explains (`own_request_book.answers` checks it, and
+    the preview's digest covers it). `existing` is not taken from a person: nothing checks that one, and a wrong book
+    would hand the joiner somebody else's. They say `their_principal_book`, which is looked into first."""
+    from custodian_toolbox.own_request_book import ANSWERS
+    if params.get("existing") is not None:
+        raise ValueError("say which channel is their principal book with their_principal_book; nothing was written")
+    return {k: params[k] for k in ANSWERS if params.get(k) not in (None, [])}
+
+
 class Admissions:
     """Who asked to join through this archive's intake, and the two answers. `admit` runs the toolbox's
     `join_accept` (the seat mnem.com's custodian console runs: scribe, fund, the joiner's principal book, the
@@ -270,7 +281,64 @@ class Admissions:
             d["directory_model"] = "identity"
         else:
             d["directory_model"] = "none"
+        own = self._own_request_books()
+        if own is not False:                        # a value that is not true or false goes on as it is: the join refuses it
+            d["own_request_books"] = own
         return d
+
+    # ---- a request book of their own for each new operator (RB4d): off until the custodian turns it on ---------
+
+    def _own_path(self) -> str:
+        import os as _os
+        _os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+        return _os.path.join(self.state_dir, "request-books.json")
+
+    def _own_request_books(self) -> Any:
+        import json as _json
+        import os as _os
+        if not _os.path.exists(self._own_path()):
+            return False
+        try:
+            with open(self._own_path()) as f:
+                own = _json.loads(f.read())["own"]
+        except Exception:  # noqa: BLE001
+            own = None
+        # not off: somebody may have turned it on. The join refuses this value and names the file; nothing else reads it.
+        return own if type(own) is bool else f"unreadable: set it again ({self._own_path()})"
+
+    def _own_blockers(self, ctx: Any) -> list:
+        """Why this archive cannot turn own request books on yet. Their keys are escrowed under the home key, so while that
+        one is classical a book of one's own protects nothing."""
+        from bootstrap.home_move import home_not_post_quantum
+        why = home_not_post_quantum(getattr(ctx.stack, "raw", ctx.stack))
+        out = [why] if why else []
+        seen = self.check_request_books(ctx, {}) or {}
+        if seen.get("status") not in ("ok", "attention"):
+            out.append(f"the request books on record could not be checked ({seen.get('reason') or seen.get('status')})")
+        return out + [f"the record of {r.get('operator_address')} is wrong ({r['problem']}): repair it first"
+                      for r in seen.get("records") or [] if r.get("problem")]
+
+    def request_book_setting(self, ctx: Any, params: dict) -> dict:
+        """Whether a new post-quantum operator gets a request book of their own here, and what stops it. Reads only."""
+        return {"own": self._own_request_books(), "blockers": self._own_blockers(ctx)}
+
+    def set_request_books(self, ctx: Any, params: dict) -> dict:
+        """The custodian's word, `own` true or false. It decides new joins only: nobody already seated is moved, and an
+        operator who has a book of their own keeps it when this is turned off."""
+        import json as _json
+        import os as _os
+        own = params.get("own")
+        if type(own) is not bool:
+            raise ValueError("own is true or false; nothing was changed")
+        blockers = self._own_blockers(ctx) if own else []
+        if blockers:
+            raise ValueError(f"not turned on: {'; '.join(blockers)}")
+        tmp = self._own_path() + ".tmp"
+        fd = _os.open(tmp, _os.O_WRONLY | _os.O_CREAT | _os.O_TRUNC, 0o600)
+        with _os.fdopen(fd, "w") as f:
+            f.write(_json.dumps({"own": own, "at": self.now()}))
+        _os.replace(tmp, self._own_path())
+        return {"own": own}
 
     def _dep_for(self, via: Any) -> dict:
         """The archive as a joiner is told it: on this computer (loopback addresses), or, admitted "on the network",
@@ -478,6 +546,11 @@ class Admissions:
             raise ValueError(f"no pending request {uuid!r} at {self.deployment}'s intake")
         p = {"packet": req, "custodian": self.custodian, "deployment": self._dep_for(params.get("via")),
              "tier": params.get("tier") or "reader"}
+        mark = self._remembered(uuid, params)
+        p.update({**mark.get("answers", {}), **channel_answers(params)})
+        made = mark.get("existing")     # an admission that stopped: without it their own book looks unexplained
+        if made:
+            p["existing"] = made
         came = via.get(uuid) or {}
         invite = None
         if came.get("invite_id"):
@@ -487,7 +560,8 @@ class Admissions:
         out = self._run_tool("seat_preview", ctx, p) or {}
         if out.get("status") != "done":
             raise ValueError(f"cannot work out this seat: {out.get('reason') or out.get('status')}")
-        return {"digest": out.get("digest"), "invite_id": came.get("invite_id"), "first_use": came.get("first_use"),
+        shown = out.get("preview") or {}            # who is on each channel they answered for, what it holds, and the warnings
+        return {**{k: shown[k] for k in ("channel_answers", "notes") if shown.get(k)}, "digest": out.get("digest"), "invite_id": came.get("invite_id"), "first_use": came.get("first_use"),
                 "invite": invite and {"first_name": invite.get("first_name"), "status": invite.get("status"),
                                       "grants": invite.get("grants") or []}}
 
@@ -521,6 +595,28 @@ class Admissions:
         _os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
         return _os.path.join(self.state_dir, f"admit-{uuid}.json")
 
+    def _mark(self, uuid: str) -> dict:
+        """What an earlier try at this admission left: when it began, and the principal book it made."""
+        import json as _json
+        import os as _os
+        if not _os.path.exists(self._state(uuid)):
+            return {}
+        with open(self._state(uuid)) as f:
+            return _json.loads(f.read() or "{}")
+
+    def _remembered(self, uuid: str, params: dict) -> dict:
+        """`_mark`, without the book a PERSON named on an earlier try when they now say it is another one, their
+        request book, or none of theirs. The file itself keeps it until the join has taken the new answer (`admit`). A finished one is refused
+        by the join: the seat on record names it."""
+        mark, said = self._mark(uuid), channel_answers(params)
+        before = mark.get("answers", {}).get("their_principal_book")
+        waived = said.get("not_request_books")
+        if before is None or not (said.get("their_principal_book", before) != before
+                                  or said.get("their_request_book") == before
+                                  or (isinstance(waived, list) and before in waived)):
+            return mark
+        return {k: v for k, v in mark.items() if k not in ("answers", "existing")}
+
     def admit(self, ctx: Any, params: dict) -> dict:
         import json as _json
         import os as _os
@@ -528,15 +624,20 @@ class Admissions:
         tier = params.get("tier") or "reader"
         if tier not in ("reader", "writer"):
             raise ValueError("tier is reader or writer")
+        mark = self._remembered(uuid, params)
+        said = {**mark.get("answers", {}), **channel_answers(params)}
+        if said and not params.get("preview_digest"):
+            raise ValueError("an answer about a channel counts only with the preview that showed it (preview_digest): "
+                             "preview it again; nothing was written")
+        # asked here too, before the admission has begun: one that is refused can still be declined
+        if params.get("preview_digest") and not mark.get("begun") \
+                and self.preview(ctx, params)["digest"] != params["preview_digest"]:
+            raise ValueError("what the preview showed has changed since: preview it again; nothing was written")
         state = self._state(uuid)
         pending, via = self._pending_and_invites()
         req = next((r for r in pending if r.get("uuid") == uuid), None)
         if req is None:
             raise ValueError(f"no pending request {uuid!r} at {self.deployment}'s intake (answered already?)")
-        mark = {}
-        if _os.path.exists(state):
-            with open(state) as f:
-                mark = _json.loads(f.read() or "{}")
         existing = mark.get("existing")
 
         def write(body: dict) -> None:
@@ -546,12 +647,22 @@ class Admissions:
                 f.write(_json.dumps(body))
             _os.replace(tmp, state)
 
-        # BEGUN, before any chain write: a decline is refused from here (this request holds chain access soon)
-        write({**mark, "begun": self.now()})
+        # BEGUN, before any chain write: a decline is refused from here (this request holds chain access soon). What is
+        # on file stays on file, also a book this try no longer names: the join may refuse the try, and a saved book
+        # that is lost is a second one made.
+        on_file = self._mark(uuid)
+        write({**on_file, "begun": self.now()})
 
         def saved(coords: dict) -> None:            # the moment the principal book exists: keep its coords
-            write({**mark, "begun": mark.get("begun") or self.now(), "existing": coords})
-        p = {"packet": req, "custodian": self.custodian, "deployment": self._dep_for(params.get("via")), "tier": tier}
+            new = {k: v for k, v in on_file.items() if k not in ("existing", "answers")}
+            # a book a PERSON named is finished by naming it again, so the next preview and try say it by themselves. One the
+            # join had made and saved is whole, and stays the join's own: nobody can take that one back.
+            own = on_file.get("existing") == coords and not on_file.get("answers")
+            named = {} if own else {k: said[k] for k in ("their_principal_book",) if k in said}
+            write({**new, "begun": on_file.get("begun") or self.now(), "existing": coords,
+                   **({"answers": named} if named else {})})
+        p = {"packet": req, "custodian": self.custodian, "deployment": self._dep_for(params.get("via")), "tier": tier,
+             **said}
         if params.get("preview_digest"):            # what the custodian saw on the sheet; changed since → refused
             p["preview_digest"] = str(params["preview_digest"])
         if existing:
@@ -589,6 +700,17 @@ class Admissions:
         self.intake.respond(self.deployment, rejection_response(req, reason, now=self.now()))
         return {"declined": req.get("address")}
 
+    def check_request_books(self, ctx: Any, params: dict) -> dict:
+        """The operators' own request books on record, held against the chain. Reads only."""
+        return self._run_tool("check_request_books", ctx, {"deployment": self.dep})
+
+    def repair_request_book(self, ctx: Any, params: dict) -> dict:
+        """Mend one operator's record: the plan first, then `apply` with that plan's digest. The archive's own books are
+        named here, never by the caller."""
+        named = ("operator_address", "request_book", "request_channel", "forget_channel", "apply", "plan_digest")
+        return self._run_tool("repair_request_book", ctx,
+                              {**{k: params[k] for k in named if k in params}, "deployment": self.dep})
+
     def _invite_applier(self, ctx: Any) -> Callable:
         if self._apply_invite is not None:
             return self._apply_invite
@@ -604,7 +726,9 @@ class Admissions:
                 "admit": self.admit, "decline": self.decline,
                 "directory_status": self.directory_status, "setup_directory": self.setup_directory,
                 "invite": self.invite, "invites": self.invites, "revoke": self.revoke,
-                "activate_namespace": self.activate_namespace}
+                "activate_namespace": self.activate_namespace,
+                "request_book_setting": self.request_book_setting, "set_request_books": self.set_request_books,
+                "check_request_books": self.check_request_books, "repair_request_book": self.repair_request_book}
 
 
 # ---- the request inbox (L5) ----------------------------------------------------------------------------------
@@ -638,7 +762,8 @@ EXECUTED_KINDS = frozenset({"grant_balance", "create_book", "grant_read", "grant
 #: kinds approved through the custodian toolbox's own tool for them, as mnem.com's console does (L6b). Each is
 #: safe to run again: join_project files the same role, connect_book adopts a seat it made, create_namespace (NS1c)
 #: adopts the namespace its request made (`origin_request`).
-TOOL_KINDS = frozenset({"join_project", "connect_book", "create_namespace", "deliver_message"})
+TOOL_KINDS = frozenset({"join_project", "connect_book", "create_namespace", "deliver_message", "request_keys",
+                        "design_namespaces"})
 #: organization plan D3: a message the post office HELD for a person. Approving RELEASES it (the post office drain's
 #: `release_held`, which re-checks the held bytes, the sender and the recipient's current policy before it files);
 #: rejecting DROPS it. Only a deliver_message the post office itself filed is acted on.
@@ -647,7 +772,9 @@ TOOL_KINDS = frozenset({"join_project", "connect_book", "create_namespace", "del
 #: a standing rule's limits, not a human's). A `create_namespace` (non-delegable), and a `create_book` that names a
 #: namespace: with no project it is Q-A3's projectless book; with one, the custodian's approval places it without
 #: D13's own-namespace limit, as mnem.com's console does. Both tools adopt on a re-run (keyed on the request uuid).
-BY_HAND_KINDS = frozenset({"create_namespace"})
+#: A `design_namespaces` is non-delegable too; it is approved as ONE plan (`design_plan`, then `approve_request` with that
+#: plan's digest) and built one chain write at a time by the toolbox's `design_step` (docs/design/design-namespaces-toolbox.md).
+BY_HAND_KINDS = frozenset({"create_namespace", "design_namespaces"})
 
 
 #: a request still waiting for the person (so filing it again would only make a second one)
@@ -663,6 +790,24 @@ def by_hand(req: dict) -> bool:
     return kind == "create_book" and (req.get("params") or {}).get("namespace") is not None
 
 
+def namespace_facts(kind: Any, result: Any) -> str:
+    """Where what a by-hand approval made IS, as the `key: value` lines mnem.com's console closes such a request with
+    (custodian_session.chain_actions.fulfilment_response): the Reading Room reads `namespace:` and
+    `namespace_channel:` out of them to place the namespace (readingroom/mailbox.py). Coordinates only, never a key."""
+    r = result if isinstance(result, dict) else {}
+    named = ((("path", "namespace"), ("channel_id", "namespace_channel"), ("book_uuid", "namespace_book_uuid"))
+             if kind == "create_namespace" else
+             (("namespace", "namespace"), ("namespace_channel", "namespace_channel"), ("book_uuid", "book_uuid"),
+              ("channel_id", "book_channel")))
+    return "\n".join(f"{label}: {r[k]}" for k, label in named if r.get(k) is not None)
+
+
+def fulfilment_reply(kind: Any, result: Any, reason: Any = None) -> str:
+    """The whole reply: the tool's own words (or that it was fulfilled), then `namespace_facts`, as mnem.com says it."""
+    head, facts = str(reason or "").strip() or f"your {kind} request was fulfilled", namespace_facts(kind, result)
+    return f"{head}\n\n{facts}" if facts else head
+
+
 _PROJECT_REFS = ("project_id", "app_id", "project_uuid", "app_uuid")
 
 
@@ -671,7 +816,7 @@ def request_home(req: dict) -> dict:
     new_project's params.namespace; a create_namespace's target), and `project` — the project a create_book names,
     or None when it names none (`no_project`: the book belongs to no project; only the custodian approves it)."""
     kind, p = req.get("kind"), req.get("params") or {}
-    if kind == "create_namespace":
+    if kind in ("create_namespace", "design_namespaces"):
         return {"namespace": req.get("target")}
     if kind not in ("create_book", "new_project"):
         return {}
@@ -712,8 +857,13 @@ class Requests:
                  now: Callable[[], str] = None, build: Optional[Callable] = None,
                  routed: Optional[Callable[[], dict]] = None, dispatch: Optional[Callable] = None,
                  seams: Optional[Callable] = None, releaser: Optional[Callable] = None,
-                 postoffice: Optional[str] = None):
+                 postoffice: Optional[str] = None, own_books: Optional[Callable] = None,
+                 deployment: Optional[Callable[[], dict]] = None):
+        self._dep = deployment                      # this archive's coordinates, its directory included (Admissions.dep)
+        self._pausing: set = set()                  # designs asked to stop after the step they are on (their state files)
         self.rb, self.rc, self.custodian = request_book, int(request_channel), custodian
+        self._shared, self._own = (self.rb, self.rc), None          # `_own`: this view's book, when an operator's own
+        self._own_books = own_books                 # tests: own_books(ctx) -> the listed books, each with its `build`
         self._dispatch = dispatch                   # tests: dispatch(name, ctx, params)
         self._seams = seams                         # tests: seams(ctx, book) -> {bind, key, response, discovery}
         self.inv, self.inv_ch, self.keyring_path, self.state_dir = inventory_book, int(inventory_channel), keyring_path, state_dir
@@ -727,21 +877,91 @@ class Requests:
     def _verify(self) -> Callable:
         return _sr25519_verify()
 
+    # ---- the operators' own request books (docs/design/request-books-post-quantum.md, RB2d) ---------------------
+
+    def _listed(self, ctx: Any) -> list:
+        """Every operator's own request book, from the custodian's ch1. A failed read raises."""
+        if self._own_books is not None:
+            return self._own_books(ctx)
+        if self._build is not None:                 # tests of the shared book alone
+            return []
+        from physical.request_books import own_request_books
+        return own_request_books(ctx.stack.raw, self.inv_ch, self.custodian)
+
+    def _at(self, own: dict) -> "Requests":
+        """This service over ONE operator's own request book: every read, answer and saved approval is that book's."""
+        import copy
+        view = copy.copy(self)
+        view.rb, view.rc, view._own = own["uuid"], int(own["channel"]), own
+        if self._build is not None:
+            view._build = own["build"]
+        return view
+
+    def _where(self, ctx: Any, params: dict) -> "Requests":
+        """The view over the book the act names (`request_book`, as `requests` listed it); the shared one without it."""
+        named = str(params.get("request_book") or "")
+        if named in ("", self.rb):
+            return self
+        own = next((b for b in self._listed(ctx) if b["uuid"] == named), None)
+        if own is None:
+            raise ValueError(f"{named!r} is not a request book of this archive: look at the inbox again")
+        return self._at(own)
+
+    def _rotated(self) -> bool:
+        """Whether this is the book of an operator whose address was rotated."""
+        return self._own is not None and self._own.get("state") != "active"
+
+    def _still_theirs(self) -> None:
+        """Nothing is carried out for an ask in the book of an operator whose address was ROTATED: the address it would
+        act for, and the key that filed it, may be the stolen ones."""
+        if self._rotated():
+            raise ValueError(f"the address of the operator this book belongs to was rotated, so this ask may come from "
+                             f"the old key ({self._own.get('operator_address')}): decline it (or close it with a note, if "
+                             f"an approval had begun), and they ask again from the new address")
+
+    def _routed_once(self) -> "Requests":
+        """This service with ONE read of the processor's routed list, for an answer that covers every book."""
+        import copy
+        if self._routed is None:
+            return self
+        try:
+            rows, down = self._routed(), None
+        except Exception as e:  # noqa: BLE001 — `_decided` says what that means, for each book
+            rows, down = None, e
+
+        def routed():
+            if down is not None:
+                raise down
+            return rows
+        view = copy.copy(self)
+        view._routed = routed
+        return view
+
+    def _digest(self, req: dict) -> str:
+        """`ask_digest`, and which book it was seen in: the same leaf in two books is two asks."""
+        return ask_digest(req if self._own is None else {**req, "request_book": self.rb})
+
     def _book(self, ctx: Any) -> Any:
         if self._build is not None:
             return self._build(ctx)[0]
+        return self._open(ctx, self.rb, self.rc)
+
+    def _open(self, ctx: Any, uuid: str, channel: int) -> Any:
+        from autoapprover.execute import learn_key
         from content.archiver import Archiver
         from physical.inventory import PrincipalBook
         stack = ctx.stack.raw
-        return PrincipalBook(Archiver(stack.book_store(self.rb), stack.mnembook), channel_id=self.rc,
-                             book_uuid=self.rb, key=stack.key_for(self.rb))
+        learn_key(stack, uuid, self.keyring_path)   # a book made since this stack was built
+        return PrincipalBook(Archiver(stack.book_store(uuid), stack.mnembook), channel_id=channel,
+                             book_uuid=uuid, key=stack.key_for(uuid))
 
     def _executor(self, ctx: Any, book: Any) -> Any:  # pragma: no cover — the processor's live wiring
-        """The processor's Executor (autoapprover.api.live_app's assembly), with the custodian's WalletSigner."""
+        """The processor's Executor (autoapprover.api.live_app's assembly), with the custodian's WalletSigner. It is
+        built over the SHARED request book, then turned to `book` when that is an operator's own (`for_book`)."""
         import os as _os
 
         from autoapprover.api import keyring_label_resolvers
-        from autoapprover.execute import Executor
+        from autoapprover.execute import PLACEMENT_DIRECTORY_FILE_ENV, Executor
         from autoapprover.live import KeyDeliverer, StackBookGranter, SubstrateChainSubmitter
         from autoapprover.requester_binding import BookRequesterBinding
         from autoapprover.state import JsonlStateBook
@@ -755,10 +975,11 @@ class Requests:
             row = lambda path: reader.row(book.book_uuid, path)  # noqa: E731
         else:
             row = lambda path: stack.repository.leaf_row(book.book_uuid, path)  # noqa: E731
+        bind = BookRequesterBinding(book, index_row=row, verify=verify, trusted_filers={self.custodian})
         _os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
-        return Executor(
+        executor = Executor(
             submitter=SubstrateChainSubmitter(stack, signer),
-            granter=StackBookGranter(stack, signer, self.custodian, keyring_path=self.keyring_path,
+            granter=StackBookGranter(stack, signer, self.custodian, ch1_channel=self.inv_ch, keyring_path=self.keyring_path,
                                      custody_inventory=custody),     # it finds the books in that ledger
             state=JsonlStateBook(_os.path.join(self.state_dir, "requests-state")), configurator_addr=self.custodian,
             deliverer=KeyDeliverer(stack, signer, verify=verify,
@@ -767,21 +988,26 @@ class Requests:
                                    role_of=role_of, project_uuid_of=project_of,
                                    after_delivered=_catch_up_after_key(ctx)),
             toolbox_ctx=ToolContext(chain=None, signer=signer, stack=stack), keyring_path=self.keyring_path,
-            custody_book_uuid=self.inv, custody_channel=self.inv_ch,
-            bind_requester=BookRequesterBinding(book, index_row=row, verify=verify, trusted_filers={self.custodian}),
+            custody_book_uuid=self.inv, custody_channel=self.inv_ch, seat_channel=self.inv_ch,
+            request_book=book if self._own is None else self._open(ctx, *self._shared),    # an approved ask never hands out the request book
+            # nor /directory: `Admissions` keeps the directory's coordinates in this file, in the same state folder
+            directory_env={PLACEMENT_DIRECTORY_FILE_ENV: _os.path.join(self.state_dir, "directory.json")},
+            bind_requester=bind,
             # a top_up approved here still sends only the shortfall, read from the chain now, and is reserved in
             # the custodian's payment ledger (the one the processor counts the lane's limits from)
             balance_of=lambda address: int(stack.mnembook.free_balance(address)),
             top_up_ledger=_top_up_ledger())
+        return executor if self._own is None else executor.for_book(book, bind_requester=bind)
 
     # ---- the per-request record of an approval -----------------------------------------------------------
 
     def _state_path(self, uuid: str) -> str:
         import os as _os
-        if not uuid or any(c not in "0123456789abcdefABCDEF-" for c in uuid):
+        named = (uuid,) if self._own is None else (self.rb, uuid)       # one uuid may be an ask in two books
+        if any(not n or any(c not in "0123456789abcdefABCDEF-" for c in n) for n in named):
             raise ValueError("not a request id")
         _os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
-        return _os.path.join(self.state_dir, f"request-{uuid}.json")
+        return _os.path.join(self.state_dir, f"request-{'.'.join(named)}.json")
 
     def _state(self, uuid: str) -> dict:
         import json as _json
@@ -802,10 +1028,14 @@ class Requests:
         _os.replace(p + ".tmp", p)
 
     def _decided(self) -> dict:
+        """`{uuid: reason}` of what the processor routed to the custodian from THIS book."""
         if self._routed is None:
             return {}
         try:
-            return dict(self._routed() or {})
+            routed = dict(self._routed() or {})
+            if self._own is None:
+                return {k: why for k, why in routed.items() if isinstance(k, str)}
+            return {k[1]: why for k, why in routed.items() if isinstance(k, tuple) and k[0] == self.rb}
         except Exception:  # noqa: BLE001
             raise ValueError("the request processor is not answering, so it cannot say which requests wait for you "
                              "(arann up)") from None
@@ -813,12 +1043,34 @@ class Requests:
     # ---- the inbox ---------------------------------------------------------------------------------------
 
     def requests(self, ctx: Any, params: dict) -> dict:
+        """The open requests of the shared book, then of each operator's own. A row of an own book names it
+        (`request_book`), and an act on it must name it back. What could not be read is said in `unread`: the custodian
+        must not take a short list for the whole one."""
+        return self._routed_once()._every_book(ctx)
+
+    def _every_book(self, ctx: Any) -> dict:
+        out, unread = self._rows(ctx), []
+        try:
+            listed = self._listed(ctx)
+        except Exception as e:  # noqa: BLE001 — the shared book is still answered
+            listed = []
+            unread.append({"request_book": None, "why": f"the list of operators' own request books could not be read "
+                                                        f"({type(e).__name__}: {str(e)[:200]})"})
+        for own in listed:
+            try:
+                out += [{**row, "request_book": own["uuid"], "operator": own.get("operator_address"),
+                         **({"rotated": True} if own.get("state") != "active" else {})} for row in self._at(own)._rows(ctx)]
+            except Exception as e:  # noqa: BLE001 — one book's fault is that book's
+                unread.append({"request_book": own["uuid"], "why": f"{type(e).__name__}: {str(e)[:200]}"})
+        return {"requests": out, **({"unread": unread} if unread else {})}
+
+    def _rows(self, ctx: Any) -> list:
         book = self._book(ctx)
         routed = self._decided()
         out = []
         for status in ("pending", "in_progress"):
             for r in book.list_requests(status=status) or []:
-                st = self._state(str(r.get("uuid") or "")) if r.get("uuid") else {}
+                st = {} if not r.get("uuid") else self._state_of(r) if by_hand(r) else self._state(str(r["uuid"]))
                 out.append({"uuid": r.get("uuid"), "kind": r.get("kind"), "status": r.get("status"),
                             "requester": r.get("requester"), "target": r.get("target"), "amount": r.get("amount"),
                             "created_at": r.get("created_at"), "params": r.get("params") or {},
@@ -828,8 +1080,9 @@ class Requests:
                             "shareable": (r.get("kind") == "discover"
                                           and (r.get("params") or {}).get("scope") in SHARE_SCOPES),
                             "approval": ("executed" if st.get("executed") else "begun" if st.get("begun") else None),
-                            "digest": ask_digest(r)})
-        return {"requests": out}
+                            **({"design": self._design_view(st["design"])} if st.get("design") else {}),
+                            "digest": self._digest(r)})
+        return out
 
     def _current(self, book: Any, uuid: str, digest: str) -> dict:
         req = None
@@ -839,7 +1092,7 @@ class Requests:
                     req = r
         if req is None:
             raise ValueError(f"no open request {uuid!r} in the request book (answered already?)")
-        if digest and digest != ask_digest(req):
+        if digest and digest != self._digest(req):
             raise ValueError("this request changed since you looked (the processor or another answer re-filed it): "
                              "look at it again")
         if uuid not in self._decided():
@@ -848,16 +1101,29 @@ class Requests:
         return req
 
     def approve_request(self, ctx: Any, params: dict) -> dict:
+        return self._where(ctx, params)._approve(ctx, params)
+
+    def _approve(self, ctx: Any, params: dict) -> dict:
         uuid = str(params.get("uuid") or "")
+        st = self._state(uuid)
+        if not st.get("executed") or st.get("recorded"):
+            self._still_theirs()                    # carried out before the rotation, status not filed: only that is left.
+            # A FINISHED ask filed again under its uuid is a new ask, and may be the old key's
         if self._build is not None:
             book, executor = self._build(ctx)
         else:
             book, executor = self._book(ctx), None
         req = self._current(book, uuid, str(params.get("digest") or ""))
+        if req.get("kind") == "design_namespaces":
+            return self._approve_design(ctx, book, req, params)
+        job = self._state(uuid).get("design")       # filed again as another kind: what follows replaces the record
+        if job and self._design_claimed(job) and job.get("state") not in ("done", "undone"):
+            raise ValueError("a namespace design with this request's id was approved and is part built, and its record is "
+                             "what can finish or undo it: undo it first (design_control), then approve this request")
         if by_hand(req):                            # NS1c: never through the Executor, which routes these
             return self._approve_by_hand(ctx, book, req, again=bool(params.get("again")))
         if req.get("kind") in TOOL_KINDS:
-            return self._approve_by_tool(ctx, book, req)
+            return self._approve_by_tool(ctx, book, req, index_page_ok=params.get("index_page_ok"))
         if req.get("kind") not in EXECUTED_KINDS:
             raise ValueError(f"approving a {req.get('kind')!r} request here is not built yet: answer it with a note")
         st = self._state(uuid)
@@ -890,6 +1156,16 @@ class Requests:
     def reject_request(self, ctx: Any, params: dict) -> dict:
         """Decline a PENDING request (status rejected), or close a pending or in-progress one with a note (status
         closed): filed on the request's own leaf and delivered into the requester's own book."""
+        view, uuid = self._where(ctx, params), str(params.get("uuid") or "")
+        out = view._reject(ctx, params)
+        st = view._state(uuid)
+        if st.get("design"):                                 # one that began keeps its record: its mark in the ledger stays
+            began = view._design_claimed(st["design"])       # open until a resume or an undo ends it
+            keep = st if began else {k: v for k, v in st.items() if k == "keys"}     # a key request's keys that went, too
+            view._save(uuid, {**keep, "answered": view.now()})
+        return out
+
+    def _reject(self, ctx: Any, params: dict) -> dict:
         uuid = str(params.get("uuid") or "")
         book = self._book(ctx)
         req = self._current(book, uuid, str(params.get("digest") or ""))
@@ -899,12 +1175,32 @@ class Requests:
         status = "closed" if params.get("status") == "closed" else "rejected"
         if status == "rejected" and req.get("status") != "pending":
             raise ValueError("it is in progress (its grant is on the chain already): close it with a note instead")
-        st = self._state(uuid)
-        if st.get("begun") and not st.get("recorded"):
+        keys = self._keys_note(req) if req.get("kind") == "request_keys" else {}
+        if status == "rejected" and (keys.get("sent") or keys.get("begun")):
+            raise ValueError("keys went out for this request, or may have: close it with a note that says so instead")
+        st = self._state_of(req) if by_hand(req) else self._state(uuid)
+        if st.get("design"):
+            self._design_may_be_answered(st["design"], req, status)
+        elif st.get("begun") and not st.get("recorded") and self._own is not None and self._own.get("state") != "active":
+            if status != "closed":                  # it cannot be approved again (`_still_theirs`), so a note ends it
+                raise ValueError("an approval of this request began before the operator's address was rotated, and it may "
+                                 "have been carried out: check, then close it with a note that says what was done")
+        elif st.get("begun") and not st.get("recorded"):
             raise ValueError("an approval of this request began: finish it (approve again) before answering otherwise")
+        made = st
+        if by_hand(req) and self._state(uuid).get("ask") == self._ask(req):
+            made = self._state(uuid)                # this very ask, filed again after it was carried out
+            if made.get("executed") and status == "rejected":
+                raise ValueError("this very request was carried out already: close it with a note instead")
+        if by_hand(req) and made.get("executed") and not self._rotated():
+            # this note takes the place of the reply (one leaf per request): it still says where what was made is
+            facts = namespace_facts(req.get("kind"), made["executed"].get("result"))
+            text = f"{text}\n\n{facts}" if facts else text
         dropped = None
         if req.get("kind") == "deliver_message":     # D3: a rejected (or closed) held message is DROPPED, first —
             dropped = self._drop_held(ctx, book, req, text)   # only for a request the post office provably filed
+        if keys.get("pages"):                       # answered: the same ask filed again is shown the page again
+            self._note_keys(req, {k: v for k, v in keys.items() if k != "pages"})
         if self._build is not None:
             return {"request": uuid, "status": status, "response": text,
                     **({"message": dropped} if dropped is not None else {})}
@@ -938,14 +1234,18 @@ class Requests:
             raise ValueError(f"it cannot be shown that {req.get('requester')} filed this request "
                              f"({type(e).__name__}: {str(e)[:200]}): not carried out") from None
 
-    def _approve_by_tool(self, ctx: Any, book: Any, req: dict) -> dict:
+    def _approve_by_tool(self, ctx: Any, book: Any, req: dict, *, index_page_ok: Any = None) -> dict:
         """join_project: the role on the project (filed in the ledger, the requester seated on its books), then
         the request closed with what was done, delivered into their book. connect_book: the tool re-reads the
         request, seats the address on the book the CHAIN names, and advances the request itself."""
         kind, uuid, seams = req.get("kind"), req.get("uuid"), self._seams_of(ctx, book)
         self._filed_by_requester(seams, req)
+        if kind != "join_project":                  # these act whatever was saved for the uuid (`_approve`)
+            self._still_theirs()
         if kind == "deliver_message":
             return self._release_held(ctx, book, req)
+        if kind == "request_keys":
+            return self._deliver_keys(ctx, book, req, seams, index_page_ok=index_page_ok)
         if kind == "join_project":
             p = req.get("params") or {}
             st = self._state(uuid)
@@ -977,13 +1277,102 @@ class Requests:
                     "note": None if closed.get("delivered") else
                     f"joined and closed, but the answer did not reach their book: {closed.get('reason') or 'not delivered'}"}
         out = self._tool("connect_book", ctx, {"request": req, "request_book": self.rb, "request_channel": self.rc,
-                                               "deliver": seams.get("key")})
+                                               "deliver": seams.get("key"),
+                                               # the ask may be in an operator's own book: the shared one is never granted
+                                               "deployment": {"custodian_request_channel": self._shared[1],
+                                                              "custodian_principal_channel": self.inv_ch}})
         if out.get("status") == "failed":
             raise RuntimeError(f"PARTLY carried out, and the request is recorded failed: {out.get('reason')}. What "
                                f"landed: {str(out.get('result') or out.get('grants') or '')[:300]}. Check the book's access")
         if out.get("status") != "done":
             raise RuntimeError(f"not carried out: {out.get('reason') or out.get('status')}")
         return {"request": uuid, "kind": kind, "status": "done", "note": out.get("reason")}
+
+    # ---- request_keys (O17 K1): a seated address asks for a book's key --------------------------------------------
+
+    def _deliver_keys(self, ctx: Any, book: Any, req: dict, seams: dict, *, index_page_ok: Any = None) -> dict:
+        """The custodian's own yes to a key request, carried out by the toolbox's `request_keys`: the same tool, and so the
+        same checks (seat now, active identity, seals), as mnem.com's narrow rule. The yes loosens none of them: what the
+        tool refuses stays open, to be declined with a note. When only some keys went, that is filed on the request, which
+        is then in progress: it can be approved again or closed with a note, and never reads "rejected". A key already on
+        file is answered `already`, so approving again after a status that did not land only files the status."""
+        from physical.requests import _validate_request_keys_params
+        params, target = req.get("params"), req.get("target")
+        _validate_request_keys_params(params, target)
+        if self._dep is None:
+            raise ValueError("this toolbox is not told its archive's coordinates, so it cannot check who asks")
+        dep = self._dep()
+        if not dep.get("directory_databook"):
+            raise ValueError("this archive has no people directory this toolbox can use, so nobody can be shown to be active and "
+                             "no key is delivered on request: make the directory (if it was made before, its directory.json "
+                             "here is damaged: repair that, never make a second), or give them access on the Books page")
+        note = self._keys_note(req)
+        shown, sent = set(note.get("pages") or ()), set(note.get("sent") or ())
+        # their yes to an index page is said on this approval, and only of a book this machine showed them it for
+        yes = sorted(shown & {str(b) for b in ([index_page_ok] if isinstance(index_page_ok, str) else index_page_ok or ())})
+        # noted BEFORE a key can go: a run that dies half way is never "rejected" as if nothing had happened
+        self._note_keys(req, {**note, "begun": True})
+        out = self._tool("request_keys", ctx, {
+            "requester": req.get("requester"), "scope": params["scope"],
+            "book_uuid" if params["scope"] == "book" else "path": target, "deployment": dep, "deliver": seams.get("key"),
+            "inventory_book_uuid": self.inv, "inventory_channel": self.inv_ch,
+            **({"index_page_ok": yes} if yes else {})})
+        rows = out.get("books") or ()
+        now = {b.get("book_uuid") for b in rows if b.get("outcome") == "delivered"}
+        pages = {b.get("book_uuid") for b in rows if b.get("code") == "holds_index_page"}
+        if note.get("begun"):                       # a run before this one broke off: what is there now may be its doing
+            now |= {b.get("book_uuid") for b in rows if b.get("outcome") == "already"}
+        sent |= now
+        unsure = any(b.get("tried") for b in rows) or (note.get("begun") and out.get("status") != "delivered")
+        self._note_keys(req, {"pages": sorted(shown | pages), "sent": sorted(sent), **({"begun": True} if unsure else {})})
+        books = [{"book_uuid": b.get("book_uuid"), "outcome": b.get("outcome"),
+                  **({k: b[k] for k in ("code", "reason") if b.get(k)} if b.get("outcome") == "refused" else {})}
+                 if b.get("book_uuid") not in sent or b.get("outcome") in ("delivered", "already") else
+                 {"book_uuid": b["book_uuid"], "outcome": "delivered"} for b in rows]       # a key that went stays said
+        books += [{"book_uuid": b, "outcome": "delivered"} for b in sorted(sent - {r["book_uuid"] for r in books})]
+
+        def file(status: str, result: dict) -> Optional[str]:
+            try:
+                book.update_request_status(req["uuid"], status, created_at=req["created_at"], signer=ctx.signer,
+                                           committed_at=self.now()[:10], result=result, expect_status=req.get("status"))
+            except Exception as e:  # noqa: BLE001 — the keys are out whatever becomes of the record
+                return f"{type(e).__name__}: {str(e)[:200]}"
+            return None
+        if out.get("status") != "delivered":
+            why, unfiled = out.get("reason") or out.get("status"), None
+            again = (f". If they may read that page, the custodian approves again with index_page_ok={sorted(pages)}: the key "
+                     f"is then given") if pages else ""
+            if sent:
+                unfiled = file("in_progress", {"request_keys": {"outcome": "sent_to_custodian", "reason": out.get("reason"),
+                                                                "books": books}})
+            held = [str(b.get("book_uuid")) for b in rows if b.get("outcome") == "already" and b.get("book_uuid") not in sent]
+            raise RuntimeError(f"{'PARTLY' if sent else 'not'} carried out: {why}"
+                               + (f". Delivered already: {', '.join(sorted(sent))}" if sent else "")
+                               + (f". Held before: {', '.join(held)}" if held else "")
+                               + (f". That could not be filed on the request ({unfiled})" if unfiled else "") + again)
+        # where the namespace is goes to the requester alone, in their own book: others can read the request
+        from custodian_toolbox.tools.seat_keys import namespace_reply
+        text = namespace_reply(out)
+        untold = self._send_reply(req, {"status": "done"}, text, seams) if text else None
+        result = {"request_keys": {"outcome": "delivered", "books": books}}      # as the processor's own rule records it
+        unfiled = file("done", result)
+        if unfiled:
+            raise RuntimeError(f"the keys were given, but that could not be filed on the request ({unfiled}): approve again to "
+                               f"file it, or close it with a note")
+        self._note_keys(req, None)
+        return {"request": req.get("uuid"), "kind": "request_keys", "status": "done", "result": result,
+                "note": out.get("reason"), **({"untold": untold} if untold else {})}
+
+    def _keys_note(self, req: dict) -> dict:
+        """What this machine noted about THIS key request: `{pages: shown to the custodian, sent: keys that went, begun}`."""
+        note = self._state(str(req.get("uuid") or "")).get("keys") or {}
+        return {k: v for k, v in note.items() if k != "ask"} if note.get("ask") == self._ask(req) else {}
+
+    def _note_keys(self, req: dict, note: Optional[dict]) -> None:
+        """Beside whatever else is on record under the uuid (the filer picks it), never in its place."""
+        uuid = str(req["uuid"])
+        rest = {k: v for k, v in self._state(uuid).items() if k != "keys"}
+        self._save(uuid, {**rest, **({"keys": {**note, "ask": self._ask(req)}} if note else {})})
 
     # ---- deliver_message (organization plan D3): release or drop a held message ---------------------------------
 
@@ -1064,64 +1453,307 @@ class Requests:
                        **({"owning_project": project} if project else {}), "purpose": p.get("purpose") or "",
                        "request_uuid": req.get("uuid"), "deliver": seams.get("key"),
                        # the custodian's own approval: D13's own-namespace limit is a STANDING rule's, never a human's
-                       "own_namespace_only": False, **ledger}
+                       "own_namespace_only": False,
+                       # and it is a person's approval of this one request, which a SEALED namespace asks for
+                       "sealed_namespace_ok": True, **ledger}
         if p.get("writer") is not None:
             tool_params.update(writer=p["writer"], request=req)      # the tool checks the two agree
         return "create_book", tool_params
 
+    @staticmethod
+    def _ask(req: dict) -> dict:
+        """What a by-hand approval was of, kept in its record."""
+        return {k: req.get(k) for k in ("requester", "kind", "target", "created_at", "params")}
+
+    def _state_of(self, req: dict) -> dict:
+        """The record of a by-hand approval of THIS ask, or {}. The filer picks the uuid, and it is no secret, so a record
+        under it may be of another ask: a finished one filed again (a recorded approval always moves the request off
+        `pending`), or one with other contents. A record with no `ask` is an older toolbox's: once filed `done`, whatever
+        is open under its uuid now is another ask (the filer picks the status too). What that one made is never told or recorded for this one: the tool runs,
+        and decides by its own check of who the uuid was carried out for."""
+        st = self._state(str(req.get("uuid") or ""))
+        finished = st.get("recorded") and (req.get("status") == "pending" or (
+            "ask" not in st and (st.get("executed") or {}).get("status") == "done"))
+        made = (st.get("executed") or {}).get("result") or {}
+        if "ask" not in st and made.get("book_uuid") and not (made.get("path") or made.get("namespace")):
+            return {}                               # the Executor's record, of a book in no namespace: never a by-hand ask's
+        if finished or st.get("ask", self._ask(req)) != self._ask(req):
+            return {}
+        return st
+
+    def _send_reply(self, req: dict, done: dict, text: str, seams: dict) -> Optional[str]:
+        """Deliver the reply into the requester's own book, where their Reading Room reads it; None when it is there,
+        else why not. It is one leaf per request, so sending it again replaces it."""
+        from physical.requests import respond_to_request
+        if seams.get("response") is None:
+            return "nothing here can deliver a reply"
+        try:
+            # `answered` leaves the exchange open: the book is made and its key is still to come
+            sent = seams["response"](respond_to_request(req, text, at=self.now(),
+                                                        status="closed" if done["status"] == "done" else "answered"))
+        except Exception as e:  # noqa: BLE001 — what was made stands; the custodian is told, and can send it again
+            return f"{type(e).__name__}: {str(e)[:200]}"
+        return None if sent else "no principal book of theirs could be opened and verified"
+
     def _approve_by_hand(self, ctx: Any, book: Any, req: dict, *, again: bool = False) -> dict:
         """Carry out a `create_namespace` or a namespace `create_book` the custodian approved, with the toolbox's own
         tool (NS1c) — after proving the requester filed it. Recorded as BEGUN before the tool runs and EXECUTED right
-        after, then the status is filed on the request (signed by the custodian), like the processor's kinds. Both
-        tools adopt what an earlier run of the same request made, so "Approve again" never makes a second one."""
+        after. Then the requester is SENT where it is (their Reading Room learns of a namespace only from that reply),
+        and only then is the status filed on the request (signed by the custodian), like the processor's kinds: a
+        request filed `done` leaves the inbox, so a reply lost after that could never be sent. A reply that did not
+        arrive leaves the request in progress, and "Approve again" sends the reply alone. Both tools adopt what an
+        earlier run of the same request made, so "Approve again" never makes a second one."""
         kind, uuid, seams = req.get("kind"), str(req.get("uuid") or ""), self._seams_of(ctx, book)
         self._filed_by_requester(seams, req)
-        st = self._state(uuid)
-        if st.get("executed"):                      # carried out before; only its status did not get recorded
+        st, seat, ask = self._state_of(req), None, {"ask": self._ask(req)}
+        if st.get("executed"):                      # carried out before; only its reply or its status is left
             done = st["executed"]
+            rec = {**ask, "executed": done, "reply": st.get("reply") or fulfilment_reply(kind, done.get("result")),
+                   **({"told": st["told"]} if st.get("told") else {})}
         else:
             if st.get("begun") and not again:
                 raise ValueError("an approval of this request began and did not report back: check what it made, then "
                                  "approve again (the tool adopts what that run made; it never makes a second one)")
+            self._still_theirs()                    # `_approve` looked at the record under this uuid, maybe another ask's
+            other = {} if st else self._state(uuid)
             name, tool_params = self._by_hand_params(ctx, req, seams)
-            self._save(uuid, {"begun": self.now()})
+            self._save(uuid, {"begun": self.now(), **ask})
             out = self._tool(name, ctx, tool_params)
             status = _STATUS.get(str(out.get("status")))
             if status is None or status == "rejected":
-                self._save(uuid, {})                # not carried out: the request stays open
+                self._save(uuid, other)             # not carried out: the request stays open, another ask's record too
                 raise RuntimeError(f"not carried out: {out.get('reason') or out.get('status')}")
             if name == "create_namespace":
                 result = {k: out.get(k) for k in ("path", "channel_id", "book_uuid") if out.get(k) is not None}
                 result["admin_seated"] = bool(out.get("admin_seated"))
             else:
-                b = out.get("book") or {}
+                b, seat = out.get("book") or {}, out.get("sealed_seat")
                 result = {"book_uuid": b.get("book_uuid"), "channel_id": b.get("channel_id"),
                           "namespace": out.get("namespace"), "namespace_channel": out.get("namespace_channel"),
                           "project": out.get("project")}
                 if out.get("writer"):
                     result["writer"] = out["writer"]
             done = {"status": status, "result": result}
-            self._save(uuid, {"begun": st.get("begun") or self.now(), "executed": done})
-        book.update_request_status(req["uuid"], done["status"], created_at=req["created_at"], signer=ctx.signer,
-                                   committed_at=self.now()[:10], result=done.get("result"))
-        self._save(uuid, {"executed": done, "recorded": self.now()})
+            rec = {**ask, "executed": done, "reply": fulfilment_reply(kind, result, out.get("reason"))}
+            self._save(uuid, {"begun": st.get("begun") or self.now(), **rec})
+        # the custodian's own act (the setup files its namespaces so) has nobody else to tell, and nothing is sent to
+        # an address that was rotated
+        tell, untold = req.get("requester") != self.custodian and not self._rotated(), None
+        if tell and not rec.get("told"):
+            untold = self._send_reply(req, done, rec["reply"], seams)
+            if untold is None:
+                rec["told"] = self.now()
+                self._save(uuid, {**({"recorded": st["recorded"]} if st.get("recorded") else {"begun": self.now()}), **rec})
+        status = "in_progress" if untold else done["status"]
+        if not (untold and st.get("recorded") and req.get("status") == status):        # said on the request already
+            book.update_request_status(req["uuid"], status, created_at=req["created_at"], signer=ctx.signer,
+                                       committed_at=self.now()[:10], result=done.get("result"))
+        self._save(uuid, {**rec, "recorded": self.now()})
         note = None
         if kind == "create_book" and done["status"] == "in_progress":
             note = ("the book is made, but its key could not be sealed to them yet (no verified principal): give them "
                     "access on the Books page once they have joined through a Reading Room")
-        return {"request": uuid, "kind": kind, **done, "note": note}
+        if seat:                                    # the custodian was in a sealed namespace, or still is: said
+            note = f"{note}. {seat}" if note else seat
+        if self._rotated() and not rec.get("told"):
+            left = "nothing was sent to the requester: their address was rotated"
+            note = f"{left}. {note}" if note else left
+        if untold:
+            left = (f"it is made, but the reply that says where did NOT reach {req.get('requester')} ({untold}), so their "
+                    "Reading Room does not show it yet: approve again to send the reply alone (nothing is made twice), "
+                    "or close it with a note")
+            note = f"{left}. {note}" if note else left
+        return {"request": uuid, "kind": kind, **done, "status": status,
+                **({"delivered": untold is None} if tell else {}), "note": note}
+
+    # ---- design_namespaces: one approval of one plan, then one chain write per step ------------------------------
+
+    def _design_common(self) -> dict:
+        if self._dep is None:
+            raise ValueError("this toolbox is not told its archive's coordinates, so it cannot build a design")
+        return {"request_book": self.rb, "request_channel": self.rc, "deployment": self._dep(),
+                "inventory_book_uuid": self.inv, "inventory_channel": self.inv_ch, "keyring_path": self.keyring_path,
+                "custody_book_uuid": self.inv, "custody_channel": self.inv_ch}
+
+    @staticmethod
+    def _design_view(job: dict) -> dict:
+        """Where a design's job stands, for the inbox: never the whole record."""
+        rows = job.get("undo") if job.get("undo") is not None else job.get("steps") or []
+        cur = next((s for s in rows if s.get("state") not in ("done", "skipped")), None)
+        return {"state": job.get("state"), "done": sum(s.get("state") in ("done", "skipped") for s in rows),
+                "steps": len(rows), "why": job.get("why"),
+                "step": {k: cur.get(k) for k in ("id", "state", "why") if cur.get(k)} if cur else None}
+
+    def design_plan(self, ctx: Any, params: dict) -> dict:
+        """A read: what approving this design would do, and the `plan_digest` an approval carries. `request_book` names
+        the operator's own book, as every act on a row of one does."""
+        return self._where(ctx, params)._design_plan(ctx, params)
+
+    def _design_plan(self, ctx: Any, params: dict) -> dict:
+        self._still_theirs()
+        book = self._book(ctx)
+        req = self._current(book, str(params.get("uuid") or ""), str(params.get("digest") or ""))
+        if req.get("kind") != "design_namespaces":
+            raise ValueError("only a namespace design has a plan")
+        seams = self._seams_of(ctx, book)
+        out = self._tool("design_plan", ctx, {"request": req, "bind_requester": seams["bind"],
+                                              "wrap_keys": seams.get("wrap"), **self._design_common()})
+        return {"request": req.get("uuid"), **{k: v for k, v in out.items() if k != "tool"}}
+
+    @staticmethod
+    def _design_claimed(job: dict) -> bool:
+        """Did it claim its request, or open its mark in the ledger (an undo does, also when the claim's answer was lost)?"""
+        return any(s.get("id") in ("@request:claim", "undo:@request:undo_begin") and s.get("state") in ("done", "skipped")
+                   for s in [*(job.get("steps") or ()), *(job.get("undo") or ())])
+
+    @staticmethod
+    def _design_may_be_answered(job: dict, req: dict, status: str) -> None:
+        """A note never strands a half-built design: once a job holds the request, it is answered by hand only when
+        nothing is left to build or undo (the job's own reply could not be sent)."""
+        if req.get("status") == "pending" and not Requests._design_claimed(job):
+            return                                          # (this act holds the one-writer lock) the job never claimed it, so nothing was made
+        claim = ((req.get("result") or {}).get("design_job") or {}).get("id")
+        if not Requests._design_claimed(job) and (req.get("kind") != "design_namespaces" or claim != job.get("id")):
+            return                                          # another ask under its uuid now, or one that no job of ours holds
+        if req.get("status") == "pending" and job.get("state") in ("done", "undone"):
+            return                                          # filed again after its design was over
+        rows = job.get("undo") if job.get("undo") is not None else job.get("steps") or []
+        left = [s["id"].rsplit(":", 1)[-1] for s in rows if s.get("state") not in ("done", "skipped")]
+        if status != "closed" or set(left) - {"answer_begin", "deliver_reply", "over", "close_request"}:
+            raise ValueError("this design was approved and is part built: finish it (resume) or undo it (design_control)")
+
+    def _design_state(self, uuid: str, req: Optional[dict]) -> dict:
+        """The state file of a design's request. A job that never claimed the request is replaced when the design is
+        approved again; should its claim have landed late after all, the request names that job, so it is the one that
+        goes on. (It made nothing: a job makes nothing before it reads its own claim back.)"""
+        st = self._state(uuid)
+        claim = (((req or {}).get("result") or {}).get("design_job") or {}).get("id")
+        began = any(s["id"] == "@request:begin" and s.get("state") in ("done", "skipped")
+                    for s in (st.get("design") or {}).get("steps") or ())       # the ledger names this one: the request cannot
+        back = None if began else next((j for j in st.get("replaced") or () if claim and j.get("id") == claim), None)
+        if back is not None and (st.get("design") or {}).get("id") != claim:
+            rest = [j for j in st["replaced"] if j is not back] + ([st["design"]] if st.get("design") else [])
+            st = {**st, "design": back, "replaced": rest}
+            self._save(uuid, st)
+        return st
+
+    def _approve_design(self, ctx: Any, book: Any, req: dict, params: dict) -> dict:
+        """The custodian's one approval: it names the plan they saw (`plan_digest`), and says so when they accept seats
+        for addresses nobody could place (`accept_flags`) and the custodian's seat in a sealed namespace
+        (`sealed_namespace_ok`). The job is saved before the first step and after each one."""
+        uuid = str(req.get("uuid") or "")
+        st = self._design_state(uuid, req)
+        old = st.get("design")
+        if old and old.get("state") in ("done", "undone") and req.get("status") == "pending":
+            old = None                                      # filed again after its design was over: an approval of its own
+        if old and (self._design_claimed(old) or req.get("status") != "pending"     # one that never claimed the request
+                    or (req.get("result") or {}).get("design_job")):                # made nothing: approve anew
+            raise ValueError("this design was approved already: resume, stop or undo it (design_control)")
+        digest = params.get("plan_digest")
+        if not isinstance(digest, str) or not digest:
+            raise ValueError("a design is approved by its plan: look at it first (design_plan), then approve with that "
+                             "plan's plan_digest")
+        seams = self._seams_of(ctx, book)
+        self._filed_by_requester(seams, req)
+        out = self._tool("design_start", ctx, {
+            "request": req, "plan_digest": digest, "accept_flags": params.get("accept_flags") is True,
+            "sealed_namespace_ok": params.get("sealed_namespace_ok") is True,
+            "bind_requester": seams["bind"], "wrap_keys": seams.get("wrap"), "deliver_response": seams.get("response"),
+            **self._design_common()})
+        if out.get("status") != "started":
+            why = "; ".join(p.get("why") or "" for p in out.get("problems") or ()) or out.get("reason")
+            raise ValueError(f"not started: {why or out.get('status')}")
+        self._save(uuid, {"begun": self.now(), "design": out["job"],
+                          **({"replaced": [*(st.get("replaced") or []), old][-5:]} if old else {})})
+        return self._run_design(ctx, uuid, seams)
+
+    def _run_design(self, ctx: Any, uuid: str, seams: dict) -> dict:
+        """Steps until the job is over, stops or is paused. A process that dies here loses nothing: the record is at most
+        one step old, and every step reads what is there first."""
+        me = self._state_path(uuid)                         # one uuid may be an ask in two books
+        self._pausing.discard(me)
+        said = None
+        while True:
+            st = self._state(uuid)
+            job = st["design"]
+            if me in self._pausing and job.get("state") in ("running", "undoing"):
+                self._pausing.discard(me)
+                job = self._tool("design_control", ctx, {"job": job, "action": "pause"}).get("job") or job
+                self._save(uuid, {**st, "design": job})
+                continue                                    # one more call takes a temporary seat off
+            out = self._tool("design_step", ctx, {"job": job, "wrap_keys": seams.get("wrap"),
+                                                  "deliver_response": seams.get("response"), **self._design_common()})
+            if out.get("status") not in ("stepped", "idle"):
+                raise RuntimeError(f"the design stopped where it was: {out.get('reason') or out.get('status')}. Nothing "
+                                   f"is lost; resume it (design_control)")
+            job = out["job"]
+            self._save(uuid, {**st, "design": job, **({"recorded": self.now()} if job.get("state") in ("done", "undone")
+                                                      else {})})
+            if out["status"] == "idle":
+                break
+            if job.get("state") not in ("running", "undoing"):
+                step = out.get("step") or {}
+                if step.get("state") == "failed" and step.get("why") == said:
+                    break                                   # the same thing twice: a person looks
+                said = step.get("why")
+        return {"request": uuid, "kind": "design_namespaces", "status": job["state"], **self._design_view(job)}
+
+    def design_control(self, ctx: Any, params: dict) -> dict:
+        """The custodian's acts on an approved design: `resume` (with `look` after a step that needs one), `stop`,
+        `undo`. Resume and undo go on building or undoing in this same call. An operator whose address was rotated can
+        only have a design stopped or undone."""
+        return self._where(ctx, params)._design_control(ctx, params)
+
+    def _design_control(self, ctx: Any, params: dict) -> dict:
+        uuid, action = str(params.get("uuid") or ""), params.get("action")
+        st = self._state(uuid)
+        if st.get("replaced"):
+            asked = st["design"]["plan"]["request"]
+            from custodian_toolbox.design.steps import design_leaf
+            st = self._design_state(uuid, design_leaf(self._book(ctx), asked))     # whatever its requester filed there since
+        job = st.get("design")
+        if not job:
+            raise ValueError("no design of that request was approved here")
+        if action == "resume" and job.get("undo") is None:
+            self._still_theirs()
+        if job.get("state") in ("running", "undoing") and action in ("resume", "undo"):
+            # the toolbox stopped mid-run (this act holds the one-writer lock, so nothing else is stepping it)
+            job = self._tool("design_control", ctx, {"job": job, "action": "pause"}).get("job") or job
+        out = self._tool("design_control", ctx, {"job": job, "action": action,
+                                                 **({"look": params["look"]} if params.get("look") else {})})
+        if out.get("status") != "ok":
+            raise ValueError(str(out.get("reason") or out.get("status")))
+        self._save(uuid, {**st, "design": out["job"]})
+        return self._run_design(ctx, uuid, self._seams_of(ctx, self._book(ctx)))
+
+    def design_pause(self, ctx: Any, params: dict) -> dict:
+        """Stop a running design after the step it is on. It signs nothing, reads no chain and does not wait for the run:
+        the state file of that request in that book says whether there is a design."""
+        import copy
+        uuid, own = str(params.get("uuid") or ""), str(params.get("request_book") or "")
+        view = self
+        if own not in ("", self.rb):
+            view = copy.copy(self)
+            view.rb, view._own = own, {}
+        if not view._state(uuid).get("design"):
+            raise ValueError("no design of that request was approved here")
+        self._pausing.add(view._state_path(uuid))
+        return {"request": uuid, "status": "pausing"}
 
     def discover_choices(self, ctx: Any, params: dict) -> dict:
         """What the custodian may pick from to answer a discover ask: the ledger's projects, or one project's
         books. Only what is picked is ever shared (share_discovery seals exactly that list)."""
+        return self._where(ctx, params)._discover_choices(ctx, params)
+
+    def _discover_choices(self, ctx: Any, params: dict) -> dict:
         book = self._book(ctx)
         req = self._current(book, str(params.get("uuid") or ""), str(params.get("digest") or ""))
         return {"request": self._ask_view(req), "choices": self._choices(ctx, req)}
 
-    @staticmethod
-    def _ask_view(req: dict) -> dict:
+    def _ask_view(self, req: dict) -> dict:
         return {"uuid": req.get("uuid"), "requester": req.get("requester"), "scope": (req.get("params") or {}).get("scope"),
-                "project_uuid": (req.get("params") or {}).get("project_uuid"), "digest": ask_digest(req)}
+                "project_uuid": (req.get("params") or {}).get("project_uuid"), "digest": self._digest(req),
+                **({"request_book": self.rb} if self._own is not None else {})}
 
     def _choices(self, ctx: Any, req: dict) -> list:
         if req.get("kind") != "discover":
@@ -1152,6 +1784,10 @@ class Requests:
     def share(self, ctx: Any, params: dict) -> dict:
         """Answer a discover ask with exactly the entries the custodian picked: sealed into the requester's own
         book (their /discovery lane), then the ask closed with a count (never the coordinates)."""
+        return self._where(ctx, params)._share(ctx, params)
+
+    def _share(self, ctx: Any, params: dict) -> dict:
+        self._still_theirs()
         book = self._book(ctx)
         req = self._current(book, str(params.get("uuid") or ""), str(params.get("digest") or ""))
         picked = [str(x) for x in (params.get("picked") or [])]
@@ -1254,6 +1890,8 @@ class Requests:
 
     def tools(self) -> dict:
         return {"requests": self.requests, "approve_request": self.approve_request,
+                "design_plan": self.design_plan, "design_control": self.design_control,
+                "design_pause": self.design_pause,
                 "prepare_namespace": self.prepare_namespace, "namespace_request": self.namespace_request,
                 "reject_request": self.reject_request, "discover_choices": self.discover_choices,
                 "share": self.share, "top_up_unsettled": self.top_up_unsettled,
@@ -1349,7 +1987,9 @@ class Books:
             raise ValueError("a book belongs to a project or a namespace, and the act names itself (request_uuid)")
         out = self._run("create_book", ctx, {
             "requester": self.adm.custodian, "configurator": self.adm.custodian,
-            **({"owning_project": project} if project else {}), **({"namespace": ns} if ns else {}),
+            **({"owning_project": project} if project else {}),
+            # the custodian's own hand on this one act, which a SEALED namespace asks for
+            **({"namespace": ns, "sealed_namespace_ok": True} if ns else {}),
             "purpose": str(params.get("purpose") or ""), "request_uuid": rid, **self._custody}) or {}
         if out.get("status") in ("routed", "refused", "failed"):
             raise ValueError(str(out.get("reason") or out.get("status")))
@@ -1425,8 +2065,12 @@ class Books:
             raise ValueError(f"the key cannot be sealed to them: {check.get('reason')}. Nothing was signed; give "
                              "access again once they have joined, or choose to seat them without the key")
         seats = (["actant", "listener"] if access == "write" else ["listener"])
-        for tier in seats:
-            self._run("grant", ctx, {"channel_id": channel, "address": address, "tier": tier})
+        for n, tier in enumerate(seats):
+            out = self._run("grant", ctx, {"channel_id": channel, "address": address, "tier": tier})
+            if isinstance(out, dict) and out.get("status") in ("routed", "failed", "refused"):
+                raise ValueError(f"{out.get('reason') or 'the seat was refused'}; "
+                                 + ("they CAN already write to the book, though not read it; " if n else "")
+                                 + "the key was not sealed")
         delivered, why = False, check.get("reason")
         if check.get("receivable"):
             try:
@@ -1590,7 +2234,7 @@ def _request_seams(ctx: Any, req: "Requests", book: Any) -> dict:  # pragma: no 
     key = KeyDeliverer(stack, ctx.signer, verify=verify,
                        seat_registry={"custodian_principal_book": req.inv, "custodian_principal_channel": req.inv_ch},
                        after_delivered=_catch_up_after_key(ctx))
-    return {"bind": bind, "key": key.try_deliver,
+    return {"bind": bind, "key": key.try_deliver, "wrap": key,      # `wrap`: seals a key, writes nothing (a design's reply)
             "response": ResponseDeliverer(stack, ctx.signer, verify=verify).try_deliver,
             "discovery": DiscoveryDeliverer(stack, ctx.signer, verify=verify).try_deliver}
 
@@ -1775,13 +2419,20 @@ def _post_office_releaser() -> Callable:  # pragma: no cover — live
     return make
 
 
+def routed_reasons(rows: Any) -> dict:
+    """`{uuid: reason}` of the shared request book's rows, and `{(book, uuid): reason}` of an operator's own book's (a row
+    that names a `request_book`): the same uuid may be in both, where only one was routed."""
+    return {(e["request_book"], e["uuid"]) if e.get("request_book") else e["uuid"]: e.get("route_reason") for e in rows
+            if isinstance(e, dict) and e.get("uuid")}
+
+
 def _processor_routed() -> dict:  # pragma: no cover — live
     """{uuid: reason} of the requests the request processor routed to the custodian (its GET /routed)."""
     import json as _json
     import urllib.request
     with urllib.request.urlopen(f"{os.environ['TOOLBOX_PROCESSOR_URL'].rstrip('/')}/routed", timeout=10) as r:
         rows = _json.loads(r.read() or b"[]")
-    return {e.get("uuid"): e.get("route_reason") for e in rows if isinstance(e, dict) and e.get("uuid")}
+    return routed_reasons(rows)
 
 
 def _join_accept_live(ctx: Any, params: dict, *, on_provisioned, verify, apply_invite) -> dict:  # pragma: no cover
@@ -1954,7 +2605,7 @@ def live_app():  # pragma: no cover — wires the live chain, stores and the sto
                    keyring_path=os.environ.get("MNEM_KEYRING_PATH", ""), state_dir=os.environ["TOOLBOX_STATE_DIR"],
                    index_url=os.environ.get("MNEM_SHARED_INDEX_URL", ""), routed=_processor_routed,
                    releaser=_post_office_releaser() if os.environ.get("POSTOFFICE_BUCKET") else None,
-                   postoffice=os.environ.get("POSTOFFICE_ADDRESS") or None)
+                   postoffice=os.environ.get("POSTOFFICE_ADDRESS") or None, deployment=lambda: adm.dep)
     books = Books(admissions=adm, keyring_path=os.environ.get("MNEM_KEYRING_PATH", ""), folder_gate=_folder_gate(deployment))
     people = People(admissions=adm)
     seat_terms = SeatTerms(processor_url=os.environ.get("TOOLBOX_PROCESSOR_URL", ""), token=token)

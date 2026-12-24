@@ -174,6 +174,14 @@ def main(argv=None) -> int:
         print("\n".join(checklist), file=sys.stderr)
         return 0
 
+    # Their request book is asked for before a GRANT writes anything: a refusal in (c) would leave the role given and the
+    # whoami not. A revoke is never held up by it: taking the role away comes first.
+    if not args.revoke:
+        seed.request_book_for(stack, signer, args.operator)
+
+    if args.revoke:
+        print("\n".join(checklist), file=sys.stderr)       # first: whatever stops below, the seats and keys are still to be taken
+
     # (a) ensure the local type (idempotent) + (b) mutate the app_role table
     stack.inventory.define_app_role_type(signer=signer, committed_at=now)
     if args.revoke:
@@ -194,7 +202,8 @@ def main(argv=None) -> int:
           f"(projects: {projected['whoami']['projects']})", file=sys.stderr)
 
     # (d) the reconciliation checklist — NEVER executed here
-    print("\n".join(checklist), file=sys.stderr)
+    if not args.revoke:
+        print("\n".join(checklist), file=sys.stderr)
     return 0
 
 

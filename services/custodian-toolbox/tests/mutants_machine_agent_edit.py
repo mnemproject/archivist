@@ -50,7 +50,7 @@ MUTANTS = [
     ("M28 unchanged re-confirm writes", SRC, "    if unchanged:\n        return _out(tool_name, \"done\"", "    if False:\n        return _out(tool_name, \"done\""),
     ("M29 anchor not pinned", SRC, "_pinned_anchor(db, root, signer=signer, now=stamp)", "db.anchor(signer=signer, committed_at=stamp)"),
     ("M30 each copy anchored on its own", SRC, "committed_at=stamp,\n                                                                   anchor=False)", "committed_at=stamp)"),
-    ("M31 root read after the records", SRC, "        root = _anchored_root(db)                    # the base the one anchor is pinned to, read before the records\n        records = dm.person_records(db, person)\n", "        records = dm.person_records(db, person)\n        root = _anchored_root(db)\n"),
+    ("M31 pinned to a root it did not read", SRC, '        db, root = _settled(lambda: directory_book(getattr(ctx.stack, "raw", ctx.stack), deployment))\n', '        db = directory_book(getattr(ctx.stack, "raw", ctx.stack), deployment)\n        root = db.archiver.mnembook.channel_custodian_metadata(db.channel_id) or ""\n'),
     ("M32 failed write reported done", SRC, '        return _out(tool_name, "failed", anchor_failure(', '        return _out(tool_name, "done", anchor_failure('),
     ("M33 directory unavailable written through", SRC, '        return refused(str(exc), "routed")\n    except Exception as exc:  # noqa: BLE001\n        return refused(f"the directory could not be read', '        return refused(str(exc), "routed")\n    except KeyboardInterrupt as exc:  # noqa: BLE001\n        return refused(f"the directory could not be read'),
     ("M34 refusal reason unbounded", SRC, "    return str(value)[:n]", "    return str(value)"),

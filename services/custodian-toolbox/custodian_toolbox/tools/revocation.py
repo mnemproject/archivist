@@ -35,7 +35,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from ..registry import tool
-from .onboarding import AnchorRaised, ConcurrentChange, _anchored_root, _now_iso, _open_loaded, _pinned_anchor
+from .onboarding import SETTLE_TRIES, AnchorRaised, ConcurrentChange, _now_iso, _open_settled, _pinned_anchor
 
 NOTE = ("taking an address off a book's ACL does not take back a content key it already holds — the books in "
         "key_exposure may need re-keying; that is a separate, explicit act")
@@ -125,11 +125,14 @@ def _open_directory(ctx: Any, directory: dict, deployment: dict):
 
     stack = getattr(ctx.stack, "raw", ctx.stack)
     stack = stack() if callable(stack) else stack
-    db = _open_loaded(stack, str(directory["uuid"]), int(directory["channel"]))
-    root = _anchored_root(db)
+    db, root = _open_settled(stack, str(directory["uuid"]), int(directory["channel"]))
     people = di.IdentityDirectory(di.databook_transport(db, signer=ctx.signer), key=db.key,
                                   genesis=deployment["genesis"], deployment=deployment["deployment_name"])
     return db, root, people
+
+
+class _Unread(Refused):
+    """The chain could not be read: nothing was judged and nothing removed, so the same request may simply run again."""
 
 
 def _revoke(ctx: Any, address: str, *, deployment: dict, dry_run: bool) -> dict:
@@ -143,7 +146,7 @@ def _revoke(ctx: Any, address: str, *, deployment: dict, dry_run: bool) -> dict:
     except Refused:
         raise
     except Exception as exc:  # noqa: BLE001 — a chain read that failed is a refusal, never a traceback
-        raise Refused(f"could not read the chain's access lists ({type(exc).__name__})") from None
+        raise _Unread(f"could not read the chain's access lists ({type(exc).__name__})") from None
     base = {"address": address, "key_exposure": sorted(set(plan["channels"]) | set(plan["protected"])),
             "protected": plan["protected"], "note": NOTE}
     if dry_run:
@@ -156,7 +159,7 @@ def _revoke(ctx: Any, address: str, *, deployment: dict, dry_run: bool) -> dict:
     try:
         after = _seats(mb, address, plan["channels"])
     except Exception as exc:  # noqa: BLE001
-        return {**base, "status": "failed", "removed": None, "still_on": None,
+        return {**base, "status": "failed", "removed": None, "still_on": None, "unread_channels": plan["channels"],
                 "reason": f"the access lists could not be read back ({type(exc).__name__}) — check them before "
                           f"re-driving"}
     removed = [{"channel_id": c, "seat": s} for c, s in plan["seats"] if (c, s) not in after]
@@ -182,6 +185,77 @@ def _mark(people: Any, handle: str, address: str, *, actor: str, now: str, reaso
     if row is not None and row["status"] != "revoked":
         people.set_address_status(handle, address, "revoked", actor=actor, now=now, reason=reason,
                                   request=request)
+
+
+def _record_revoked(ctx: Any, directory: dict, deployment: dict, address: str, *, now: str, reason: Optional[str],
+                    request: Optional[str]) -> Optional[str]:
+    """Mark `address`, already off the chain, `revoked` in the directory AS IT NOW STANDS, and anchor. Returns its
+    person's handle, or None when the directory does not hold it. The removals take blocks, so the directory often
+    moves meanwhile: a lost anchor opens it again and marks again, up to `SETTLE_TRIES` times (the mark only ever says
+    `revoked`), then `ConcurrentChange`."""
+    for left in reversed(range(SETTLE_TRIES)):
+        db, root, people = _open_directory(ctx, directory, deployment)
+        who = people.resolve(address)
+        if who is None:
+            return None
+        _mark(people, who["handle"], address, actor=getattr(ctx.signer, "ss58_address", None) or "custodian",
+              now=now, reason=reason, request=request)
+        try:
+            _pinned_anchor(db, root, signer=ctx.signer, now=now)
+            return who["handle"]
+        except ConcurrentChange:
+            if not left:
+                raise
+    raise AssertionError("unreachable")
+
+
+def _merged_away(people: Any, handle: str) -> Optional[str]:
+    """Why `handle`, merged into someone else, cannot be revoked here, or None: their addresses are that person's now,
+    beside ones this act would never look at, and marking them again would overwrite the record of the merge."""
+    if (people.actant(handle) or {}).get("status") != "retired":
+        return None
+    into = people.merged_into(handle)
+    return f"this person was merged into {into or 'someone else'}: revoke {into or 'that person'} instead"
+
+
+def _record_person_revoked(ctx: Any, directory: dict, deployment: dict, handle: str, off: list, *, now: str,
+                           reason: Optional[str]) -> Optional[str]:
+    """Mark every address in `off` (all already off the chain) and then the person `revoked`, in the directory AS IT NOW
+    STANDS, and anchor; a lost anchor does it again, as `_record_revoked` does. None when recorded, else why nothing
+    was: the person was merged into someone else meanwhile, or given another address, whose seats nobody has looked
+    at."""
+    actor = getattr(ctx.signer, "ss58_address", None) or "custodian"
+    for left in reversed(range(SETTLE_TRIES)):
+        db, root, people = _open_directory(ctx, directory, deployment)
+        doc = people.identity(handle)
+        if doc is None:
+            return "the directory no longer lists this person"
+        merged = _merged_away(people, handle)
+        if merged:
+            return merged
+        new = [a["address"] for a in doc["addresses"] if a["address"] not in off]
+        if new:
+            return f"{len(new)} address(es) were added to this person meanwhile and may still have access: run it again to finish"
+        for addr in off:
+            _mark(people, handle, addr, actor=actor, now=now, reason=reason, request=None)
+        if people.identity(handle).get("status") != "revoked":
+            people.update(handle, actor=actor, now=now, status="revoked")
+        try:
+            _pinned_anchor(db, root, signer=ctx.signer, now=now)
+            return None
+        except ConcurrentChange:
+            if not left:
+                raise
+    raise AssertionError("unreachable")
+
+
+def _says_revoked(ctx: Any, directory: dict, deployment: dict, address: str) -> Optional[bool]:
+    """Whether the directory, read again, shows `address` revoked; None when it cannot be read."""
+    try:
+        who = _open_directory(ctx, directory, deployment)[2].resolve(address)
+    except Exception:  # noqa: BLE001
+        return None
+    return who is not None and who["status"] == "revoked"
 
 
 def _cleanup(ctx: Any, result: dict, deployment: dict, now: str) -> dict:
@@ -218,16 +292,12 @@ def revoke_access(ctx: Any, *, address: str, deployment: dict, directory: Option
     if dry_run or out["status"] != "done" or not directory:
         return out
     try:
-        db, root, people = _open_directory(ctx, directory, deployment)
-        who = people.resolve(address)
-        if who is None:
+        handle = _record_revoked(ctx, directory, deployment, address, now=now, reason=reason, request=None)
+        if handle is None:
             out["directory"] = "not in the directory"
             return out
-        _mark(people, who["handle"], address, actor=getattr(ctx.signer, "ss58_address", None) or "custodian",
-              now=now, reason=reason, request=None)
-        _pinned_anchor(db, root, signer=ctx.signer, now=now)
         out["directory"] = "marked revoked"
-        out["handle"] = who["handle"]
+        out["handle"] = handle
     except ConcurrentChange:
         out["directory"] = "deferred: the directory changed concurrently — re-run to record it"
     except AnchorRaised as exc:
@@ -241,16 +311,23 @@ def revoke_access(ctx: Any, *, address: str, deployment: dict, directory: Option
 def revoke_person(ctx: Any, *, handle: str, deployment: dict, directory: dict, reason: Optional[str] = None,
                   dry_run: bool = False, committed_at: Optional[str] = None) -> dict:
     """The custodian revokes a PERSON: every active address off every channel, each marked `revoked`, then the
-    person's status. Done only when every address is fully off; otherwise `failed`, re-runnable."""
+    person's status. Done only when every address is fully off and that is recorded; otherwise `failed`, re-runnable.
+    The removals take blocks, so the record is made on the directory as it then stands."""
     now = committed_at or _now_iso()
     try:
-        db, root, people = _open_directory(ctx, directory, deployment)
+        people = _open_directory(ctx, directory, deployment)[2]
         doc = people.identity(handle)
+        merged = _merged_away(people, handle) if doc is not None else None
+    except ConcurrentChange:
+        return {"tool": "revoke_person", "status": "routed",
+                "reason": "the directory kept changing while it was read — nothing was written; run it again"}
     except Exception as exc:  # noqa: BLE001
         return {"tool": "revoke_person", "status": "routed",
                 "reason": f"could not open the directory ({type(exc).__name__}) — nothing was written"}
     if doc is None:
         return {"tool": "revoke_person", "status": "routed", "reason": f"no one with handle {handle} here"}
+    if merged:
+        return {"tool": "revoke_person", "status": "routed", "reason": f"{merged}; nothing was written"}
     # EVERY address, whatever the directory says: a status marked by hand never touched the chain, so an address
     # shown `revoked` may still be seated. The chain is checked for all of them.
     addresses = [a["address"] for a in doc["addresses"]]
@@ -273,24 +350,24 @@ def revoke_person(ctx: Any, *, handle: str, deployment: dict, directory: dict, r
     if any(r["status"] != "done" for r in results):
         cleanup()
         return {**out, "status": "failed", "reason": "not every address is off — re-run to finish"}
-    actor = getattr(ctx.signer, "ss58_address", None) or "custodian"
+    why = None
     try:
-        for addr in addresses:
-            _mark(people, handle, addr, actor=actor, now=now, reason=reason, request=None)
-        if people.identity(handle).get("status") != "revoked":
-            people.update(handle, actor=actor, now=now, status="revoked")
-        _pinned_anchor(db, root, signer=ctx.signer, now=now)
+        why = _record_person_revoked(ctx, directory, deployment, handle, addresses, now=now, reason=reason)
     except ConcurrentChange:
         cleanup()                                       # every address is off the chain: the commands go anyway
         return {**out, "status": "failed",
                 "reason": "every address is off the chain; the directory changed concurrently — re-run to record it"}
     except Exception as exc:  # noqa: BLE001 — the chain removals stand; the record is re-runnable
-        cleanup()
-        return {**out, "status": "failed",
-                "reason": "every address is off the chain; " + (
-                    f"recording it: {exc}" if isinstance(exc, AnchorRaised)
-                    else f"recording it failed ({type(exc).__name__}) — re-run")}
+        if not (isinstance(exc, AnchorRaised) and exc.landed):          # landed: it is recorded, only the call raised
+            cleanup()
+            return {**out, "status": "failed",
+                    "reason": "every address is off the chain; " + (
+                        f"recording it: {exc}" if isinstance(exc, AnchorRaised)
+                        else f"recording it failed ({type(exc).__name__}) — re-run")}
     cleanup()
+    if why:
+        return {**out, "status": "failed",
+                "reason": f"every address looked at is off the chain, but {why}"}
     return {**out, "status": "done"}
 
 
@@ -300,7 +377,12 @@ def remove_address(ctx: Any, *, request: dict, request_book: str, request_channe
     """Fulfil ONE APPROVED `remove_address`: the requester asked to remove one of THEIR OWN addresses (a lost
     device). Both must resolve to the same active person; the target must be active. Then the same revocation
     as `revoke_access`, recorded in the directory with the request's uuid, and the leaf settled — `done` only
-    when the address is fully off."""
+    when the address is fully off.
+
+    A request found again `in_progress` (an earlier run did not finish) can be refused by nobody else: with the target
+    already `revoked` it is finished whatever became of the requester since, and one that can no longer be fulfilled is
+    settled `failed` with its reason. It stays open while a seat is still on, and when an address is not in the directory
+    at all (it may be the wrong directory, and `failed` cannot be run again)."""
     from .governance import GRANT_APPROVED_STATUS, _settle_leaf, read_live_leaf  # noqa: PLC0415
 
     def routed(reason: str, **extra: Any) -> dict:
@@ -317,22 +399,44 @@ def remove_address(ctx: Any, *, request: dict, request_book: str, request_channe
     now = committed_at or _now_iso()
     target, requester = live.get("target"), live.get("requester")
     try:
-        db, root, people = _open_directory(ctx, directory, deployment)
+        _db, _root, people = _open_directory(ctx, directory, deployment)
         asker, gone = people.resolve(requester), people.resolve(target)
+    except ConcurrentChange:
+        return routed("the directory kept changing while it was read — nothing was written; run it again", uuid=uuid)
     except Exception as exc:  # noqa: BLE001
         return routed(f"could not open the directory ({type(exc).__name__}) — nothing was written")
-    if asker is None or gone is None or asker["handle"] != gone["handle"]:
-        return routed("a person removes only their own addresses — the requester and the address do not belong "
-                      "to the same person here; nothing was written", uuid=uuid)
-    if asker["status"] != "active" or asker["identity"].get("status", "active") != "active":
-        return routed("only an active address of an active person may remove an address; nothing was written",
-                      uuid=uuid)
-    if gone["status"] not in ("active", "pending"):
-        return routed(f"{target} is already {gone['status']}; nothing was written", uuid=uuid)
+    approved = live.get("status") == GRANT_APPROVED_STATUS
+
+    def refused(reason: str) -> dict:
+        if not approved:
+            return routed(f"{reason}; nothing was written", uuid=uuid)
+        why = (f"{reason}; an earlier run of this request may have taken some of its seats off — use revoke_access if "
+               "the rest must go too")
+        result = {"address": target, "outcome": "refused", "reason": why}
+        unsettled = _settle_leaf(book, uuid, created_at, "failed", ctx.signer, now, result,
+                                 expect_status=GRANT_APPROVED_STATUS)
+        return {"tool": "remove_address", "status": "failed", "uuid": uuid, "result": result, "reason": why,
+                **({"leaf_unsettled": "the request could not be settled as failed — run it again "
+                                      f"({unsettled.rpartition('(')[2]}"} if unsettled is not None else {})}
+    not_theirs = ("a person removes only their own addresses — the requester and the address do not belong to the same "
+                  "person here")
+    if asker is None or gone is None:
+        return routed(f"{not_theirs} (the directory does not list {requester if asker is None else target}); nothing was "
+                      "written", uuid=uuid)
+    if asker["handle"] != gone["handle"]:
+        return refused(not_theirs)
+    # an approved request found again: the mark landed and the settle did not, or the custodian revoked the address
+    # meanwhile. It goes on, so the leaf can be settled for what is true: the address is revoked
+    # already, so neither the requester's own standing nor the person's other addresses matter any more.
+    resumed = approved and gone["status"] == "revoked"
+    if not resumed and (asker["status"] != "active" or asker["identity"].get("status", "active") != "active"):
+        return refused("only an active address of an active person may remove an address")
+    if gone["status"] not in ("active", "pending") and not resumed:
+        return refused(f"{target} is already {gone['status']}")
     left = [a for a in gone["identity"]["addresses"] if a["status"] == "active" and a["address"] != target]
-    if not left:
-        return routed("this is the person's last active address — removing it would lock them out; the custodian "
-                      "revokes a person with revoke_person instead; nothing was written", uuid=uuid)
+    if not left and not resumed:
+        return refused("this is the person's last active address — removing it would lock them out; the custodian "
+                       "revokes a person with revoke_person instead")
     try:
         book.update_request_status(uuid, GRANT_APPROVED_STATUS, created_at=created_at,
                                    signer=ctx.signer, committed_at=now, result=None, expect_status=live.get("status"))
@@ -340,6 +444,10 @@ def remove_address(ctx: Any, *, request: dict, request_book: str, request_channe
         return routed(f"could not record the approval on request {uuid!r} ({type(exc).__name__}) — nothing removed")
     try:
         out = _revoke(ctx, target, deployment=deployment, dry_run=False)
+    except _Unread as exc:
+        return {"tool": "remove_address", "status": "failed", "uuid": uuid,
+                "result": {"address": target, "outcome": "not_run", "reason": str(exc)},
+                "reason": f"{exc}; nothing was removed in this run — the request stays in progress; run it again"}
     except Refused as exc:
         result = {"address": target, "outcome": "refused", "reason": str(exc)}
         _settle_leaf(book, uuid, created_at, "failed", ctx.signer, now, result, expect_status="in_progress")
@@ -349,17 +457,29 @@ def remove_address(ctx: Any, *, request: dict, request_book: str, request_channe
               else "partial", "removed": len(out.get("removed") or []), "still_on": len(out.get("still_on") or [])}
     if out["status"] == "done":
         try:
-            _mark(people, gone["handle"], target, actor=getattr(ctx.signer, "ss58_address", None) or "custodian",
-                  now=now, reason="removed at the person's request", request=uuid)
-            _pinned_anchor(db, root, signer=ctx.signer, now=now)
-        except AnchorRaised as exc:
-            result["directory"] = ("marked revoked (the anchor then raised)" if exc.landed else f"not known: {exc}")
+            if _record_revoked(ctx, directory, deployment, target, now=now, reason="removed at the person's request",
+                               request=uuid) is None:
+                result["directory"] = "not in the directory any more"
         except Exception as exc:  # noqa: BLE001 — the chain revocation stands
-            result["directory"] = f"deferred ({type(exc).__name__}) — re-run revoke_access to record it"
+            landed = isinstance(exc, AnchorRaised) and (
+                exc.landed or _says_revoked(ctx, directory, deployment, target))
+            if landed:
+                result["directory"] = "marked revoked (the anchor then raised)"
+            else:
+                # The directory shows the lost device ACTIVE, or may. The leaf stays `in_progress`, so running the
+                # request again removes nothing more and makes the mark.
+                result["directory"] = (f"not known: {exc}" if landed is None else f"deferred ({type(exc).__name__})"
+                                       ) + " — run the request again to record it"
+                return {"tool": "remove_address", "status": "failed", "uuid": uuid, "result": result, "detail": out,
+                        "reason": "every seat is off, but the directory " + (
+                            "could not be read back to see the address marked" if landed is None
+                            else "still shows the address active")
+                        + " — the request stays in progress; run it again to record it"}
     if out["status"] != "done":
         # A PARTIAL revoke leaves the leaf `in_progress` (fulfillable), so a re-run of this request finishes it.
         return {"tool": "remove_address", "status": "failed", "uuid": uuid, "result": result, "detail": out,
-                "reason": "not every seat is off yet — the request stays in progress; re-run it to finish"}
+                "reason": f"not every seat is off yet ({out.get('reason') or 'see detail'}) — the request stays in "
+                          "progress; re-run it to finish"}
     settled = _settle_leaf(book, uuid, created_at, "done", ctx.signer, now, result, expect_status="in_progress")
     final = {"tool": "remove_address", "status": "done", "uuid": uuid, "result": result, "detail": out}
     if settled is not None:

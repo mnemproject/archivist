@@ -68,6 +68,7 @@ from __future__ import annotations
 
 import os
 import re
+from time import sleep as _sleep
 from typing import Any, Optional
 
 from ..registry import tool
@@ -1287,52 +1288,224 @@ def _namespace_book_of(stack: Any, ledger: Any, ns_ch: int) -> tuple:
 
 class NamespaceSeatLeft(RuntimeError):
     """The custodian's temporary seat on a namespace could not be taken away. Never wrapped into a "safe to approve
-    again" message: the seat has to come off first (a standing seat governs the whole subtree, runtime 108)."""
+    again" message: the seat has to come off first (a standing seat governs the whole subtree, runtime 108).
+    Also raised when the seat was asked for, the answer was lost, and it is not on chain YET: it may still land."""
+
+
+#: After an `add_actant` whose answer was lost: how long to wait before each fresh look for a seat that landed late.
+_SEAT_RECHECK_S = (6.0, 12.0, 24.0)
+
+
+def _seat_creator_on_book(stack: Any, cid: int, *, configurator: Any, signer: Any, audit: list) -> None:
+    """Seat the custodian that configures a just-made BOOK channel as an actant on it, unless it already is.
+
+    Books only: a namespace channel is made with no standing custodian seat on purpose (runtime 108 — a namespace's
+    actants govern everything beneath it), and `create_namespace` does not come through here.
+
+    The pallet lets only a channel's configurator change its ACL, so the seat is added only when the signer IS the
+    configurator; any other signer is reported in the audit and left alone, never guessed at (a `CallForbidden`
+    here would fail a book that is otherwise complete). A failure of the add itself raises: the book would be
+    anchored on chain and invisible to every reader, and a quiet pass is how that went unnoticed before."""
+    client = stack.mnembook
+    if not configurator:
+        audit.append({"step": "custodian_seat_skipped", "channel_id": cid, "reason": "no configurator named"})
+        return
+    if _signer_address(signer) not in (configurator, signer):
+        # a real signer (it has an address) whose address is not the configurator: the pallet would refuse
+        audit.append({"step": "custodian_seat_skipped", "channel_id": cid, "actant": configurator,
+                      "reason": "the signer is not the channel's configurator"})
+        return
+    if configurator in client.channel_actants(cid):
+        audit.append({"step": "custodian_already_seated", "channel_id": cid, "actant": configurator})
+        return
+    client.add_actant(cid, configurator, signer=signer)
+    audit.append({"step": "seat_custodian_on_book", "channel_id": cid, "actant": configurator})
+
+
+#: The errors that say nothing was sent, or that the chain answered no. By name: they live in packages this module does
+#: not import. `ExtrinsicSentUnread` (sent, outcome unread) is a ChainError too and is deliberately NOT here.
+_REFUSED_OUTRIGHT = ("ChainError", "ExtrinsicNotSent", "ExtensionPayloadUnavailable", "SeatRefused", "ApprovalDenied",
+                     "SigningError")
+
+
+def _may_still_land(exc: Optional[BaseException]) -> bool:
+    """Did a submit fail in a way that leaves its outcome open? A refusal (the chain's, our own seat guard's,
+    or the signer's) is an answer; a timeout or a dropped connection is not."""
+    return exc is not None and type(exc).__name__ not in _REFUSED_OUTRIGHT
+
+
+def _sealed_by(client: Any, ns_ch: int) -> Optional[int]:
+    """The namespace whose seal covers `ns_ch`: itself, or the nearest sealed one above it (the rule `seat_custodian`
+    keeps: a seal covers its subtree). None = not sealed. A read that fails raises: unknown is never "not sealed"."""
+    if not hasattr(client, "is_sealed"):            # a chain from before seals
+        return None
+    if client.is_sealed(int(ns_ch)):
+        return int(ns_ch)
+    return next((int(a) for a in client.namespace_ancestors(int(ns_ch)) if client.is_sealed(int(a))), None)
+
+
+def _namespace_write_refusal(client: Any, ns_ch: int, me: str, *, approved: bool) -> Optional[str]:
+    """Why this hand may not write the records of namespace `ns_ch` — or None. ONE function for the check before a
+    book is made and the check before the write, so the two never disagree. Reads only; a read that fails raises.
+
+    SEALED: only on a person's approval of this very act (`approved`), whether or not this hand is on the channel at
+    this moment — a seat left by a run that died, or held for a second by another approved write, is not permission.
+    NOT SEATED: only the channel's configurator can seat this hand, so any other key can never finish the write."""
+    seal = _sealed_by(client, ns_ch)
+    if seal is not None and not approved:
+        under = "" if seal == int(ns_ch) else f" (it sits under sealed namespace ch{seal})"
+        return (f"namespace ch{ns_ch} is sealed{under} — writing in a sealed namespace is a human decision, and no person "
+                f"approved it for this act")
+    if me not in client.channel_actants(int(ns_ch)):
+        configurator = client.channel_configurator(int(ns_ch))
+        if configurator != me:
+            return (f"namespace ch{ns_ch} has no seat for this hand, and only its configurator ({configurator}) "
+                    f"may seat on it — this hand signs as {me}")
+    return None
 
 
 def _write_namespace_records_seated(stack: Any, ledger: Any, ns_ch: int, *, signer: Any, audit: list,
-                                    **kw: Any) -> dict:
+                                    committed_at: str, sealed_ok: bool = False,
+                                    request_uuid: Optional[str] = None, **kw: Any) -> dict:
     """`_write_namespace_records`, with this hand SEATED on the namespace channel for exactly the length of the write.
 
     A namespace made by `create_namespace` has NO seats but its admin's (runtime 108: a namespace's actants govern
     everything beneath it, so a standing custodian seat is refused on purpose), and the chain takes a write to the
-    namespace's own book only from an actant. So when this hand is not an actant: refuse first if the namespace is
-    SEALED or this hand is not its configurator (nothing seated), add the seat (`seat_custodian`), write, and ALWAYS
-    take it away again (`unseat_custodian`), on ANY exit including a kill signal and an `add_actant` that landed on
-    chain but raised on the way back (the seat is re-read and removed). A removal that fails raises
-    `NamespaceSeatLeft`, naming the channel. A seat this hand already held (an older namespace such as /mnembyte) is
-    left as found and the audit SAYS it was not added by this act: a seat we cannot prove we added is never ours to
-    remove, which also means a seat left by a crash is not removed by a re-run (it is reported, for a person)."""
+    namespace's own book only from an actant. So: refuse first (`_namespace_write_refusal`: a SEALED namespace without
+    a person's approval of this very act, or a hand that is not the configurator), then add the seat
+    (`seat_custodian`), write, and take it away again (`unseat_custodian`) on any exit this process lives to see: an
+    error, an interrupt, an `add_actant` that landed but raised on the way back (the seat is looked for again, for a
+    while). A removal that fails, or an add whose answer was lost, raises `NamespaceSeatLeft`, naming the channel.
+
+    On a SEALED namespace (or under one) the ledger is told first: an open `temporary_seat` note goes in before the
+    seat is asked for, and is closed once the seat is seen to be gone. A run that was killed, or could not remove its
+    seat, leaves the note open, and the next approved run finds both, uses the seat and removes it. (A note that
+    stayed open with no seat behind it can cost the custodian a seat given on purpose later: less authority, never
+    more, and the act says so.) An open note of ANOTHER address still seated (the custodian's key before a change) is
+    reported, not touched. A seat with NO open note (an
+    older namespace such as /mnembyte, one somebody gave the custodian on purpose) is left as found, and the audit
+    SAYS it was not added by this act."""
     client = stack.mnembook
     ch = int(ns_ch)
     me = _signer_address(signer)
-    if me in client.channel_actants(ch):
-        audit.append({"step": "custodian_already_seated", "channel_id": ch, "actant": me,
+    refused = _namespace_write_refusal(client, ch, me, approved=sealed_ok)
+    if refused:
+        raise RuntimeError(f"{refused}; nothing was seated and nothing was written")
+    sealed = _sealed_by(client, ch) is not None
+
+    def write() -> dict:
+        return _write_namespace_records(stack, ledger, ns_ch, signer=signer, committed_at=committed_at, **kw)
+
+    held = me in client.channel_actants(ch)
+    notes = ledger.list_temporary_seats(ch) if sealed or held else []
+    ours = [n for n in notes if n.get("address") == me]
+    for other in {str(n.get("address")) for n in notes} - {me}:
+        if other in client.channel_actants(ch):
+            audit.append({"step": "another_key_left_a_seat", "channel_id": ch, "actant": other, "sealed": True})
+    said = {"sealed": True} if sealed or ours else {}
+    if held and not ours:
+        audit.append({"step": "custodian_already_seated", "channel_id": ch, "actant": me, **said,
                       "note": "not added by this act, so not removed by it"})
-        return _write_namespace_records(stack, ledger, ns_ch, signer=signer, **kw)
-    sealed = client.is_sealed(ch) if hasattr(client, "is_sealed") else False
-    if sealed:
-        raise RuntimeError(f"namespace ch{ns_ch} is sealed and this hand holds no seat on it — seating a writer on a "
-                           f"sealed namespace is a human decision, so nothing was seated and nothing was written")
-    configurator = client.channel_configurator(ch)
-    if configurator != me:
-        raise RuntimeError(f"namespace ch{ns_ch} has no seat for this hand, and only its configurator ({configurator}) "
-                           f"may seat on it — this hand signs as {me}; nothing was seated and nothing was written")
-    audit.append({"step": "seat_custodian", "channel_id": ch, "actant": me, "temporary": True})
+        return write()
+
+    def note(recs: list) -> None:
+        ledger.file_temporary_seats(recs, signer=signer, committed_at=committed_at)
+
+    if held:
+        audit.append({"step": "custodian_seat_left_behind", "channel_id": ch, "actant": me, **said,
+                      "note": "noted by another run that has not removed it; this one does"})
+    else:
+        if sealed:
+            from physical.temporary_seat import build_temporary_seat  # noqa: PLC0415 — lazy
+            mine = build_temporary_seat(ch, me, "open", at=committed_at, request_uuid=request_uuid)
+            note([mine])                            # raises → nothing was seated
+            ours = [n for n in ours if n.get("uuid") != mine["uuid"]] + [mine]
+        audit.append({"step": "seat_custodian", "channel_id": ch, "actant": me, "temporary": True,
+                      **({**said, "by": "a person's approval of this request"} if sealed else {})})
+    again = ("; approving the same request again takes it away" if ours else "")
+    lost: Optional[BaseException] = None            # the add raised: whether it landed is not known
     try:
-        client.add_actant(ch, me, signer=signer)
-        return _write_namespace_records(stack, ledger, ns_ch, signer=signer, **kw)
+        if not held:
+            try:
+                client.add_actant(ch, me, signer=signer)
+            except BaseException as exc:
+                lost = exc
+                raise
+        return write()
     finally:
         # runs on BaseException too. If add_actant raised, the seat may still have landed: re-read, remove only
-        # what is there NOW (this act's own seat: we proved it was absent a moment ago).
+        # what is there NOW (this act's own seat: we proved it was absent a moment ago, or the open note says so).
+        open_question = _may_still_land(lost)
         try:
-            if me in client.channel_actants(ch):
-                client.remove_actant(ch, me, signer=signer)
-                audit.append({"step": "unseat_custodian", "channel_id": ch, "actant": me})
+            seated = me in client.channel_actants(ch)
+            if not seated and open_question:
+                try:
+                    for wait in _SEAT_RECHECK_S:
+                        _sleep(wait)
+                        seated = me in client.channel_actants(ch)
+                        if seated:
+                            break
+                except BaseException as stop:  # noqa: BLE001 — interrupted: one last look, then say it is open
+                    lost = stop
+                    seated = me in client.channel_actants(ch)
+            if seated:
+                try:
+                    client.remove_actant(ch, me, signer=signer)
+                except Exception:  # noqa: BLE001 — another run may have removed it first: gone is gone
+                    if me in client.channel_actants(ch):
+                        raise
+                audit.append({"step": "unseat_custodian", "channel_id": ch, "actant": me, **said})
         except Exception as exc:  # noqa: BLE001 — raised below as NamespaceSeatLeft, in place of whatever was in flight
             raise NamespaceSeatLeft(
                 f"the custodian ({me}) is STILL seated as an actant on namespace ch{ch} — remove it "
-                f"(remove_actant ch{ch} {me}) before anything else: {exc}") from exc
+                f"(remove_actant ch{ch} {me}) before anything else{again}: {exc}") from exc
+        if not seated and open_question:
+            raise NamespaceSeatLeft(
+                f"the custodian ({me}) asked for a seat on namespace ch{ch} and the answer was lost: it is not on "
+                f"chain now, but it may still land — look again before anything else{again}: {lost}") from lost
+        if ours:
+            from physical.temporary_seat import closed  # noqa: PLC0415 — lazy
+            try:
+                note([closed(n, at=committed_at) for n in ours])     # only the notes this run saw or made
+            except Exception as exc:  # noqa: BLE001 — the seat IS gone; the next run closes the note
+                audit.append({"step": "temporary_seat_note_left_open", "channel_id": ch, **said,
+                              "error": str(exc)[:200]})
+
+
+def _sealed_seat_sentence(audit: list) -> str:
+    """What a sealed namespace's owner should read about this hand's seat there, for the act's own `reason` (the
+    audit's details do not travel to every console). "" when no seat inside a seal was involved."""
+    steps = [a for a in audit if a.get("sealed") is True]
+    names = {a.get("step") for a in steps}
+    if not names:
+        return ""
+    ch, out = steps[0].get("channel_id"), ""
+    if "unseat_custodian" in names and "custodian_seat_left_behind" in names:
+        out += (f"; a seat the custodian had on sealed namespace ch{ch}, noted as temporary by another run and never "
+                f"given back, was used for this write and is gone again")
+    elif "unseat_custodian" in names:
+        out += (f"; on this approval the custodian held a seat on sealed namespace ch{ch} for the one write that "
+                f"lists the book, and it is gone again")
+    elif "custodian_already_seated" in names:
+        out += (f"; the custodian HOLDS A SEAT on sealed namespace ch{ch} that this act did not add and did not "
+                f"remove — check whether it should be there")
+    for a in steps:
+        if a.get("step") == "another_key_left_a_seat":
+            out += (f"; ANOTHER KEY ({a.get('actant')}) STILL HOLDS A SEAT on sealed namespace ch{ch} that was meant "
+                    f"to be temporary — remove it")
+    if "temporary_seat_note_left_open" in names:
+        out += (f"; the ledger's note of the seat on ch{ch} could not be closed, so a seat given to the custodian there "
+                f"would be taken away by the next approved book")
+    return out
+
+
+def _say_the_seat(result: dict, audit: list) -> None:
+    """Add `_sealed_seat_sentence` to the act's `reason`, and on its own as `sealed_seat` for a console that shows
+    its own words for a finished act."""
+    said = _sealed_seat_sentence(audit)
+    if said:
+        result["reason"] += said
+        result["sealed_seat"] = said.removeprefix("; ")
 
 
 def _write_namespace_records(stack: Any, ledger: Any, ns_ch: int, *, signer: Any, committed_at: str,
@@ -1395,7 +1568,8 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
                 request_channel: Optional[Any] = None, writer: Optional[str] = None,
                 use_pool: bool = False, namespace: Optional[str] = None,
                 own_namespace_only: bool = False, deployment: Optional[dict] = None,
-                requester_directory: Optional[Any] = None, name: Optional[str] = None) -> dict:
+                requester_directory: Optional[Any] = None, name: Optional[str] = None,
+                sealed_namespace_ok: bool = False) -> dict:
     """Create a project-scoped book for `requester` — the canonical composition, mirroring the autoapprover's
     execute._create_book against the raw bootstrap Stack (`ctx.stack.raw`), signed by the custodian
     (`ctx.signer`). EVERY book belongs to a project the requester is a member of (docs/naming-and-taxonomy
@@ -1516,6 +1690,12 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
                               (`custodian_toolbox.placement.standing_placement_refusal` → `physical.policy.placement_refusal`); a
                               book with NO project is routed before anything is even READ (Q-A3 beats D13,
                               NS1c). A human approval (the console) leaves it off                       [optional]
+      - `sealed_namespace_ok`: a PERSON approved this very request, so this hand may take a seat on its SEALED
+                              namespace for the length of the one write that lists the book there, and `reason`
+                              says so (`_write_namespace_records_seated`). Default off, so a caller that
+                              says nothing is refused BEFORE a book is made. Set only by a surface where a person
+                              approves one request by hand; it needs that request's `request_uuid`, and is refused
+                              beside `own_namespace_only` (a standing rule is not a person)            [optional]
       - `deployment`        : with `own_namespace_only`, names the identity directory (`directory_databook`,
                               `directory_model`, `deployment_name`, optionally `genesis`) that decides the
                               requester's kind and standing (a person's 2.0 entry; an agent's B1 records; a key
@@ -1534,6 +1714,16 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
     # documents) — and they are IMPORTED rather than restated, because "which book is this hand's ledger"
     # must have ONE answer across the package.
     from .reads import _ledger  # noqa: PLC0415
+
+    # 0a · a seat inside a SEAL is a person's decision about ONE request: a flag that is not a plain true, that rides
+    #      a standing rule, or that names no request, is refused before anything is read or written.
+    if type(sealed_namespace_ok) is not bool:
+        raise ValueError("sealed_namespace_ok must be true or false")
+    if sealed_namespace_ok and (own_namespace_only or not request_uuid):
+        return {"tool": "create_book", "status": "routed",
+                "reason": "sealed_namespace_ok is a person's approval of one request — "
+                          + ("a standing rule cannot give it" if own_namespace_only else "no request_uuid was named")
+                          + "; no book was made"}
 
     # 0 · Q-A3 BEATS D13, before ANYTHING is read or written: `own_namespace_only` is the standing-rule flag (the
     #     autoapprover sets it), and a book in a namespace with NO project is never a standing rule's to make —
@@ -1726,6 +1916,7 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
             elif _prior_ns is not None:
                 audit.append(_write_namespace_records_seated(
                     stack, _adopt_ns_ledger, int(_prior_ns), signer=signer, audit=audit, committed_at=now,
+                    sealed_ok=sealed_namespace_ok, request_uuid=request_uuid,
                     # the ledger's archive state rides along (R3b): an adopted archived book stays archived in
                     # its namespace book too (and a `pending` entry is repaired by the re-drive)
                     # a NAMED projectless book keeps its name on the re-drive (K1 gate finding: the rebuilt entry
@@ -1764,6 +1955,9 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
                       "writer": writer if writer is not None else requester,   # who the first run seated
                       "tier": "writer", "custody_ref": custody_ref, "delivered": delivered,
                       "adopted": True, "audit": audit}
+            if _ns_still:                       # where it is, as the first run would have said: by the ledger NOW,
+                result.update(namespace=_ns_still[0].get("path"), namespace_channel=int(_prior_ns),   # never the ask
+                              role=_role, project=_pid)
             if drive_seat is not None:          # idempotent: a re-drive finishes a drive seat the first left
                 result["drive"] = _seat_drive(stack, cid, bk, drive_seat, signer, deliver)
                 audit.append({"step": "seat_drive", **result["drive"]})
@@ -1777,6 +1971,7 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
                 result["seal"] = {"book_uuid": bk, "channel_id": cid, "tier": "writer",
                                   "requester": requester, "custody_ref": custody_ref}
                 result["reason"] = f"{head}; key delivery deferred — seal needed"
+            _say_the_seat(result, audit)
             return result
 
     # 1b · THE NAMESPACE, resolved before anything is written (NS2a). Reads only. AFTER the dedup read (1a) on
@@ -1833,11 +2028,23 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
             deployment=deployment, requester_directory=requester_directory, hand=_placement_hand(ctx))
         if refused:
             return {"tool": "create_book", "status": "routed", "reason": f"{refused} — no book was made"}
+    # 1d · A NAMESPACE this hand may not write in (sealed, or not its configurator) is refused HERE, not at step 5c: found there, the book is
+    #      already made and registered but listed nowhere and its key undelivered (seen live, 2026-12-22).
+    if ns_ch is not None:
+        refused = _namespace_write_refusal(stack.mnembook, ns_ch, _signer_address(signer),
+                                           approved=sealed_namespace_ok)
+        if refused:
+            return {"tool": "create_book", "status": "routed", "reason": f"{refused} — no book was made"}
 
     # 2 · create the book — the custodian is the configurator of the books it creates. K2 D3 first: a stack
     #     that cannot escrow the key step 3 mints refuses HERE, before the channel exists.
     if hasattr(stack, "require_escrow"):
         stack.require_escrow("create_book")
+    #     And a keyring that disagrees with its file about a book refuses HERE too, for the same reason: step 3's
+    #     save would refuse it, after the channel.
+    for kp in dict.fromkeys(p for p in (keyring_path, *(getattr(stack, "keyring_paths", None) or ())) if p):
+        if os.path.exists(kp):
+            stack.keyring.save(kp, merge=True)
     # THE CHANNEL POOL FIRST, when the caller opts in (`use_pool`; see the pool section below for why it is off
     # by default — plan §7, option (a), the operator 2026-12-03): a channel that never held anything is reused before
     # a new one is made. It keeps its book uuid (uuid5 of genesis:channel, bound bind-once on
@@ -1864,23 +2071,33 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
     #      moved now; if that fails, the writer seat the claim gave it is taken off again before the error
     #      propagates, so the channel goes back to being an unclaimed pooled channel rather than one every later
     #      pool run skips as "a writer is already seated".
+    def _release_claim() -> None:
+        if pooled_reg is None:
+            return
+        claimed_by = writer if writer is not None else requester
+        try:
+            stack.mnembook.remove_actant(cid, claimed_by, signer=signer)
+            audit.append({"step": "pool_release", "channel_id": cid, "removed": claimed_by})
+        except Exception as rel:  # noqa: BLE001 — the error that led here is the one to raise
+            audit.append({"step": "pool_release_failed", "channel_id": cid, "error": repr(rel)})
     if ns_ch is not None:
         try:
             _place_under(stack, cid, ns_ch, signer=signer, audit=audit)
         except Exception:
-            if pooled_reg is not None:
-                claimed_by = writer if writer is not None else requester
-                try:
-                    stack.mnembook.remove_actant(cid, claimed_by, signer=signer)
-                    audit.append({"step": "pool_release", "channel_id": cid, "removed": claimed_by})
-                except Exception as rel:  # noqa: BLE001 — the placement error is the one to raise
-                    audit.append({"step": "pool_release_failed", "channel_id": cid, "error": repr(rel)})
+            _release_claim()
             raise
 
     # 3 · mint + PERSIST the content key (a minted key that never hits disk is a lost book).
+    #     A POOLED channel's book may already have a key on file (read in just above). The save will not replace one,
+    #     and a refused save would leave the new key in memory for every later save to trip on. So it is refused
+    #     BEFORE the mint and the claimed seat comes off: reuse needs a deliberate re-key before the pool is on.
+    if pooled_reg is not None and stack.keyring.has(bk):
+        _release_claim()
+        raise ValueError(f"create_book: the keyring already holds a key for the pooled book {bk} (channel {cid}); "
+                         f"re-key it deliberately before reusing it. No key was minted")
     stack.mint_book_key(bk)
     if keyring_path:
-        stack.keyring.save(keyring_path)
+        stack.keyring.save(keyring_path, merge=True)      # never drop a key another process saved meanwhile
     audit.append({"step": "mint_book_key", "book_uuid": bk})
 
     # 4 · grant write on the new book: the requester, or the ONE writer the request names in its place.
@@ -1889,13 +2106,25 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
                         sudo_signer=None, addr_signer=None)
     audit.append({"step": "grant_on_book", "tier": "writer", "address": seated})
 
+    # 4a · THE CUSTODIAN THAT CREATED THE CHANNEL IS AN ACTANT ON IT — always. The node's push-watcher serves a
+    #      channel to the index when the deployment's custodian is an actant on it (every watcher), and — only on
+    #      a watcher at or after #1460 (2026-12-12) — also when it is the channel's data custodian. A node still
+    #      running the older watcher (one tenant's was the 2026-12-03 script) never told the index about a
+    #      book this hand made with only the requester seated: it was anchored on chain, its root answered 404
+    #      and the room read it as empty (ch29, 2026-12-21; ch18 and ch21 the same). `provision_book` has always
+    #      seated "the creator first"; this tool, which replaced it for operator asks, did not. Idempotent (the
+    #      pallet refuses a second add), and done for a pooled channel too (a pooled channel is cleared of every
+    #      seat). The custodian already holds the book's key, so this adds write authority, not content access.
+    _seat_creator_on_book(stack, cid, configurator=configurator, signer=signer, audit=audit)
+
     # 4b · a channel taken from the pool: re-check, just before it is registered, that the claimed writer is
-    #      STILL the only writer — a racer whose back-off failed would otherwise keep a writer seat on this book
+    #      STILL the only writer (the custodian, seated just above, is the one other seat) — a racer whose back-off
+    #      failed would otherwise keep a writer seat on this book
     if pooled_reg is not None:
         client = stack.mnembook
         writers = list(client.channel_actants(cid))
-        if writers != [seated]:
-            stray = [w for w in writers if w != seated]
+        stray = [w for w in writers if w not in (seated, configurator)]
+        if stray:
             for w in stray:
                 client.remove_actant(cid, w, signer=signer)
             audit.append({"step": "pool_stray_writers_removed", "channel_id": cid, "removed": stray})
@@ -1943,7 +2172,8 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
         role_here = _book_role(purpose)
         try:
             audit.append(_write_namespace_records_seated(
-                stack, ns_ledger, ns_ch, signer=signer, audit=audit, committed_at=now,
+                stack, ns_ledger, ns_ch, signer=signer, audit=audit, committed_at=now, sealed_ok=sealed_namespace_ok,
+                request_uuid=request_uuid,
                 children=[_named_child(build_namespace_child(cid, bk, role_here, namespace_channel=ns_ch,
                                                 project_id=owning_project, purpose=purpose or None,
                                                 # a FRESH book is active, said explicitly: never the state of an
@@ -1990,6 +2220,7 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
         result["seal"] = {"book_uuid": bk, "channel_id": cid, "tier": "writer",
                           "requester": requester, "custody_ref": custody_ref}
         result["reason"] = f"created book {bk}; on-chain grant done; key delivery deferred — seal needed"
+    _say_the_seat(result, audit)
     return result
 
 
@@ -2789,9 +3020,86 @@ def read_live_leaf(ctx: Any, *, tool: str, request: Any, request_book: Any, requ
     return stack, book, live, None
 
 
+def _named_books(deployment: Any) -> dict:
+    """The shared request book's channel and ch1's, as the caller's `deployment` block names them, for `_never_granted`. An
+    ask filed in an operator's OWN request book names that book, so without these its approval is refused."""
+    dep = deployment if isinstance(deployment, dict) else {}
+    return {"shared_channel": dep.get("custodian_request_channel"), "ch1_channel": dep.get("custodian_principal_channel")}
+
+
+def _never_granted(stack: Any, *, target: str, channel_id: Any, request_book: str, request_channel: Any,
+                   signer: Any = None, directory: Any = None, writer: bool = False, ctx: Any = None,
+                   shared_channel: Any = None, ch1_channel: Any = None) -> Optional[str]:
+    """Why `target` is a book no approved ask ever hands out, or None. The REQUEST BOOKS (the shared one, whose key
+    opens every operator's requests and the answers to them, and each operator's own, read from the custodian's ch1) and the ESCROW HOME (the custodian's principal book, whose key opens
+    every escrowed book key; `signer`'s own counts even with escrow off, since keys escrowed earlier stay on chain).
+    Both are matched by CHANNEL as well as by name: the channel is the one the chain gave, so another spelling of the
+    uuid does not get past. Nor is any namespace ABOVE one of them (`/system`), or above the directory book when the
+    caller names it (`directory`, its channel), nor `/system`, `/directory` or a namespace below them, by the name the
+    custodian's ledger (read through `ctx`) gives the channel: a writer there governs the seats of every channel below.
+    Nor a `writer` seat on the directory book: it says who is an agent and which addresses are revoked. A home or a parent that cannot be read is a refusal, not a pass."""
+    from physical.system_namespaces import founding_namespace, governs_protected  # noqa: PLC0415
+
+    def ledger() -> Any:
+        from .reads import _ledger  # noqa: PLC0415
+        _s, inv, unread, _stamp = _ledger(ctx, "grant", inventory_book_uuid=None, inventory_channel=None)
+        if unread:
+            raise LookupError(str(unread.get("reason")))
+        return inv
+
+    if target == request_book or str(channel_id) == str(request_channel):
+        return ("targets the request book itself — every operator's correspondence; a seat there is not an access "
+                "grant this tool makes")
+    from physical.request_books import own_request_books  # noqa: PLC0415
+
+    from .reads import _estate_coords  # noqa: PLC0415
+    raw = getattr(stack, "raw", stack)
+    escrow = getattr(raw, "escrow", None)
+    owners = {getattr(signer, "ss58_address", None)} | ({escrow.custodian} if escrow else set())
+    try:
+        ch1 = ch1_channel or _estate_coords(ctx)[1]                 # as the deployment names it; "" when it does not
+        homes = {str(c) for c in (ch1, *(raw.mnembook.principal_channel_of(o) for o in owners if o)) if c}
+        own = own_request_books(raw, ch1, getattr(signer, "ss58_address", None))      # every operator's own as well
+        if any(str(request_channel) == str(b["channel"]) for b in own) and not shared_channel:
+            return ("is asked from an operator's own request book, and this call does not name the shared one, so a "
+                    "grant of that could not be told apart — refusing rather than risk it")
+        if shared_channel and str(channel_id) == str(shared_channel):
+            return ("targets the shared request book — every operator's correspondence; a seat there is not an access "
+                    "grant this tool makes")
+        if any(target == b["uuid"] or str(channel_id) == str(b["channel"]) for b in own):
+            return ("targets an operator's own request book — their correspondence with the custodian; a seat there is "
+                    "not an access grant this tool makes")
+        pinned = getattr(raw, "pinned_escrow_home", None)
+        successor = pinned() if callable(pinned) else None          # PQ4: the home the escrow moved to
+        if successor:                                               # a second writer there stops all escrow
+            homes.add(str(int(raw.mnembook.channel_for_book(successor))))
+        below = governs_protected(raw.mnembook, int(channel_id),
+                                  {*homes, request_channel, shared_channel, directory,
+                                   *(b["channel"] for b in own)})
+        founding = founding_namespace(raw.mnembook, int(channel_id), ledger) if below is None else None
+    except Exception as exc:  # noqa: BLE001 — duck-typed chain read
+        said = f": {exc}" if isinstance(exc, LookupError) else ""
+        return (f"could not be checked against the custodian's own book ({type(exc).__name__}{said}) — refusing "
+                f"rather than risk it")
+    if founding:
+        return (f"targets the founding namespace {founding}, which holds the custodian's books or people's; a seat "
+                f"there governs who sits on them; it is never granted")
+    if writer and directory and str(channel_id) == str(directory):
+        return ("targets the people directory — a writer there changes who is an agent and which addresses are "
+                "revoked; it is never granted")
+    if below is not None:
+        return (f"targets a namespace that stands above the custodian's own books (channel {below}) — a seat there "
+                f"governs who sits on them; it is never granted")
+    if str(channel_id) in homes:
+        return ("targets the custodian's own principal book, or the escrow home that succeeded it — its key opens "
+                "every escrowed book key; it is never granted")
+    return None
+
+
 @tool("connect_book")
 def connect_book(ctx: Any, *, request: dict, request_book: str, request_channel: Any,
-                 committed_at: Optional[str] = None, deliver: Optional[Any] = None) -> dict:
+                 committed_at: Optional[str] = None, deliver: Optional[Any] = None,
+                 deployment: Optional[dict] = None) -> dict:
     """Fulfil ONE APPROVED `connect_book` request — book A subscribes to book B's channel, by seating the
     named address on B — and advance the request leaf to `done` or `failed`.
 
@@ -2905,6 +3213,10 @@ def connect_book(ctx: Any, *, request: dict, request_book: str, request_channel:
         return routed(f"target book {target!r} resolves to no channel on chain (BookUuidToChannel is unset "
                       f"for it) — the request names a book this chain does not know, and the `channel_id` "
                       f"in its params is a requester hint this tool will not act on")
+    never = _never_granted(stack, target=target, channel_id=channel_id, request_book=request_book,
+                           request_channel=request_channel, signer=ctx.signer, ctx=ctx, **_named_books(deployment))
+    if never:
+        return routed(f"connect_book {uuid!r} {never}")
 
     # 4 · THE BINDING — fail-closed, before any write. See the docstring for why this is not preflight's seam.
     bind_error = _refuse_unbound_grantee(mb, subscriber=subscriber, grantee=grantee)
@@ -3155,7 +3467,7 @@ def grant_book(ctx: Any, *, request: dict, request_book: str, request_channel: A
         return routed(f"{kind} {uuid!r} names a requester that is not spelled as an address (an ss58 address with a "
                       f"valid checksum, or 0x + 64 hex, with nothing around it); a grant is to an exact address, so "
                       f"the directory and the chain read the same account — nothing was written")
-    if target == request_book:
+    if target == request_book:                             # by name, before any chain read; `_never_granted` has the rest
         return routed(f"{kind} {uuid!r} targets the request book itself — every operator's correspondence; "
                       f"a seat there is not an access grant this tool makes")
 
@@ -3169,6 +3481,14 @@ def grant_book(ctx: Any, *, request: dict, request_book: str, request_channel: A
         return routed(f"target book {target!r} resolves to no channel on chain (BookUuidToChannel is unset "
                       f"for it) — the request names a book this chain does not know")
     channel_id = int(channel_id)
+    # a malformed deployment names no directory here; the supervision check below refuses it
+    coords = deployment.get("directory_databook") if isinstance(deployment, dict) else None
+    never = _never_granted(stack, target=target, channel_id=channel_id, request_book=request_book,
+                           request_channel=request_channel, signer=ctx.signer, ctx=ctx, writer=kind == "grant_write",
+                           **_named_books(deployment),
+                           directory=coords.get("channel") if isinstance(coords, dict) else None)
+    if never:
+        return routed(f"{kind} {uuid!r} {never}")
 
     # THE CHANNEL'S CONFIGURATOR — the signer the pallet accepts for an ACL add. Compared on the signer's
     # address when it has one (a bare test signer has none and is not compared); an unreadable row routes.
@@ -3380,7 +3700,8 @@ def _seat_drive(stack: Any, channel_id: int, book_uuid: str, drive_seat: str, si
 
 @tool("connect_drive")
 def connect_drive(ctx: Any, *, request: dict, request_book: str, request_channel: Any, drive_seat: Any,
-                  committed_at: Optional[str] = None, deliver: Optional[Any] = None) -> dict:
+                  committed_at: Optional[str] = None, deliver: Optional[Any] = None,
+                  deployment: Optional[dict] = None) -> dict:
     """Fulfil ONE APPROVED `connect_drive` request: seat the tenant's drive as a writer on the target book and
     seal the book's key to it, then settle the leaf.
 
@@ -3433,6 +3754,10 @@ def connect_drive(ctx: Any, *, request: dict, request_book: str, request_channel
     if not channel_id:
         return routed(f"target book {target!r} resolves to no channel on chain — nothing was written")
     channel_id = int(channel_id)
+    never = _never_granted(stack, target=target, channel_id=channel_id, request_book=request_book,
+                           request_channel=request_channel, signer=ctx.signer, ctx=ctx, **_named_books(deployment))   # by channel too: any spelling
+    if never:
+        return routed(f"connect_drive {uuid!r} {never}; nothing was written", uuid=uuid, channel_id=channel_id)
 
     try:
         writers = set(mb.channel_actants(channel_id) or [])
@@ -3793,6 +4118,8 @@ SELF_PUBLISH_DECLINES = {
     "malformed": "this profile update could not be read as one; your custodian decides",
     "mismatch": "the update in your book is not the one this request names; your custodian decides",
     "not_root": "only your root address or one of your machines can publish your profile; your custodian decides",
+    "first_revoked": "your first address is no longer active, so your custodian decides",
+    "not_workstation": "this machine is not marked as a workstation, so your custodian decides",
     "too_large": "this profile update is larger than 64 KB; make it smaller",
     "invalid": "this profile update has a field in a shape your profile does not take; your custodian decides",
 }
@@ -3848,6 +4175,8 @@ def _same_email(a: Any, b: Any) -> bool:
 #: Address-row `device` labels that mark a SERVICE key bound to a person's identity (a release signer, a drive), not
 #: the person. Such a row never self-publishes the person's profile.
 SERVICE_DEVICE_LABELS = frozenset({"releaser", "release", "service", "drive", "server", "bot", "agent", "ci"})
+#: The labels a MACHINE address's row may carry that say a service holds the key, so no person sits at it.
+SERVICE_LABELS = SERVICE_DEVICE_LABELS | {"hands", "custodian"}
 #: The `via` of an identity row that can be the person's ROOT: bound when THEY joined (`join`), or when they joined
 #: through an invite naming a person the custodian made first (`invite`). `backfill` (a 1.x migration),
 #: `custodian` and `request` rows were added by someone else's hand.
@@ -3894,14 +4223,19 @@ def _root_refusal(identity: dict, records: list, filer_person: str) -> Optional[
 
 
 def _whoami_filer(people: Any, records: list, requester: str, handle: str, *, root_only: bool = False) -> tuple:
-    """WHO filed an `update_whoami`, read from the directory: `(who, row, None)` when `requester` is the person's own
+    """WHO filed an `update_whoami`, read from the directory: `(who, sources, None)` when `requester` is the person's own
     address, else `(None, None, (reason, decline_key))`.
 
-    `who` is `IdentityDirectory.resolve` of the address the proposal is read through, and `row` its row in the
-    identity (which records the principal book). Two shapes of "the person themself":
-      * an ACTIVE address in the person's identity (their root, bound when they joined), as before M1; or
+    `who` is `IdentityDirectory.resolve` of the address that keys the person here (`who["address"]`, the actor a
+    self-published version records). `sources` are the rows whose principal books may hold the proposal, in the order
+    they are read: `[(row, decline_key_or_None)]`, the key being why a proposal found THERE is not self-published. Two
+    shapes of "the person themself":
+      * an ACTIVE address in the person's identity (their root, bound when they joined), as before M1: its own book; or
       * M1 (O16): an ACTIVE address of an ACTIVE machine of the person (`content.directory_machine` records, whose
-        `person` is the root). The proposal is then read from the ROOT's principal book.
+        `person` is the root). The proposal is in the ROOT's principal book, or in the machine address's OWN, where that
+        machine's Reading Room seals it. Its own book self-publishes only from an interactive WORKSTATION (decided
+        2026-12-23), never under a service label: a person sits there. The machine address is judged by its own row when it has one: not active
+        is refused, and a first address that is not active only takes its own book, and self-publishing, away.
     REFUSED: an agent's address (any `agent_identity` record of any status claims it: an address that was ever an
     agent's stays one), an address of a RETIRED machine (or retired on its machine), and an address of another
     person or of nobody. `records` is `directory_records(db, addresses=[requester])`.
@@ -3911,6 +4245,10 @@ def _whoami_filer(people: Any, records: list, requester: str, handle: str, *, ro
     the custodian added, or a machine keyed by any of those (`_root_refusal`). The custodian path keeps any active
     row."""
     from content import directory_machine as dm  # noqa: PLC0415
+    from content import machine_seat  # noqa: PLC0415
+
+    from .seat_keys import own_row  # noqa: PLC0415
+    own = None                                         # a machine address's own row, when it is not the root itself
 
     def refuse(reason: str, key: str) -> tuple:
         return None, None, (reason, key)
@@ -3942,6 +4280,17 @@ def _whoami_filer(people: Any, records: list, requester: str, handle: str, *, ro
                 return refuse(f"{requester} is on a machine keyed by {person}, which is {why} — only the person's "
                               f"root or a machine keyed by it self-publishes; nothing was written", "not_root")
         address = person
+        if not dm.same_address(person, requester):
+            own = own_row(people, person, requester)
+        if own is not None and own["handle"] != handle:
+            return refuse(f"{requester} is an address of someone other than {handle} in this directory — nothing was "
+                          f"written", "not_yours")
+        if own is not None and own["status"] != "active":
+            return refuse(f"{requester} is {own['status']} — only an active address may change its identity; nothing "
+                          f"was written", "not_active")
+        if own is not None and root_only and who["status"] != "active":
+            return refuse(f"{person}, the first address of {handle}, is {who['status']} — their other machines no "
+                          f"longer self-publish; nothing was written", "first_revoked")
     else:
         who = people.resolve(requester)
         if who is None or who["handle"] != handle:
@@ -3953,38 +4302,105 @@ def _whoami_filer(people: Any, records: list, requester: str, handle: str, *, ro
                 return refuse(f"{requester} is {why} — only the person's root or an active machine address of "
                               f"theirs self-publishes; nothing was written", "not_root")
         address = requester
-    if who["status"] != "active":
+    if own is None and who["status"] != "active":
         return refuse(f"{address} is {who['status']} — only an active address may change its identity; nothing "
                       f"was written", "not_active")
     if who["identity"].get("status", "active") != "active":
         return refuse(f"{handle} is {who['identity']['status']} — a person who is not active cannot change their "
                       f"identity; nothing was written", "not_active")
-    row = next(a for a in who["identity"]["addresses"] if a["address"] == address)
-    return who, row, None
+    rows = who["identity"]["addresses"]
+
+    def row_of(a: str) -> dict:
+        return next(r for r in rows if r["address"] == a)
+    sources = [(row_of(address), None)] if who["status"] == "active" else []
+    if own is not None:
+        # never a book a revoked address could write: not the first address's, nor its own when the two share one
+        closed = [_book_coords(r) for r in rows if r.get("status") != "active"]
+        mine = row_of(requester)
+        if _book_coords(mine) not in closed:
+            sits = (machine_seat.is_interactive_address(recs, requester)
+                    # SAID to be one: a record from before machine 1.3.0 names no kind, and only READS as a workstation
+                    and all(r.get("kind") == "workstation" for r in machine_seat.machines_listing(recs, requester))
+                    and str(own.get("device") or "").strip().lower() not in SERVICE_LABELS)
+            sources.append((mine, None if sits else "not_workstation"))
+    return who, sources, None
+
+
+def _book_coords(row: dict) -> Optional[tuple]:
+    """`(uuid, channel)` of an address row's principal book, or None when it records none."""
+    pb = row.get("principal_book") or {}
+    return (str(pb["uuid"]), str(pb.get("channel"))) if pb.get("uuid") else None
+
+
+def _find_proposal(stack: Any, sources: list, digest: str, learn_key: Any = None) -> dict:
+    """The sealed proposal `digest` names, from the first of `sources` (`_whoami_filer`) whose principal book holds it:
+    `{raw, book, root, coords, decline}`, `root` being the anchored root it was read at; else `{reason, decline?}`. One
+    book that cannot be read, or that holds another proposal, never hides the one that was asked for in the next."""
+    from content import directory_identity as di  # noqa: PLC0415
+
+    from .onboarding import _open_settled  # noqa: PLC0415
+    seen, books, unread, other, large = set(), 0, None, False, None
+    for row, decline in sources:
+        pb = row.get("principal_book") or {}
+        if not pb.get("uuid"):
+            continue
+        books += 1
+        try:
+            coords = (pb["uuid"], int(pb["channel"]))
+            if coords in seen:
+                continue
+            seen.add(coords)
+            if learn_key is not None:
+                learn_key(coords[0])
+            book, root = _open_settled(stack, *coords)
+            raw = book.retrieve(di.PROPOSAL_PATH) if book.has_path(di.PROPOSAL_PATH) else None
+        except Exception as exc:  # noqa: BLE001
+            unread = type(exc).__name__
+            continue
+        if raw is None:
+            continue
+        if len(raw) > MAX_PROPOSAL_BYTES:
+            large = len(raw)
+        elif di.proposal_digest(raw) != digest:
+            other = True
+        else:
+            return {"raw": raw, "book": book, "root": root, "coords": coords, "decline": decline}
+    if not books:
+        return {"reason": "the requester has no principal book on record to read the proposal from — nothing was "
+                          "written", "decline": "malformed"}
+    if unread is not None:                             # it may be in the book that could not be read: no verdict
+        return {"reason": f"could not read the proposal ({unread}) — nothing was written"}
+    if large is not None:
+        return {"reason": f"the proposal is {large} bytes, over the {MAX_PROPOSAL_BYTES}-byte cap — nothing was "
+                          f"written", "decline": "too_large"}
+    if other:
+        return {"reason": "the proposal in the requester's book is not the one this request names (sha256 differs) — "
+                          "nothing was written", "decline": "mismatch"}
+    return {"reason": "no proposal in the requester's principal book — nothing was written", "decline": "mismatch"}
 
 
 @tool("update_whoami")
 def update_whoami(ctx: Any, *, request: dict, request_book: str, request_channel: Any, directory: dict,
                   deployment: dict, committed_at: Optional[str] = None, self_publish: bool = False,
-                  live_book: Any = None) -> dict:
+                  live_book: Any = None, learn_key: Any = None) -> dict:
     """Fulfil ONE APPROVED `update_whoami`: apply the requester's sealed proposal to their identity in the
     directory, refresh their own `/identity.json` copies, and settle the leaf.
 
     POINTER-ONLY. The leaf (in a PUBLIC request book) carries the handle and the proposal's sha256; the
-    proposal itself is read from the requester's OWN principal book (`content.directory_identity
-    .PROPOSAL_PATH`), and must hash to exactly what the request names — what the custodian approved is that
-    document and no other. Nothing personal is written back to the leaf: the result names the handle and the
+    proposal itself is read from the person's OWN principal books (`_find_proposal`, at `content.directory_identity
+    .PROPOSAL_PATH`: the first address's, or the filing machine address's own), and must hash to exactly what the
+    request names — what the custodian approved is that document and no other. Nothing personal is written back to the leaf: the result names the handle and the
     new identity's content address.
 
     WHO MAY FILE (`_whoami_filer`): the person's own active address in their identity (their root), or, under M1,
-    an active address of one of their active machines (the proposal is then read from the root's principal book).
-    Never an agent, a retired machine, or another person.
+    an active address of one of their active machines. Never an agent, a retired machine, a revoked address, or
+    another person.
 
     SELF-PUBLISH (`self_publish=True`; organization plan "Profiles, self-published", decided 2026-12-07). The
     autoapprover's narrow rule calls this with NO custodian in the loop. Everything above still holds, and the
     proposal's own bytes — the ones that hash to the leaf's digest — must change ONLY `PROFILE_FIELDS`
-    (`self_publish_decline`): a name, the email, `email_confirmed`, `status` or `projects` declines the whole
-    proposal, nothing is written, and the routed answer carries `decline`, a sentence the person's room can show
+    (`self_publish_decline`), and one in a machine address's own book must come from a workstation: a name, the
+    email, `email_confirmed`, `status` or `projects` declines the whole proposal, nothing is written, and the routed answer carries `decline`, a sentence the person's room can show
     (`SELF_PUBLISH_DECLINES`), so the custodian decides it by hand. An applied self-published version records the
     PERSON as `updated_by` (their root, the address that keys their identity), and the leaf's result carries
     `self_published: true` and `filed_by` (the root or machine address that filed it). The custodian path
@@ -3996,11 +4412,12 @@ def update_whoami(ctx: Any, *, request: dict, request_book: str, request_channel
 
     `directory` is `{uuid, channel}` of the deployment's directory book; `deployment` carries `genesis` and
     `deployment_name` (the same shape `join_accept` takes). `live_book`: the request book already open in the
-    caller's process (the autoapprover's one writer), else it is opened here."""
+    caller's process (the autoapprover's one writer), else it is opened here. `learn_key(book_uuid)`: called before a
+    principal book is opened, for a process whose keyring was loaded before that book was made."""
     from content import directory_identity as di  # noqa: PLC0415
     from content import directory_machine as dm  # noqa: PLC0415
 
-    from .onboarding import ConcurrentChange, _anchored_root, _open_loaded, _pinned_anchor  # noqa: PLC0415
+    from .onboarding import ConcurrentChange, _open_settled, _pinned_anchor  # noqa: PLC0415
 
     def routed(reason: str, *, decline: Optional[str] = None, **extra: Any) -> dict:
         out = {"tool": "update_whoami", "status": "routed", "reason": reason, **extra}
@@ -4024,36 +4441,23 @@ def update_whoami(ctx: Any, *, request: dict, request_book: str, request_channel
         return routed(f"update_whoami {uuid!r} lacks a handle, a requester or a proposal digest on the live leaf")
     try:
         d_book, d_ch = str(directory["uuid"]), int(directory["channel"])
-        db = _open_loaded(stack, d_book, d_ch)
-        d_root = _anchored_root(db)                    # every check below reads THIS snapshot; the anchor pins it
+        db, d_root = _open_settled(stack, d_book, d_ch)     # every check below reads THIS snapshot; the anchor pins it
         people = di.IdentityDirectory(di.databook_transport(db, signer=ctx.signer), key=db.key,
                                       genesis=deployment["genesis"], deployment=deployment["deployment_name"])
         records = list(dm.directory_records(db, addresses=[requester]))
-        who, row, refusal = _whoami_filer(people, records, requester, handle, root_only=self_publish)
+        who, sources, refusal = _whoami_filer(people, records, requester, handle, root_only=self_publish)
     except Exception as exc:  # noqa: BLE001
         return routed(f"could not open the directory ({type(exc).__name__}) — nothing was written")
     if refusal is not None:
         return routed(refusal[0], decline=refusal[1], uuid=uuid)
-    pb_coords = row.get("principal_book") or {}
-    if not pb_coords.get("uuid"):
-        return routed(f"{row['address']} has no principal book on record to read the proposal from — nothing was "
-                      f"written", decline="malformed", uuid=uuid)
-    try:
-        pb = _open_loaded(stack, pb_coords["uuid"], int(pb_coords["channel"]))
-        pb_root = _anchored_root(pb)
-        raw = pb.retrieve(di.PROPOSAL_PATH) if pb.has_path(di.PROPOSAL_PATH) else None
-    except Exception as exc:  # noqa: BLE001
-        return routed(f"could not read the proposal ({type(exc).__name__}) — nothing was written", uuid=uuid)
-    if raw is None:
-        return routed("no proposal in the requester's principal book — nothing was written", decline="mismatch",
-                      uuid=uuid)
-    if len(raw) > MAX_PROPOSAL_BYTES:
-        return routed(f"the proposal is {len(raw)} bytes, over the {MAX_PROPOSAL_BYTES}-byte cap — nothing was "
-                      f"written", decline="too_large", uuid=uuid)
-    if di.proposal_digest(raw) != digest:
-        return routed("the proposal in the requester's book is not the one this request names (sha256 "
-                      "differs) — nothing was written", decline="mismatch", uuid=uuid)
+    found = _find_proposal(stack, sources, digest, learn_key)
+    if "raw" not in found:
+        return routed(found["reason"], decline=found.get("decline"), uuid=uuid)
+    raw, pb, pb_root = found["raw"], found["book"], found["root"]
     if self_publish:
+        if found["decline"] is not None:
+            return routed(f"not self-published: {SELF_PUBLISH_DECLINES[found['decline']]} — nothing was written",
+                          decline=found["decline"], uuid=uuid)
         # THE SELF-PUBLISH GATE, over the very bytes the digest names (never the leaf's own claims): any field
         # outside the profile routes the WHOLE proposal to the custodian.
         key = self_publish_decline(raw)
@@ -4077,7 +4481,7 @@ def update_whoami(ctx: Any, *, request: dict, request_book: str, request_channel
     # `updated_by`: a SELF-PUBLISHED version is the person's own word, so it names the address that keys their
     # identity (the root the proposal was read through; for a machine filer, the machine's `person`), decided
     # 2026-12-08: "record the person as updated_by". A custodian-approved one names the custodian, as before.
-    actor = row["address"] if self_publish else (getattr(ctx.signer, "ss58_address", None) or "custodian")
+    actor = who["address"] if self_publish else (getattr(ctx.signer, "ss58_address", None) or "custodian")
     try:
         # the SHAPE of the document this would write, checked BEFORE the approval is recorded: a field the identity
         # type refuses routes here with nothing written, instead of failing after `in_progress`
@@ -4137,11 +4541,12 @@ def update_whoami(ctx: Any, *, request: dict, request_book: str, request_channel
              for a in doc["addresses"] if a.get("status") == "active" and (a.get("principal_book") or {}).get("uuid")}
     for b_uuid, b_ch in sorted(books):
         try:
-            if (b_uuid, b_ch) == (pb_coords["uuid"], int(pb_coords["channel"])):
+            if (b_uuid, b_ch) == found["coords"]:
                 b, b_root = pb, pb_root                    # pinned to the snapshot the proposal was read from
             else:
-                b = _open_loaded(stack, b_uuid, b_ch)
-                b_root = _anchored_root(b)
+                if learn_key is not None:
+                    learn_key(b_uuid)
+                b, b_root = _open_settled(stack, b_uuid, b_ch)
             b.file_leaf(di.PRINCIPAL_IDENTITY_PATH, di.identity_bytes(doc), signer=ctx.signer,
                         ytype=di.IDENTITY_YTYPE)
             if b is pb and pb.has_path(di.PROPOSAL_PATH):

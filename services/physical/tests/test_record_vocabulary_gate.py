@@ -285,3 +285,15 @@ def test_retire_with_teardown_infers_dry_run_from_the_teardown():
                                          file=lambda r: seen.append("FILED"))
     assert filed is False and record["status"] == "retired"
     assert seen == [record], "the plan came back; nothing was filed"
+
+
+def test_a_new_service_record_must_name_its_platform_but_an_old_one_may_not():
+    """#534: optional when FILED (records from before the field must stay re-fileable), required when BUILT, and the
+    refusal names the field instead of a KeyError out of the runtime derivation."""
+    from physical.cloudrun import check_cloudrun_record
+
+    with pytest.raises(ValueError, match="platform must be one of"):
+        build_cloudrun_service("other", "projects/p/services/s", platform=None)
+    old = build_cloudrun_service("other", "projects/p/services/s")
+    old.pop("platform")
+    check_cloudrun_record(old)

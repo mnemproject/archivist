@@ -8,7 +8,7 @@ import json
 import pytest
 
 from autoapprover.execute import SUPPORTED_KINDS, ExecStatus, Executor
-from autoapprover.requester_binding import RequesterUnbound, check_requester_binding
+from autoapprover.requester_binding import NotRecordedYet, RequesterUnbound, check_requester_binding
 from autoapprover.state import InMemoryStateBook
 from content.commit import commit_uuid
 
@@ -54,6 +54,17 @@ def test_a_request_filed_by_another_address_is_refused():
     with pytest.raises(RequesterUnbound, match=f"filed by {ATTACKER}"):
         _check(req, row={"kuri": LEAF, "created_commit": FILED},
                objects={FILED: _commit(ATTACKER)}, leaves={LEAF: req})
+
+
+@pytest.mark.parametrize("row", [None, {}, {"kuri": LEAF}, {"kuri": LEAF, "created_commit": ""}])
+def test_a_request_the_index_does_not_know_yet_is_never_to_be_filed_again(row):
+    """Nobody did anything wrong: still a refusal, and one that passes by itself."""
+    with pytest.raises(NotRecordedYet, match="not recorded yet, try again") as said:
+        _check(_req(), row=row, objects={}, leaves={LEAF: _req()})
+    assert isinstance(said.value, RequesterUnbound) and said.value.not_yet and "re-file" not in str(said.value)
+    with pytest.raises(RequesterUnbound) as other:
+        _check(_req(), row={"kuri": LEAF, "created_commit": FILED}, objects={FILED: _commit(ATTACKER)}, leaves={LEAF: _req()})
+    assert not other.value.not_yet
 
 
 def test_a_trusted_filer_may_file_for_another():

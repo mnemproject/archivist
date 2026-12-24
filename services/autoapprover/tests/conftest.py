@@ -27,6 +27,8 @@ if str(_TESTS) not in sys.path:
 
 import pytest  # noqa: E402 — after the sys.path bootstrap above
 
+from physical.request_books import own_request_books as REAL_OWN_REQUEST_BOOKS  # noqa: E402
+
 
 @pytest.fixture(autouse=True)
 def _no_ambient_inventory_coords(monkeypatch):
@@ -36,3 +38,12 @@ def _no_ambient_inventory_coords(monkeypatch):
     this suite down a different resolution path than CI, with nothing saying so."""
     for var in ("MNEM_INVENTORY_BOOK_UUID", "MNEM_INVENTORY_CHANNEL"):
         monkeypatch.delenv(var, raising=False)
+
+@pytest.fixture(autouse=True)
+def _stand_in_archives_have_no_own_request_books(monkeypatch):
+    """A stand-in stack has no ch1 to read, which `own_request_books` rightly refuses. For those alone the list is empty;
+    a real `bootstrap` Stack is ALWAYS read, so its test world founds ch1. A test of the refusal itself sets the real
+    function back (`REAL_OWN_REQUEST_BOOKS`)."""
+    from physical import request_books
+    monkeypatch.setattr(request_books, "own_request_books", lambda stack, *a, **k: (
+        REAL_OWN_REQUEST_BOOKS(stack, *a, **k) if type(stack).__module__.startswith("bootstrap.") else []))

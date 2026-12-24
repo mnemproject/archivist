@@ -15,7 +15,7 @@ api = ["fastapi>=0.110", "uvicorn>=0.27"]
 live = ["google-cloud-storage>=2.14", "google-auth>=2.20"]
 # the signature mirror job (mnemscan.mirror) runs `cvd update` from Cisco Talos's cvdupdate
 mirror = ["cvdupdate>=1.1"]
-test = ["pytest>=8", "pytest-xdist>=3.5", "fastapi>=0.110", "httpx>=0.27", "mnem-core==0.25.0"]  # content (threat_scan) re-exports it; from services/_wheels (PIP_FIND_LINKS)
+test = ["pytest>=8", "pytest-xdist>=3.5", "fastapi>=0.110", "httpx>=0.27", "mnem-core==0.26.0"]  # content (threat_scan) re-exports it; from services/_wheels (PIP_FIND_LINKS)
 
 [tool.setuptools]
 packages = ["mnemscan"]

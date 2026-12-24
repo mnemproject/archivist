@@ -81,8 +81,9 @@ class StackBookGranter:
 
     def __init__(self, stack: Any, signer: Any, configurator_addr: str, *,
                  keyring_path: Optional[str] = None, custody_inventory: Any = None,
-                 registry_path: Optional[str] = None) -> None:
+                 registry_path: Optional[str] = None, ch1_channel: Any = None) -> None:
         self._stack = stack
+        self._ch1_channel = ch1_channel          # the seating record, as the deployment names it (None: the chain's pointer)
         self._signer = signer
         self._configurator = configurator_addr
         if keyring_path:
@@ -174,6 +175,51 @@ class StackBookGranter:
             return True
         ch = self._ledger().get(book_uuid)
         return ch is not None and self._configures(ch)
+
+    def home_channels(self) -> set:
+        """The channels of the custodian's principal books, whose keys open every escrowed key: this custodian's own
+        and, when escrow names another, that one's too. Escrow being off does not exempt the first: keys escrowed
+        earlier are still on chain. And the successor the escrow moved to (PQ4), when this keyring pins one: a second
+        writer there stops all escrow. A failed chain read raises: the caller must not pass it."""
+        escrow = getattr(self._stack, "escrow", None)
+        owners = {self._configurator} | ({escrow.custodian} if escrow else set())
+        found = {self._stack.mnembook.principal_channel_of(owner) for owner in owners if owner} | {self._ch1_channel}
+        pinned = getattr(self._stack, "pinned_escrow_home", None)
+        successor = pinned() if callable(pinned) else None
+        if successor:
+            found.add(int(self._stack.mnembook.channel_for_book(successor)))
+        return {int(c) for c in found if c}
+
+    def own_request_books(self) -> list:
+        """Every operator's own request book, from the custodian's ch1. A failed read raises."""
+        from physical.request_books import own_request_books  # noqa: PLC0415
+        return own_request_books(self._stack, self._ch1_channel, self._configurator)
+
+    def governs_protected(self, channel: int, protected: Any) -> Optional[int]:
+        """The protected channel that `channel` stands above as a namespace, else None. A failed chain read raises."""
+        from physical.system_namespaces import governs_protected  # noqa: PLC0415
+        return governs_protected(self._stack.mnembook, channel, protected)
+
+    def founding_namespace(self, channel: int) -> Optional[str]:
+        """`/system`, `/directory` or a namespace below one, when `channel` is that by its name in the custodian's
+        ledger; else None. Raises when it is a namespace and the ledger cannot say which."""
+        from physical.system_namespaces import founding_namespace  # noqa: PLC0415
+
+        def ledger() -> Any:
+            if self._custody_inventory is None:
+                raise LookupError("no custodian ledger is configured here")
+            return self._custody_inventory
+        return founding_namespace(self._stack.mnembook, channel, ledger)
+
+    def index_page(self, channel: int, book_uuid: Any) -> Optional[str]:
+        """Why the key of a NAMESPACE'S OWN book is a person's to give (it holds or ever held an index page, or its history
+        cannot be read), else None. A failed chain read raises."""
+        mb = self._stack.mnembook
+        supports = getattr(mb, "supports_namespaces", None)      # as `founding_namespace`: an older chain has none
+        if not callable(supports) or not supports() or not mb.is_namespace(int(channel)):
+            return None
+        from custodian_toolbox.tools.kilai_index import index_page_ever_filed  # noqa: PLC0415
+        return index_page_ever_filed(self._stack, str(book_uuid), int(channel))
 
     def _channel_for(self, ref: Any) -> int:
         """create_book hands a channel id straight through; grant_existing hands the book_uuid — map it

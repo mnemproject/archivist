@@ -150,7 +150,10 @@ def create_app(processor: RequestProcessor, state: StateBook,
     def healthz():
         from content.build_info import health_fields
         cur = cursor_store.load()
+        cursors = processor.book_cursors() if processor is not None else {}      # health answers without a loop too
+        others = {b: {"uuid": c.uuid, "created_at": c.created_at} for b, c in cursors.items()}
         return {"status": "ok", "cursor": {"uuid": cur.uuid, "created_at": cur.created_at},
+                **({"request_books": others} if others else {}),
                 **health_fields("processor")}
 
     @app.get("/version")
@@ -362,11 +365,12 @@ def live_app(intelligence_endpoint: Optional[str] = None,
         stack = build_stack(cfg, chain_client=si, content_key=key, index_pusher=index_pusher)
 
     def _book(channel_env: str, uuid_env: str) -> PrincipalBook:
+        """The request/policy books default to the ch4 request book when their own env is unset."""
+        return _open(os.environ.get(uuid_env, req_uuid), int(os.environ.get(channel_env, req_channel)))
+
+    def _open(uuid: str, channel: int) -> PrincipalBook:
         """A PrincipalBook (list_requests / list_policies / update_request_status) over the stack. The
-        request/policy books default to the ch4 request book when their own env is unset; the
         per-book Archiver is built exactly as bootstrap.stack does (a bookUUID-namespaced store)."""
-        channel = int(os.environ.get(channel_env, req_channel))
-        uuid = os.environ.get(uuid_env, req_uuid)
         archiver = Archiver(stack.book_store(uuid), stack.mnembook)
         return PrincipalBook(archiver, channel_id=channel, book_uuid=uuid, key=stack.key_for(uuid))
 
@@ -475,7 +479,6 @@ def live_app(intelligence_endpoint: Optional[str] = None,
     # proves that address signed the commit that FILED the leaf (the index row's `created_commit`). Trusted
     # filers: the custodian's own key, plus AUTOAPPROVER_TRUSTED_REQUEST_FILERS (comma-separated ss58s — an
     # ingress drain that already enforced `requester == by`). Unproven → routed to a human, never executed.
-    from .requester_binding import BookRequesterBinding
     trusted_filers = {configurator_addr} | {a.strip() for a in os.environ.get(
         "AUTOAPPROVER_TRUSTED_REQUEST_FILERS", "").split(",") if a.strip()}
     # The row is read from the MASTER index when there is one: a kilai-filed leaf is stamped there by the
@@ -487,13 +490,11 @@ def live_app(intelligence_endpoint: Optional[str] = None,
         from content.index_sync import IndexReadClient
         _index_reader = IndexReadClient(shared_index)
 
-        def _index_row(path: str):
-            return _index_reader.row(request_book.book_uuid, path)
+        _row_of = _index_reader.row
     else:
-        def _index_row(path: str):
-            return stack.repository.leaf_row(request_book.book_uuid, path)
-    bind_requester = BookRequesterBinding(request_book, index_row=_index_row, verify=_sr25519_verify,
-                                          trusted_filers=trusted_filers)
+        _row_of = stack.repository.leaf_row
+    from .request_lanes import OwnLanes, binding_for
+    bind_requester = binding_for(request_book, row_of=_row_of, verify=_sr25519_verify, trusted_filers=trusted_filers)
     # D3: the post office drain over the spool the endpoint writes, so the narrow auto-delivery rule can release
     # a held message. Unset POSTOFFICE_BUCKET → every deliver_message routes to the custodian. The post office's
     # address is the drain's signer (POSTOFFICE_ADDRESS, default this custodian key, which ops/drain-postoffice.py
@@ -508,13 +509,17 @@ def live_app(intelligence_endpoint: Optional[str] = None,
                                      send_verify=_sr25519_verify,
                                      sender_ref_secret=bytes.fromhex(os.environ["POSTOFFICE_SENDER_REF_SECRET"])
                                      if os.environ.get("POSTOFFICE_SENDER_REF_SECRET") else None)
-    executor = Executor(submitter=SubstrateChainSubmitter(stack, signer),
-                        granter=StackBookGranter(stack, signer, configurator_addr,
-                                                 keyring_path=keyring_path, custody_inventory=custody_inv,
-                                                 registry_path=os.environ.get("AUTOAPPROVER_REGISTRY")),
+    from bootstrap.correspondence_delivery import ResponseDeliverer
+    granter = StackBookGranter(stack, signer, configurator_addr,
+                               ch1_channel=(seat_registry or {}).get("custodian_principal_channel"),
+                               keyring_path=keyring_path, custody_inventory=custody_inv,
+                               registry_path=os.environ.get("AUTOAPPROVER_REGISTRY"))
+    executor = Executor(submitter=SubstrateChainSubmitter(stack, signer), granter=granter,
                         state=state, configurator_addr=configurator_addr,
                         deliverer=KeyDeliverer(stack, signer, verify=_sr25519_verify, seat_registry=seat_registry,
                                                role_of=_role_of, project_uuid_of=_project_uuid_of),
+                        # a key request's answer names the namespace to its requester alone, in their own book
+                        deliver_response=ResponseDeliverer(stack, signer, verify=_sr25519_verify).try_deliver,
                         actant_gate=actant_gate, capability_minter=capability_minter,
                         capability_deliverer=capability_deliverer,
                         toolbox_ctx=toolbox_ctx, keyring_path=keyring_path or "",
@@ -764,6 +769,11 @@ def live_app(intelligence_endpoint: Optional[str] = None,
                                  seat_terms_drain=seat_terms_lane.drain,
                                  delegated_asks_drain=delegated_asks_lane.drain if delegated_asks_lane else None,
                                  agent_notes_drain=agent_notes_lane.drain if agent_notes_lane else None,
+                                 # each operator's own request book: the list the grants refuse by is the list it reads
+                                 more_lanes=OwnLanes(books=granter.own_request_books, open_book=_open, stack=stack,
+                                                     shared=executor, row_of=_row_of, verify=_sr25519_verify,
+                                                     custodian=configurator_addr, cursor_db_path=cursor_db_path,
+                                                     keyring_path=keyring_path),
                                  requester_ids_for=restore_lane.requester_ids_for() if restore_lane else None)
     return create_app(processor, state, SqliteCursorStore(cursor_db_path), seat_terms=seat_terms_lane,
                       seat_terms_why=_st_why, toolbox_token=os.environ.get("TOOLBOX_TOKEN") or None)

@@ -36,7 +36,8 @@ so its separate 24-word PQ seed is minted with it into Secret Manager (`<account
 the caller passes it here as `pq_seed`. Then the seat's enc pair IS the PQ seed's X25519 pair (checked), Packet 1
 is a join_request 1.2.0 carrying the PQ-seed hybrid entry under a signature that covers it, the sealed keyring
 must be v2 in EVERY entry (a v1 entry to a PQ-seed recipient is refused: the fail-closed rule; the custodian's
-accept seals v2 once its toolbox carries build plan N3b), a re-seal is v2, and the keyring is opened with the
+accept seals v2 once its toolbox carries build plan N3b), a re-seal is v2 (its scheme comes from the principal on
+file, so a caller that omits `pq_seed` gets no keyring, never a v1 one), and the keyring is opened with the
 bundle from the PQ seed alone. The backup gate for a seat with no human is NOT a person: it is the recovery drill
 `check_seat_pq_seed` (the PQ words read back from Secret Manager open every keyring entry and give the seat's
 `enc_key`), and the custodian, who holds every key the seat is granted in its own keyring and escrow and can
@@ -45,6 +46,7 @@ re-seal it (`_reseal`), is the second, independent recipient.
 from __future__ import annotations
 
 import base64
+import json
 import logging
 from typing import Any, Callable, Optional
 
@@ -98,6 +100,16 @@ def read_principal_enc_key(*, chain: Any, stack: Any, address: str, principal_ch
     holds no record that verifies for `address`. The same resolution the key deliverer uses
     (`KeyDeliverer.try_deliver`): canonical book uuid from (genesis, channel), the custodian's key for it,
     the book loaded at its anchored root, the principal found and gated by `deliverable_enc_key`."""
+    return _read_principal(chain=chain, stack=stack, address=address, principal_channel=principal_channel,
+                           verify=verify)[1]
+
+
+def _read_principal(*, chain: Any, stack: Any, address: str, principal_channel: int,
+                    verify: Callable[[str, bytes, str], bool]) -> "tuple[Optional[dict], Optional[str]]":
+    """`(principal, enc key)` behind `read_principal_enc_key`: the record itself, which a re-seal needs to choose its
+    scheme, or `(None, None)` when no record verifies for `address`. What is verified is the principal's ID against
+    `address`'s signature, NOT its `enc_key` or `enc_keys[]`: those are as trustworthy as the book's writers, here
+    as for every other sealer that reads them."""
     from content.book_id import book_uuid as _canonical_book_uuid  # noqa: PLC0415
     from content.keydelivery import deliverable_enc_key  # noqa: PLC0415
 
@@ -108,10 +120,29 @@ def read_principal_enc_key(*, chain: Any, stack: Any, address: str, principal_ch
     book = raw.conversation_book(their_uuid, int(principal_channel), key=key)
     root = mnembook.channel_custodian_metadata(int(principal_channel))
     if not root:
-        return None
+        return None, None
     book.load(root)
     principal = find_principal_in(book, key)
-    return deliverable_enc_key(principal, address, verify=verify)
+    enc_key = deliverable_enc_key(principal, address, verify=verify)
+    return (principal, enc_key) if enc_key else (None, None)
+
+
+def _files_a_pq_principal(*, chain: Any, stack: Any, channel: int) -> bool:
+    """Whether the book on `channel` files a principal that carries a PQ-seed `enc_keys[]` entry, verified or not.
+    STRICT, unlike `_read_principal` (whose reader skips what it cannot read): a book, a walk or a principal leaf that
+    cannot be read raises. False when nothing is anchored there yet."""
+    from content.keydelivery import carries_pq_seed_entry  # noqa: PLC0415
+
+    raw = _raw(stack)
+    mnembook = getattr(raw, "mnembook", None) or _client(chain)
+    root = mnembook.channel_custodian_metadata(int(channel))
+    if not root:
+        return False
+    their_uuid = _principal_book_uuid(chain, stack, channel)
+    book = raw.conversation_book(their_uuid, int(channel), key=raw.key_for(their_uuid))
+    book.load(root)
+    paths = [p for p, _kuri in book.walk() if p.startswith("/principals/")]
+    return any([carries_pq_seed_entry(json.loads(book.retrieve(p))) for p in paths])
 
 
 def _principal_book_uuid(chain: Any, stack: Any, channel: int) -> str:
@@ -191,20 +222,26 @@ def _check_keyring_opens(keyring: list, enc_private_hex: str, seat_keypair: Any 
 
 
 def _reseal(stack: Any, *, principal_book: str, principal_channel: int, deployment: dict,
-            enc_public_hex: str, address: str, hybrid_public_hex: Optional[str] = None) -> list:
+            enc_public_hex: str, address: str, recipient: dict, hybrid_public_hex: Optional[str] = None) -> list:
     """The seat's keyring sealed afresh from the custodian's own keys — the principal book's and the request
     book's — to the enc key on file. How a reused seat recovers a keyring its caller lost. Raises on a key
-    the custodian does not hold. A seat born post-quantum native passes its hybrid key: every entry is then v2,
-    and a v2 seal that fails raises (never a v1 fallback). The entry keeps the toolbox's wire shape (`channel`
-    an int)."""
+    the custodian does not hold.
+
+    `recipient` is the seat's principal on file (`_read_principal`), and it chooses the scheme, as for every other sealer
+    (`seal_book_key_entry`): a record carrying a PQ-seed entry is sealed v2 or refused (`KeyDeliveryError`), never
+    v1, whether or not the caller said the seat is post-quantum. `hybrid_public_hex` (the hybrid key of the PQ seed
+    the caller holds) counts only when the record carries no PQ-seed entry: then every entry is v2 to that key. The
+    entry keeps the toolbox's wire shape (`channel` an int)."""
+    from content.keydelivery import carries_pq_seed_entry  # noqa: PLC0415
+
+    to = ({"hybrid_public_hex": hybrid_public_hex} if hybrid_public_hex and not carries_pq_seed_entry(recipient)
+          else {"recipient": recipient})
     out = [seal_book_key_entry(principal_book, int(principal_channel), enc_public_hex,
-                               stack.key_for(principal_book), book_label=f"principal book for {address[:8]}",
-                               hybrid_public_hex=hybrid_public_hex, classical=hybrid_public_hex is None)]
+                               stack.key_for(principal_book), book_label=f"principal book for {address[:8]}", **to)]
     rb_book, rb_channel = deployment.get("custodian_request_book"), deployment.get("custodian_request_channel")
     if rb_book and rb_channel:
         out.append(seal_book_key_entry(rb_book, int(rb_channel), enc_public_hex, stack.key_for(rb_book),
-                                       book_label="request book (mailbox up)", hybrid_public_hex=hybrid_public_hex,
-                                       classical=hybrid_public_hex is None))
+                                       book_label="request book (mailbox up)", **to))
     return out
 
 
@@ -251,13 +288,15 @@ def _not_a_seat_book(*, chain: Any, stack: Any, client: Any, channel: int, addre
     return None
 
 
-def find_provisioned_book(*, chain: Any, stack: Any, address: str, custodian: str, request_channel: Any) -> Optional[dict]:
+def find_provisioned_book(*, chain: Any, stack: Any, address: str, custodian: str, request_channel: Any,
+                          ch1_channel: Any = None) -> Optional[dict]:
     """A principal book the custodian already provisioned for `address` in an earlier run that stopped before
     the seat's first act: a channel the address is a member of, that is not the request book, whose
     configurator is the custodian, where the address is an actant — AND which is plainly that book: its
     actants are at most {custodian, seat}, and it is empty or holds only the seat's own principal (+ whoami).
     Any other custodian-configured channel the seat writes (a data book granted to it) is REFUSED, naming the
     channel — never taken as its principal. Two candidates are refused (ambiguous). None when there is none.
+    An operator's own request book (listed in ch1, `ch1_channel`) looks just like one, so none is ever a candidate.
     Raises `ServiceSeatError` when the chain cannot answer (never guesses that there is none)."""
     client = _client(chain)
     try:
@@ -275,6 +314,15 @@ def find_provisioned_book(*, chain: Any, stack: Any, address: str, custodian: st
             f"cannot tell whether {address} already has a principal book (the chain did not answer: "
             f"{type(exc).__name__}); nothing was written — retry once the node answers") from None
     found = sorted(set(found))
+    if found:
+        from physical.request_books import own_request_books  # noqa: PLC0415
+        try:
+            own = {b["channel"] for b in own_request_books(_raw(stack), ch1_channel, custodian)}
+        except Exception as exc:  # noqa: BLE001
+            raise ServiceSeatError(
+                f"cannot tell whether channel {found[0]} is {address}'s principal book or an operator's own request book "
+                f"({type(exc).__name__}); nothing was written") from None
+        found = [ch for ch in found if ch not in own]
     for ch in found:
         why = _not_a_seat_book(chain=chain, stack=stack, client=client, channel=ch, address=address,
                                custodian=custodian)
@@ -318,8 +366,9 @@ def seat_service_identity(*, chain: Any, stack: Any, custodian_signer: Any, sudo
     `pq_seed` (the seat's 24 PQ words or mini secret, from its `<account>-pq-words` secret): the seat is born
     post-quantum native (module note); its enc pair must be the PQ seed's.
 
-    Returns `{address, principal_channel, principal_book, reused}`, plus the sealed `keyring` when it
-    seated. Raises `ServiceSeatError` with a sentence saying what landed."""
+    Returns `{address, principal_channel, principal_book, reused}`, plus the sealed `keyring`. A REUSED seat may
+    come back without one: its keys could not be sealed afresh (the log says why), or its principal is
+    post-quantum and the caller passed no `pq_seed`. Raises `ServiceSeatError` with a sentence saying what landed."""
     verify = verify or _live_sr25519_verify
     address = seat_keypair.ss58_address
     enc_public_hex = enc_public_hex.lower()
@@ -333,8 +382,8 @@ def seat_service_identity(*, chain: Any, stack: Any, custodian_signer: Any, sudo
     # 1 · ALREADY SEATED? Write nothing when the chain and the principal record already say so.
     current = client.principal_channel_of(address)
     if current:
-        on_file = read_principal_enc_key(chain=chain, stack=stack, address=address,
-                                         principal_channel=int(current), verify=verify)
+        principal, on_file = _read_principal(chain=chain, stack=stack, address=address,
+                                             principal_channel=int(current), verify=verify)
         if on_file is None:
             raise ServiceSeatError(
                 f"{name} ({address}) already points at principal channel {current}, but that book holds no "
@@ -351,16 +400,22 @@ def seat_service_identity(*, chain: Any, stack: Any, custodian_signer: Any, sudo
         out = {"address": address, "principal_channel": int(current), "principal_book": principal_book,
                "reused": True}
         # the keyring, sealed afresh from the custodian's keys (no chain write): a caller that lost it recovers it
+        from content.keydelivery import KeyDeliveryError, carries_pq_seed_entry  # noqa: PLC0415
         try:
+            if entry is None and carries_pq_seed_entry(principal):
+                raise ServiceSeatError("its principal carries a post-quantum key and the caller passed no pq_seed, so "
+                                       "a v2 keyring could not be checked, and it is never sealed v1")
             keyring = _reseal(stack, principal_book=principal_book, principal_channel=int(current),
                               deployment=deployment, enc_public_hex=enc_public_hex, address=address,
-                              hybrid_public_hex=hybrid_hex)
+                              recipient=principal, hybrid_public_hex=hybrid_hex)
             _check_keyring_opens(keyring, enc_private_hex, seat_keypair, bundle=bundle,
                                  require_v2=entry is not None)
             out["keyring"] = keyring
         except Exception as exc:  # noqa: BLE001 — the seat stands; only the keyring could not be resealed
-            _log.warning("service seat %s (%s) is seated, but its keyring could not be resealed (%s)", name,
-                         address, type(exc).__name__)
+            # only these two carry a message written to name no key; any other is reported by its type alone
+            why = f": {exc}" if isinstance(exc, (ServiceSeatError, KeyDeliveryError)) else ""
+            _log.warning("service seat %s (%s) is seated, but its keyring could not be resealed (%s%s)", name,
+                         address, type(exc).__name__, why)
         return out
 
     # 2 · THE JOIN PATH, in-process. Packet 1 exactly as ops/join-request.py builds it, signed by the seat.
@@ -390,10 +445,27 @@ def seat_service_identity(*, chain: Any, stack: Any, custodian_signer: Any, sudo
                 f"book is {canonical}); nothing was written")
     else:
         existing = find_provisioned_book(chain=chain, stack=stack, address=address, custodian=custodian,
-                                         request_channel=deployment.get("custodian_request_channel"))
+                                         request_channel=deployment.get("custodian_request_channel"),
+                                         ch1_channel=deployment.get("custodian_principal_channel"))
         if existing:
             _log.info("service seat %s (%s): resuming principal book on channel %s", name, address,
                       existing["channel_id"])
+    if existing and entry is None:
+        # A half-made seat whose principal already carries a post-quantum key is resumed only with its `pq_seed`: the
+        # accept below would file this packet's classical-only principal over it and seal the keyring v1. (A book made
+        # but never anchored says nothing about its seat, so a caller that kept the seat's PQ words must pass them.)
+        try:
+            pq_native = _files_a_pq_principal(chain=chain, stack=stack, channel=int(existing["channel_id"]))
+        except Exception as exc:  # noqa: BLE001 — unread is not "classical"
+            raise ServiceSeatError(
+                f"{name} ({address}) has a principal book on channel {existing['channel_id']} from an earlier run, but "
+                f"it could not be read ({type(exc).__name__}) to tell whether the seat is post-quantum; nothing was "
+                f"written — retry once it can be read") from None
+        if pq_native:
+            raise ServiceSeatError(
+                f"{name} ({address}) is a half-made seat on channel {existing['channel_id']} whose principal carries a "
+                f"post-quantum key, and the caller passed no pq_seed: resuming would drop that key and seal its "
+                f"keyring v1. Re-run with the seat's PQ words; nothing was written")
     if existing and on_provisioned is not None:
         on_provisioned(dict(existing))      # the caller records what it resumes on, too
 

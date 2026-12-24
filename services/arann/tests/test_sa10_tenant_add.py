@@ -677,9 +677,10 @@ def test_a_run_killed_right_after_the_rename_cannot_be_followed_by_a_second_root
     import sys
     import textwrap
     ra, rb = tmp_path_factory.mktemp("ra"), tmp_path_factory.mktemp("rb")
+    src = os.path.dirname(os.path.dirname(__import__("arann").__file__))  # ship-closure: optional (the folder holding the arann package under test, for a subprocess)
     code = textwrap.dedent(f"""
         import os, signal, sys
-        sys.path.insert(0, {os.path.dirname(os.path.dirname(A_FILE := __import__('arann').__file__))!r})  # ship-closure: optional (the folder holding the arann package under test, for a subprocess)
+        sys.path.insert(0, {src!r})
         from pathlib import Path
         from arann import tenantadd as A
         real = A._fsync_dir

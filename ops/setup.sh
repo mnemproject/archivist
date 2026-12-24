@@ -11,6 +11,8 @@
 #     --root DIR  set up the checkout at DIR instead of this one (ops/test-baseline.sh's temp worktrees)
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=ops/venv-deps.sh
+. "$(cd "$(dirname "$0")" && pwd)/venv-deps.sh" || exit 1   # beside this script: ops/test-baseline.sh runs a copy
 PY="${PYTHON:-python3}"
 CLEAR="--clear"
 USE_UV=0
@@ -88,35 +90,20 @@ for svc in "$ROOT"/services/*/ "$ROOT"/tests/; do
     # runtime deps), so the bootstrap/index venvs can talk to a REAL node — not just pass tests against the
     # in-process fake. pip just warns (exit 0) when there's no `live` extra, so this is safe for every svc.
     ( cd "$svc" && pipi ./.venv -e '.[live]' >/dev/null 2>&1 || true )
-    # The index suite is CROSS-SERVICE: its joiner/uploads tests drive the real ingest edge over the
-    # content spool and a full bootstrap Stack (content.reqauth/inbox, bootstrap.stack → mnembook +
-    # physical + principal-registry). Those siblings aren't index runtime deps, so instead of duplicating
-    # their dep lists in index's pyproject, editable-install them (each brings its own third-party deps).
+    # siblings and test deps the suite imports without declaring them (ops/venv-deps.sh says why for each)
+    for sib in $(siblings_for "$name"); do
+      ( cd "$ROOT/services/$sib" && pipi "$svc/.venv" -e . ) \
+        || { echo "  WARN: sibling install failed for $name venv: $sib"; rc=1; }
+    done
     if [ "$name" = "arann" ]; then
-      # arann founds the archive (bootstrap + its siblings) and its live checks drive the REAL clients
-      # through `content` (and run the index's own suite)
-      for sib in content mnembook physical principal-registry bootstrap index autoapprover custodian-toolbox; do
-        ( cd "$ROOT/services/$sib" && pipi "$svc/.venv" -e . ) \
-          || { echo "  WARN: sibling install failed for arann venv: $sib"; rc=1; }
-      done
       # the archive's own intake (docs/local-custodian-plan.md L1), with the extras it serves with
       ( cd "$ROOT/services/intake" && pipi "$svc/.venv" -e '.[live,api]' ) \
         || { echo "  WARN: sibling install failed for arann venv: intake"; rc=1; }
     fi
-    # the toolbox and the autoapprover suites import their siblings too (mnembook, index, ...), which are not
-    # runtime deps of their own: without them pytest cannot even collect the org-plan, blueprint and
-    # self-published-profile tests (found 2026-12-08)
-    if [ "$name" = "custodian-toolbox" ] || [ "$name" = "autoapprover" ]; then
-      for sib in content mnembook physical principal-registry bootstrap index; do
-        ( cd "$ROOT/services/$sib" && pipi "$svc/.venv" -e . ) \
-          || { echo "  WARN: sibling install failed for $name venv: $sib"; rc=1; }
-      done
-    fi
-    if [ "$name" = "index" ]; then
-      for sib in content mnembook physical principal-registry bootstrap; do
-        ( cd "$ROOT/services/$sib" && pipi "$svc/.venv" -e . ) \
-          || { echo "  WARN: sibling install failed for index venv: $sib"; rc=1; }
-      done
+    extra="$(extra_deps_for "$name")"
+    if [ -n "$extra" ]; then
+      # shellcheck disable=SC2086  # a space-separated list of requirement specs
+      pipi "$svc/.venv" $extra || { echo "  WARN: test deps failed for $name venv: $extra"; rc=1; }
     fi
     echo "  ok"
   else

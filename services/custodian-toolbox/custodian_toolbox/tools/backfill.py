@@ -38,7 +38,7 @@ from typing import Any, Optional
 
 from ..registry import tool
 from .identity_admin import _operator_seats, _raw
-from .onboarding import ConcurrentChange, _anchored_root, _now_iso, _open_loaded, _pinned_anchor, anchor_failure
+from .onboarding import ConcurrentChange, _now_iso, _open_loaded, _open_settled, _pinned_anchor, anchor_failure
 from .seat_records import digest_of, file_identity_copy
 
 
@@ -82,8 +82,8 @@ def _seated_ok(raw: Any, address: str, pb: dict) -> Optional[str]:
         return "the seat's principal book is not the canonical book of its channel"
     try:
         refuse_escrow_home(raw, str(pb["uuid"]), where="backfill")
-    except ValueError:
-        return "the seat names the custodian's own principal book"
+    except ValueError as exc:
+        return f"the seat's principal book is not one to file into ({exc})"
     seated = getattr(raw.mnembook, "channel_actants", None)
     if seated is None or address not in set(seated(int(pb["channel"])) or ()):
         return "the address is not seated on its principal book's channel"
@@ -141,8 +141,7 @@ def _run(ctx: Any, *, directory: dict, deployment: dict, ch1: dict, apply: bool,
     signer = getattr(ctx, "signer", None)
     actor = getattr(signer, "ss58_address", None) or "custodian"
     raw = _raw(ctx)
-    db = _open_loaded(raw, str(directory["uuid"]), int(directory["channel"]))
-    root = _anchored_root(db)
+    db, root = _open_settled(raw, str(directory["uuid"]), int(directory["channel"]))
     people = di.IdentityDirectory(di.databook_transport(db, signer=signer), key=db.key,
                                   genesis=deployment["genesis"], deployment=deployment["deployment_name"])
 

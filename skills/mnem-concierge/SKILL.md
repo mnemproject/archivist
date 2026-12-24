@@ -213,7 +213,8 @@ A tenant's concierge is ONE hourly cloud routine (`docs/concierge-cloud-build-pl
 One run does every chore, in order:
 1. `GET $HANDS/tenant` — who the tenant is and which chores are owed (the hands' own deploy env is the ONE place a
    tenant's values are set), then the drift check against `routine-prompt.md`'s `template:` line;
-2. the import step, started detached when `chores.imports.step`;
+2. the import step, started detached when `chores.imports.step`; then the press alerts when `chores.press_alerts.due`
+   (`run.md` §P: the hands read and judge them, the run opens no link);
 3. the mail dispatcher (workers, checkers, the projects review, at most one which-project and one map question);
 4. the morning chapter when `chores.morning.due` (Morning mode above), mailed by `POST /custodian/story/mail`;
 5. collecting the step;

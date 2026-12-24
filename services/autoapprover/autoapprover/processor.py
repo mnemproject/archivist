@@ -98,6 +98,21 @@ class CycleReport:
                 "errors": self.errors}
 
 
+@dataclass(frozen=True)
+class RequestLane:
+    """One request book, and what is particular to it: the `executor` built over THIS book (it proves who filed an ask
+    by this book's commits, and settles leaves in it), and the cursor of what was handled in it. A cursor is a place in
+    one book's paths, so two books never share one."""
+    book: Any
+    executor: Executor
+    cursor_store: CursorStore
+    requester_ids_for: Optional[Callable[[dict], set]] = None
+
+    @property
+    def uuid(self) -> Optional[str]:
+        return getattr(self.book, "book_uuid", None)
+
+
 class RequestProcessor:
     """Runs the request-loop cycle. Injected collaborators (all duck-typed):
 
@@ -112,6 +127,9 @@ class RequestProcessor:
       - `now`          — a callable -> ISO 'today' string (the caller owns the clock; tests pin it).
       - `signer`       — the custodian's local key passed to update_request_status (advancing status is
                          a content commit signed by the custodian's own key).
+      - `more_lanes`   — a callable -> the OTHER request books (`RequestLane`s: an operator's own book), asked every
+                         cycle. They run after the shared book, in the same cycle and under the same lock: one writer.
+                         One that cannot be read is reported and skipped; its cursor and the other books are untouched.
     """
 
     def __init__(self, *, request_book: Any, policy_book: Any, executor: Executor,
@@ -128,13 +146,17 @@ class RequestProcessor:
                  delegated_asks_drain: Optional[Callable[[], Any]] = None,
                  agent_notes_drain: Optional[Callable[[], Any]] = None,
                  requester_ids_for: Optional[Callable[[dict], set]] = None,
+                 more_lanes: Optional[Callable[[], Any]] = None,
                  supported_kinds: frozenset = SUPPORTED_KINDS) -> None:
         self._acted: Optional[str] = None            # uuid the executor carried out this tick (see run loop)
         self._requests = request_book
+        self._shared = RequestLane(request_book, executor, cursor_store, requester_ids_for)
+        self._more_lanes = more_lanes
+        self._request_books: frozenset = frozenset({self._shared.uuid} - {None})     # every one known so far
+        self._book_cursors: dict = {}
+        self._all_books_known = more_lanes is None   # the list was read in full at least once
         self._policies = policy_book
-        self._executor = executor
         self._router = router
-        self._cursor_store = cursor_store
         self._state = state
         self._signer = signer
         self._now = now
@@ -148,7 +170,6 @@ class RequestProcessor:
         self._seat_terms_drain = seat_terms_drain
         self._delegated_asks_drain = delegated_asks_drain
         self._agent_notes_drain = agent_notes_drain
-        self._requester_ids_for = requester_ids_for
         self._supported = supported_kinds
         self._lock = threading.Lock()
 
@@ -239,11 +260,20 @@ class RequestProcessor:
         # rule answers the asks it covers, BEFORE the book is read, so an ask it approved is no longer pending below. An
         # off lane reports nothing here. A fault must not stop the cycle, and approves nothing.
         lane_claimed: set = set()
+        hold_all = False
         lane_unknown = False                       # H2: the lane could not say what it holds: no create_book is decided
         if self._delegated_asks_drain is not None:
             try:
                 da = self._delegated_asks_drain() or {}
-                lane_claimed = {u for u in (da.get("claimed") or ()) if isinstance(u, str) and u}
+                # a uuid claims an ask of the shared book, a (book, uuid) pair one of another book
+                claims = list(da.get("claimed") or ())
+                lane_claimed = {u for u in claims if (isinstance(u, str) and u) or (
+                    isinstance(u, tuple) and len(u) == 2 and all(isinstance(x, str) and x for x in u))}
+                if len(set(map(repr, claims))) != len(lane_claimed):
+                    # an ask it may have answered already, and which one is not known: decide nothing this cycle
+                    hold_all = True
+                    report.errors.append({"uuid": None, "error": "the delegated-asks lane claimed an ask in a form that "
+                                                                 "could not be read: no ask is decided this cycle"})
                 lane_unknown = da.get("claimed_unknown") is True
                 if da.get("mode") in ("live", "dry-run"):
                     report.delegated = {"mode": da["mode"], "evaluated": int(da.get("evaluated") or 0),
@@ -277,86 +307,33 @@ class RequestProcessor:
             except Exception as exc:  # noqa: BLE001
                 report.errors.append({"uuid": None, "error": f"agent notes drain: {type(exc).__name__}"})
 
-        # (1) read the pending requests in the window (see LOOKBACK_DAYS), minus the ones already handled.
-        # `exclude_uuids` spares the book decrypting them; the filter below is the guard either way.
-        cursor = self._cursor_store.load()
-        handled = {u: d for d, u in cursor.seen}
-        pending = self._requests.list_requests(status="pending", since=_window_start(_day(cursor.created_at)),
-                                                exclude_uuids=frozenset(handled))
-        pending = [r for r in pending if r.get("uuid") not in handled and r.get("uuid") not in lane_claimed]
-        if lane_unknown:        # H2: a lane that cannot say what it holds may have half-done a create_book: leave them all
-            from physical.requests import canonical_kind as _canon  # noqa: PLC0415
-            pending = [r for r in pending if _canon(r.get("kind") or "") != "create_book"]
-        report.seen = len(pending)
-
-        # (1b) FINALITY GATE (governance safety): act only on requests the chain has FINALIZED, so the loop
-        # never grants/executes against a best-head request a reorg could still revoke. We read at the BEST
-        # head (the write tree must track best or an anchor orphans the unfinalized tail), so the gate lives
-        # HERE, on the decision — not on the tree load. Process the contiguous FINALIZED PREFIX and STOP at
-        # the first not-yet-finalized request: it, and everything after, are not marked handled, so they
-        # are read again next cycle once finalized. No finalized surface → `finalized_root()` is None
-        # → the gate is skipped entirely (unchanged best-head behavior on a pre-finality client / a fake).
-        finalized_root = None
-        _fr = getattr(self._requests, "finalized_root", None)
-        if _fr is not None:
-            try:
-                finalized_root = _fr()
-            except Exception:  # noqa: BLE001 — a transient read must not stall the cycle; act at best
-                finalized_root = None
-        if finalized_root is not None:
-            actionable: list = []
-            for request in pending:
-                try:
-                    ok = self._requests.request_finalized(request, finalized_root)
-                except Exception:  # noqa: BLE001 — can't classify → act at best (liveness over the guard)
-                    ok = True
-                if not ok:
-                    break                                   # first unfinalized → hold the prefix + cursor
-                actionable.append(request)
-            report.deferred = len(pending) - len(actionable)
-            pending = actionable
-
+        # (1)-(4) every request book in turn, the shared one first. Its own read failing is still the cycle's failure, as
+        # it always was, but only after the other books had their turn.
         active_policies = self._policies.list_policies(status="active")
-        done_now: list = []
-
-        for request in pending:
+        shared_fault: Optional[Exception] = None
+        lanes = self._lanes(report)
+        for lane in lanes:
+            decided = len(report.decisions)
             try:
-                self._process_one(request, active_policies, at, report)
-            except RequestChangedConcurrently as exc:
-                # (When the executor had ALREADY acted — funds sent, a book made — the report says so below.)
-                # A decision (the custodian's, say) landed on this leaf after the cycle read it and before its
-                # advance: the advance was REFUSED and wrote nothing, so that decision stands. The request is no
-                # longer the one this tick decided on, so it is not retried; whatever the next tick finds on the leaf
-                # (it re-reads the window) is what it decides from.
-                report.superseded += 1
-                if self._acted == request.get("uuid"):
-                    # The executor carried the request out and THEN the advance was refused: the leaf holds the other
-                    # decision, but the act happened. Not "nothing written": the custodian must reconcile.
-                    report.errors.append({"uuid": request.get("uuid"), "error": (
-                        f"EXECUTED, but the leaf was decided elsewhere before it could be advanced ({exc}); the "
-                        f"act stands, its result is not on the leaf: reconcile by hand")})
-                else:
-                    report.errors.append({"uuid": request.get("uuid"), "error": str(exc)})
-                self._acted = None
-            except Exception as exc:                        # noqa: BLE001 — isolate per-request faults
-                report.errors.append({"uuid": request.get("uuid"), "error": str(exc)})
-            done_now.append(request)
-
-        # (6) record every request handled this tick (regardless of outcome — a routed request stays
-        # pending but must not be routed again on every tick; the routed/ list is the record that it was
-        # handed off) and advance the high-water mark to the newest leaf handled. The mark never moves
-        # backwards: a late request behind it is handled without dragging the window back.
-        if done_now:
-            mark = (_day(cursor.created_at) or "", cursor.uuid or "", cursor.created_at)
-            for r in done_now:
-                key = (_day(r.get("created_at")) or "", str(r.get("uuid")), r.get("created_at"))
-                if key[:2] > mark[:2]:
-                    mark = key
-            floor = _window_start(mark[0] or None) or ""
-            for r in done_now:
-                handled[str(r.get("uuid"))] = _day(r.get("created_at")) or ""
-            seen = tuple(sorted((d, u) for u, d in handled.items() if d >= floor))
-            self._cursor_store.save(Cursor(uuid=mark[1] or None, created_at=mark[2], seen=seen))
+                if lane is not self._shared:
+                    _refresh = getattr(lane.book, "refresh", None)        # the shared one was refreshed above
+                    if _refresh:
+                        _refresh()
+                self._run_lane(lane, active_policies, at, report, lane_claimed, lane_unknown, hold_all)
+            except Exception as exc:  # noqa: BLE001 — one book's fault is that book's
+                if lane is self._shared:
+                    shared_fault = exc
+                acted = len(report.decisions) - decided
+                report.errors.append({"uuid": None, "error": (
+                    f"request book {lane.uuid} failed after {acted} of its asks were decided "
+                    f"({type(exc).__name__}): that was not recorded, so they may be decided again" if acted else
+                    f"request book {lane.uuid} could not be read this cycle ({type(exc).__name__}): its asks wait")})
+        listed = {x.uuid for x in lanes}
+        self._book_cursors = {b: c for b, c in self._book_cursors.items() if b in listed}
+        if shared_fault is not None:
+            if len(lanes) > 1:            # what the other books' asks came to must not be lost with this cycle
+                self._state.append_session_log({"at": at, "report": report.as_dict(), "decisions": report.decisions})
+            raise shared_fault
 
         # (0e) the ARCHIVE-ENTRY sync (archive_sync.py), LAST: `sync_archive_entries` on a schedule, so a namespace-book
         # copy of an archive state that missed its write is repaired. It runs after the requests, so a slow run never
@@ -390,9 +367,129 @@ class RequestProcessor:
                                          "decisions": report.decisions})
         return report
 
+    def _lanes(self, report: CycleReport) -> list:
+        """The shared request book, then the others there are now. The list not being readable leaves the shared book."""
+        lanes, nameless = [self._shared], False
+        try:
+            for lane in (self._more_lanes() if self._more_lanes else ()):
+                if lane.uuid is None:
+                    nameless = True
+                    report.errors.append({"uuid": None, "error": "a request book with no uuid was listed: skipped"})
+                elif lane.uuid not in {x.uuid for x in lanes}:
+                    lanes.append(lane)
+            self._all_books_known = self._all_books_known or not nameless
+        except Exception as exc:  # noqa: BLE001
+            report.errors.append({"uuid": None, "error": f"the list of request books could not be read "
+                                                         f"({type(exc).__name__}): only {len(lanes)} read this cycle"})
+        # what was ever known stays known: a list that fails one cycle must not make a request book look like another kind
+        self._request_books = self._request_books | {x.uuid for x in lanes if x.uuid is not None}
+        return lanes
+
+    def _own(self, lane: RequestLane) -> Optional[str]:
+        """The lane's book when it is not the shared one. Records of an ask name it then; without it, a uuid is looked up
+        in the shared book, as every record written before there was a second one is."""
+        return None if lane is self._shared else lane.uuid
+
+    def book_cursors(self) -> dict:
+        """`{book uuid: cursor}` of the other request books read in the last cycle."""
+        return dict(self._book_cursors)
+
+    def _run_lane(self, lane: RequestLane, active_policies: list, at: str, report: CycleReport,
+                  lane_claimed: set, lane_unknown: bool, hold_all: bool = False) -> None:
+        """Steps 1 to 4 and 6 for one request book: read what is pending, decide each, record what was handled."""
+        # (1) read the pending requests in the window (see LOOKBACK_DAYS), minus the ones already handled.
+        # `exclude_uuids` spares the book decrypting them; the filter below is the guard either way.
+        own = self._own(lane)
+        where = {} if own is None else {"request_book": own}
+        cursor = lane.cursor_store.load()
+        handled = {u: d for d, u in cursor.seen}
+        pending = lane.book.list_requests(status="pending", since=_window_start(_day(cursor.created_at)),
+                                                exclude_uuids=frozenset(handled))
+        pending = [r for r in pending if r.get("uuid") not in handled
+                   and (r.get("uuid") if own is None else (own, r.get("uuid"))) not in lane_claimed]
+        if lane_unknown:        # H2: a lane that cannot say what it holds may have half-done a create_book: leave them all
+            from physical.requests import canonical_kind as _canon  # noqa: PLC0415
+            pending = [r for r in pending if _canon(r.get("kind") or "") != "create_book"]
+        report.seen += len(pending)
+        if hold_all:                            # not marked handled: read again next cycle
+            report.deferred += len(pending)
+            pending = []
+
+        # (1b) FINALITY GATE (governance safety): act only on requests the chain has FINALIZED, so the loop
+        # never grants/executes against a best-head request a reorg could still revoke. We read at the BEST
+        # head (the write tree must track best or an anchor orphans the unfinalized tail), so the gate lives
+        # HERE, on the decision — not on the tree load. Process the contiguous FINALIZED PREFIX and STOP at
+        # the first not-yet-finalized request: it, and everything after, are not marked handled, so they
+        # are read again next cycle once finalized. No finalized surface → `finalized_root()` is None
+        # → the gate is skipped entirely (unchanged best-head behavior on a pre-finality client / a fake).
+        finalized_root = None
+        _fr = getattr(lane.book, "finalized_root", None)
+        if _fr is not None:
+            try:
+                finalized_root = _fr()
+            except Exception:  # noqa: BLE001 — a transient read must not stall the cycle; act at best
+                finalized_root = None
+        if finalized_root is not None:
+            actionable: list = []
+            for request in pending:
+                try:
+                    ok = lane.book.request_finalized(request, finalized_root)
+                except Exception:  # noqa: BLE001 — can't classify → act at best (liveness over the guard)
+                    ok = True
+                if not ok:
+                    break                                   # first unfinalized → hold the prefix + cursor
+                actionable.append(request)
+            report.deferred += len(pending) - len(actionable)
+            pending = actionable
+
+        done_now: list = []
+
+        for request in pending:
+            try:
+                self._process_one(request, active_policies, at, report, lane)
+            except RequestChangedConcurrently as exc:
+                # (When the executor had ALREADY acted — funds sent, a book made — the report says so below.)
+                # A decision (the custodian's, say) landed on this leaf after the cycle read it and before its
+                # advance: the advance was REFUSED and wrote nothing, so that decision stands. The request is no
+                # longer the one this tick decided on, so it is not retried; whatever the next tick finds on the leaf
+                # (it re-reads the window) is what it decides from.
+                report.superseded += 1
+                if self._acted == request.get("uuid"):
+                    # The executor carried the request out and THEN the advance was refused: the leaf holds the other
+                    # decision, but the act happened. Not "nothing written": the custodian must reconcile.
+                    report.errors.append({"uuid": request.get("uuid"), **where, "error": (
+                        f"EXECUTED, but the leaf was decided elsewhere before it could be advanced ({exc}); the "
+                        f"act stands, its result is not on the leaf: reconcile by hand")})
+                else:
+                    report.errors.append({"uuid": request.get("uuid"), **where, "error": str(exc)})
+                self._acted = None
+            except Exception as exc:                        # noqa: BLE001 — isolate per-request faults
+                report.errors.append({"uuid": request.get("uuid"), **where, "error": str(exc)})
+            done_now.append(request)
+
+        # (6) record every request handled this tick (regardless of outcome — a routed request stays
+        # pending but must not be routed again on every tick; the routed/ list is the record that it was
+        # handed off) and advance the high-water mark to the newest leaf handled. The mark never moves
+        # backwards: a late request behind it is handled without dragging the window back.
+        if done_now:
+            mark = (_day(cursor.created_at) or "", cursor.uuid or "", cursor.created_at)
+            for r in done_now:
+                key = (_day(r.get("created_at")) or "", str(r.get("uuid")), r.get("created_at"))
+                if key[:2] > mark[:2]:
+                    mark = key
+            floor = _window_start(mark[0] or None) or ""
+            for r in done_now:
+                handled[str(r.get("uuid"))] = _day(r.get("created_at")) or ""
+            seen = tuple(sorted((d, u) for u, d in handled.items() if d >= floor))
+            cursor = Cursor(uuid=mark[1] or None, created_at=mark[2], seen=seen)
+            lane.cursor_store.save(cursor)
+        if own is not None:
+            self._book_cursors[own] = cursor
+
     def _process_one(self, request: dict, active_policies: list, at: str,
-                     report: CycleReport) -> None:
-        ids = self._requester_ids_for(request) if self._requester_ids_for else None
+                     report: CycleReport, lane: RequestLane) -> None:
+        self._acted = None              # per request: the same uuid may be in another book too
+        ids = lane.requester_ids_for(request) if lane.requester_ids_for else None
         kind = request.get("kind", "")
         if kind == "top_up":
             # the `seated` principal covers a top_up: only a seated actant of this request book can file into it,
@@ -406,41 +503,42 @@ class RequestProcessor:
         else:
             d = decide(request, active_policies, today=at, supported_kinds=self._supported,
                        requester_ids=ids)
-        report.decisions.append((request.get("uuid"), d.outcome.value, d.reason))
+        own = self._own(lane)
+        where = {} if own is None else {"request_book": own}
+        report.decisions.append((request.get("uuid"), d.outcome.value, d.reason, *where.values()))
 
         if d.outcome is Outcome.REJECT:
-            self._advance(request, "rejected", at)
+            self._advance(lane, request, "rejected", at)
             report.rejected += 1
             return
 
         if d.outcome is Outcome.ROUTE:
-            self._router.route(request, reason=d.reason, at=at)   # leaves the request pending
+            self._router.route(request, reason=d.reason, at=at, **where)   # leaves the request pending
             report.routed += 1
             return
 
         # AUTO — execute against the custodian's local signing key.
-        self._acted = None
         if kind == "top_up":
-            result = self._executor.execute(request, at=at, top_up=self._top_up_context(d, active_policies))
+            result = lane.executor.execute(request, at=at, top_up=self._top_up_context(d, active_policies))
         else:
-            result = self._executor.execute(request, at=at)
+            result = lane.executor.execute(request, at=at)
         if result.status in (ExecStatus.DONE, ExecStatus.DELIVERED, ExecStatus.IN_PROGRESS, ExecStatus.REFUSED):
             self._acted = request.get("uuid")            # carried out: a refused advance must say so
         if result.status is ExecStatus.DONE:
             # a top_up's `result` ({sent, paid_at, rule, …}) is shown on its leaf; its limits are counted from the
             # custodian's ledger, not from here
-            self._advance(request, "done", at, result=result.result)
+            self._advance(lane, request, "done", at, result=result.result)
             report.auto_done += 1
         elif result.status is ExecStatus.DELIVERED:
             # Book grant + key (or stream capability) auto-delivered to a verified principal — fully
             # fulfilled, no human step. `result.result` (if any) is the NON-secret window the requester sees
             # (e.g. stream_capability's {book_uuid, exp}); the sealed grant carries the secret, this only
             # records what was produced.
-            self._advance(request, "done", at, result=result.result)
+            self._advance(lane, request, "done", at, result=result.result)
             report.auto_delivered += 1
         elif result.status is ExecStatus.IN_PROGRESS:
             # Book grant / stream capability: on-chain (or mint) part done, seal queued for a human. NOT done.
-            self._advance(request, "in_progress", at, result=result.result)
+            self._advance(lane, request, "in_progress", at, result=result.result)
             report.auto_in_progress += 1
         elif result.status is ExecStatus.ROUTE:
             # Execution could not proceed cleanly (e.g. wrong configurator, not an actant) -> route instead.
@@ -449,13 +547,13 @@ class RequestProcessor:
                 # change goes to your custodian"), noted on the leaf, which STAYS pending for the custodian. A note
                 # that cannot be written is surfaced; the request is routed all the same.
                 try:
-                    self._advance(request, "pending", at, result=result.result)
+                    self._advance(lane, request, "pending", at, result=result.result)
                 except RequestChangedConcurrently:
                     raise                       # decided elsewhere: do not hand the custodian a decided request
                 except Exception as exc:  # noqa: BLE001
-                    report.errors.append({"uuid": request.get("uuid"),
+                    report.errors.append({"uuid": request.get("uuid"), **where,
                                           "error": f"route note not written: {type(exc).__name__}"})
-            self._router.route(request, reason=result.reason, at=at)
+            self._router.route(request, reason=result.reason, at=at, **where)
             report.routed += 1
         elif result.status is ExecStatus.SETTLED:
             # The fulfilment settled the leaf itself (update_whoami's toolbox tool writes in_progress, then done or
@@ -464,14 +562,14 @@ class RequestProcessor:
             if (result.result or {}).get("outcome") == "updated" or (result.result or {}).get("settled") == "done":
                 report.auto_done += 1
             else:
-                report.errors.append({"uuid": request.get("uuid"), "error": result.reason})
+                report.errors.append({"uuid": request.get("uuid"), **where, "error": result.reason})
         elif result.status is ExecStatus.REFUSED:
             # Fulfilled AS A REFUSAL (a restore for an address the chain does not seat): the answer went out,
             # the record says so — `rejected` with the non-secret outcome.
-            self._advance(request, "rejected", at, result=result.result)
+            self._advance(lane, request, "rejected", at, result=result.result)
             report.rejected += 1
         else:  # FAILED
-            report.errors.append({"uuid": request.get("uuid"), "error": result.reason})
+            report.errors.append({"uuid": request.get("uuid"), **where, "error": result.reason})
 
     def _top_up_context(self, d: Decision, active_policies: list) -> dict:
         """The allow rule that matched a top_up. Its limits are counted by the Executor from the custodian's own
@@ -483,14 +581,19 @@ class RequestProcessor:
         # actant of the request book holds its key and can stage any leaf at any path in it — a `policy/` leaf
         # included — so a rule read from there could be one a machine wrote for itself. The Executor routes a
         # top_up that reaches it with no rule.
-        req_book = getattr(self._requests, "book_uuid", None)
-        if req_book is not None and req_book == getattr(self._policies, "book_uuid", None):
+        # ANY request book, not only the one this ask was filed in: an ask in an operator's own book must not be paid
+        # under a rule read from the shared one, or the other way round.
+        if not self._all_books_known:
+            return {"refused": "the list of request books has not been read yet, so it is not known that the top_up "
+                               "rule is in a book only the custodian writes"}
+        if getattr(self._policies, "book_uuid", None) in self._request_books:
             return {"refused": "the top_up rule is read from the request book itself, which every seated machine "
                                "can write: set AUTOAPPROVER_POLICY_BOOK_UUID / _CHANNEL to a book only the "
                                "custodian writes (its principal book)"}
         return {"rule": rule}
 
-    def _advance(self, request: dict, status: str, at: str, *, result: Optional[dict] = None) -> None:
-        self._requests.update_request_status(
+    def _advance(self, lane: RequestLane, request: dict, status: str, at: str, *,
+                 result: Optional[dict] = None) -> None:
+        lane.book.update_request_status(
             request["uuid"], status, created_at=request["created_at"],
             signer=self._signer, committed_at=at, result=result, expect_status=request.get("status"))

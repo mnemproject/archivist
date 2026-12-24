@@ -34,7 +34,7 @@ import json
 from typing import Any, Optional
 
 from ..registry import tool
-from .onboarding import ConcurrentChange, _anchored_root, _now_iso, _open_loaded, _pinned_anchor, anchor_failure
+from .onboarding import ConcurrentChange, _anchored_root, _now_iso, _open_loaded, _open_settled, _pinned_anchor, anchor_failure
 
 KIND = "file_shelf_records"
 
@@ -89,8 +89,7 @@ def file_shelf_records(ctx: Any, *, request: dict, request_book: str, request_ch
 
     # The inventory book first: its chain client resolves the requester's principal book.
     try:
-        inv = _open_loaded(stack, principal_book, ch1)
-        inv_root = _anchored_root(inv)
+        inv, inv_root = _open_settled(stack, principal_book, ch1)
         mb = inv.archiver.mnembook
         genesis = mb.genesis_hash()
         pb_channel = mb.principal_channel_of(requester) if requester else None

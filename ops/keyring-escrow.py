@@ -25,7 +25,8 @@ POST-QUANTUM (build plan N2). The words this tool takes are the custodian's ACCO
 home grant: right for an existing deployment's custodian (its home key moves only at PQ4). A custodian born
 post-quantum native has its home key granted v2 to its PQ seed at the first mint (`content.custodian_escrow`);
 against that leaf this tool's v1 home grant is refused by mnem-core (no second, v1 grant), and its drill is
-`ops/recovery-drill.py --pq-words`.
+`ops/recovery-drill.py --pq-words`. Once an archive's escrow has moved to a successor home (PQ4,
+`ops/home-key-successor.py`), every action here works on that successor, named by the keyring's `escrow-home:` pin.
 
 Key material never leaves the process: the keyring and any secret are read from files (tmpfs on a node —
 /dev/shm), the words from stdin; nothing is put in argv, printed, or written except the sealed batch.
@@ -103,6 +104,8 @@ def custodian_from_words(words: str, expect: str) -> "tuple[Any, bytes, bytes]":
 
 
 def home_of(stack: Any, custodian: str) -> "tuple[int, str]":
+    """The custodian's principal book: the escrow home until the escrow moves (PQ4), and after that still the home that
+    exposes every key it ever held. `current_home` is the one in use."""
     from content.book_id import book_uuid
     cid = stack.mnembook.principal_channel_of(custodian)
     if not cid:
@@ -111,6 +114,25 @@ def home_of(stack: Any, custodian: str) -> "tuple[int, str]":
     if not stack.keyring.has(bk):
         raise SystemExit(f"REFUSED: the keyring does not hold the home book's key ({bk}, ch{cid})")
     return int(cid), bk
+
+
+def current_home(stack: Any, custodian: str) -> "tuple[int, str]":
+    """The escrow home in use: the successor this keyring pins (PQ4), else the custodian's principal book. A principal
+    channel marked as moved, with a keyring that pins none, REFUSES: that keyring predates the move."""
+    from bootstrap.home_move import linked_successor
+    from content.home_successor import SuccessorError
+    try:
+        pinned = stack.pinned_escrow_home()
+        if pinned is not None:
+            return int(stack.mnembook.channel_for_book(pinned)), pinned
+        principal = home_of(stack, custodian)
+        linked = linked_successor(stack, custodian)
+    except SuccessorError as exc:
+        raise SystemExit(f"REFUSED: {exc}") from None
+    if linked is not None:
+        raise SystemExit(f"REFUSED: the escrow moved to {linked['successor_book_uuid']} and this keyring does not hold "
+                         f"its key (no escrow-home pin): use the current keyring")
+    return principal
 
 
 def parse_secrets(specs: "list[str]") -> dict:
@@ -134,9 +156,11 @@ def parse_secrets(specs: "list[str]") -> dict:
 def check(stack: Any, custodian: str) -> dict:
     """The read-only report. Book uuids, counts, public-key fingerprints — no key material."""
     from content.escrow import EscrowError, SECRET_FOLDER, escrow_paths, home_grant_path, open_escrowed_key
-    home = home_of(stack, custodian)
+    from content.home_successor import PIN_PREFIX
+    home = current_home(stack, custodian)
     home_cid, home_bk = home
-    book = stack.open_book(home_bk, home_cid)
+    home_key = stack.escrow_home_key(home_bk)
+    book = stack.open_book(home_bk, home_cid, key=home_key)
     root = stack.mnembook.channel_custodian_metadata(home_cid) or ""
     paths = set()
     if root:
@@ -145,7 +169,6 @@ def check(stack: Any, custodian: str) -> dict:
     escrowed = escrow_paths(paths)
     candidates = stack._escrow_candidates(home_bk)
     stale = []                 # an entry that does not open to the keyring's CURRENT key (e.g. after a re-mint)
-    home_key = stack.key_for(home_bk)
     for b, p in sorted(escrowed.items()):
         if not stack.keyring.has(b):
             continue
@@ -166,7 +189,7 @@ def check(stack: Any, custodian: str) -> dict:
         "missing": sorted(b for b in candidates if b not in escrowed),
         "stale": stale,
         "keyring_not_on_chain": sorted(b for b in stack.keyring.book_uuids()
-                                       if b != home_bk and b not in set(candidates)),
+                                       if b != home_bk and not b.startswith(PIN_PREFIX) and b not in set(candidates)),
         "not_in_keyring": sorted(b for b in escrowed if not stack.keyring.has(b)),
         "home_grant_recipients": [r[:12] for r in recipients],
         "secrets": sorted(p.rsplit("/", 1)[-1][:-5] for p in paths
@@ -262,9 +285,9 @@ def stage(stack: Any, custodian: str, *, recovery_private: bytes, recovery_publi
     from content.escrow import (ESCROWED_KEY_YTYPE, ESCROWED_SECRET_YTYPE, open_escrowed_key,
                                 open_escrowed_secret, open_home_key)
     from content.keygrants import KEYGRANTS_YTYPE
-    home = home_of(stack, custodian)
+    home = current_home(stack, custodian)
     home_cid, home_bk = home
-    home_key = stack.key_for(home_bk)
+    home_key = stack.escrow_home_key(home_bk)
     base, want = stack.plan_escrow(home, secrets=secrets, recovery_public=recovery_public, verify=True)
     stale = set(check(stack, custodian)["stale"])
     unasked = sorted(stale - set(supersede))
@@ -340,14 +363,16 @@ def write_stage(path: str, batch: dict) -> None:
 # ---- push ------------------------------------------------------------------------------------------------
 
 def push(stack: Any, batch: dict, *, signer: Any, recovery_private: bytes, recovery_public: bytes) -> dict:
-    """File a staged batch (CHAIN WRITE), read it back, and re-open the whole keyring with the words alone."""
+    """File a staged batch (CHAIN WRITE), read it back, and re-open the whole keyring with the words alone. After the
+    escrow moved to a successor (PQ4) the account words open nothing there, so it is re-opened with the home key, and
+    `opened_with` says so: the PQ words' own proof is `ops/recovery-drill.py --pq-words`."""
     from content.escrow import open_keyring
     if batch.get("version") != STAGE_VERSION:
         raise SystemExit(f"REFUSED: staged batch version {batch.get('version')!r} is not {STAGE_VERSION}")
     custodian = batch["custodian"]
     if getattr(signer, "ss58_address", signer) != custodian:
         raise SystemExit("REFUSED: the signer is not the custodian the batch was staged for")
-    home = home_of(stack, custodian)
+    home = current_home(stack, custodian)
     if list(home) != list(batch["home"]) or stack.mnembook.genesis_hash() != batch["genesis"]:
         raise SystemExit("REFUSED: the batch was staged for another home book or chain")
     live = stack.mnembook.channel_custodian_metadata(home[0]) or ""
@@ -356,11 +381,15 @@ def push(stack: Any, batch: dict, *, signer: Any, recovery_private: bytes, recov
     want = {p: (e["yobj"], e["ytype"], e["label"]) for p, e in batch["entries"].items()}
     filed = stack.apply_escrow(home, batch["base"], want, signer=signer)
     root = stack.mnembook.channel_custodian_metadata(home[0])
-    book = stack.open_book(home[1], home[0])
+    book = stack.open_book(home[1], home[0], key=stack.escrow_home_key(home[1]))
     book.load(root)
+    moved = stack.pinned_escrow_home() == home[1]
     opened = open_keyring(book, home_book_uuid=home[1], genesis=batch["genesis"],
+                          home_key=stack.escrow_home_key(home[1]) if moved else None,
                           recovery_private=recovery_private, recovery_public=recovery_public)
-    mismatched = [b for b, k in opened["keys"].items() if stack.keyring.has(b) and stack.key_for(b) != k]
+    # a successor home's key is held under its pin, and the entries opening with it is its comparison
+    mismatched = [b for b, k in opened["keys"].items()
+                  if not (moved and b == home[1]) and stack.keyring.has(b) and stack.key_for(b) != k]
     for label, want_fp in batch["fingerprints"].items():
         if label.startswith("secret:"):
             got = opened["secrets"].get(label.split(":", 1)[1])
@@ -370,7 +399,7 @@ def push(stack: Any, batch: dict, *, signer: Any, recovery_private: bytes, recov
             got = opened["keys"].get(label)
         if got is None or fp(got) != want_fp:
             mismatched.append(label)
-    return {"filed": filed, "root": root, "opened_books": len(opened["keys"]),
+    return {"filed": filed, "root": root, "opened_with": "home key" if moved else "words", "opened_books": len(opened["keys"]),
             "opened_secrets": sorted(opened["secrets"]), "failed": sorted(opened["failed"]),
             "mismatched": sorted(set(mismatched))}
 

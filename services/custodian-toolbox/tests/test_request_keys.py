@@ -391,8 +391,8 @@ def test_a_partial_namespace_answer_is_routed_not_closed(w):
         return orig(ch)
     w.chain.channel_actants = flaky
     out = w.run(ASHA_ROOT, scope="namespace", path="/berlin/open")
-    # book 9's seat list cannot be read, so it is never offered; book 8 is delivered alone
-    assert out["status"] == "delivered" and [r["book_uuid"] for r in out["books"]] == [OPEN_BOOK]
+    # book 9's seat list cannot be read: book 8 is delivered alone, and the request stays open and says so
+    assert out["status"] == "routed" and out["unread"] == 1 and [r["book_uuid"] for r in out["books"]] == [OPEN_BOOK]
 
 
 def test_a_failed_book_beside_a_delivered_one_routes_the_leaf(w):

@@ -81,6 +81,8 @@ def main(argv=None) -> int:
     ap.add_argument("--project", "--app", dest="project", action="append",
                     help="a project the operator works on: <project_id>[:role,role][@/namespace] (repeatable; --app is a deprecated alias)")
     ap.add_argument("--public", action="store_true", help="file PUBLIC (book-unsealed) instead of the default SEALED. NOT recommended for an operator whoami — a public whoami lets anyone keylessly enumerate the operator's address/enc_key/endpoints/projects. The operator reads their sealed whoami with their own book key; the endpoints they need before that are delivered in Packet 2 (join_response).")
+    ap.add_argument("--move-request-book", action="store_true",
+                    help="allow this whoami to name another request book than the one on file (else refused)")
     args = ap.parse_args(argv)
     archive = archive_for_run(args.name)
 
@@ -128,6 +130,14 @@ def main(argv=None) -> int:
                             index_pusher=index_pusher)
 
     book = stack.conversation_book(args.book_uuid, args.channel)   # a content.Databook
+    root = stack.mnembook.channel_custodian_metadata(args.channel)
+    if root:
+        book.load(root)                 # the anchored book, never leftovers of a local projection
+    if root and not args.move_request_book:
+        from physical.request_books import whoami_move_refusal
+        why = whoami_move_refusal(stack.book_store(args.book_uuid), root, lambda: book.retrieve("/whoami.yobj"), whoami)
+        if why:
+            raise SystemExit(f"refused: {why}. Nothing was written (--move-request-book if that is what you mean)")
     book.file_record(whoami, "/whoami.yobj", signer=signer, ytype="/ytypes/whoami/",
                      public=args.public)   # SEALED by default; the single validation gate + pending tracking
     book.anchor(signer=signer, committed_at=_now())

@@ -262,7 +262,7 @@ def put_photo(ctx: Any, *, directory: dict, deployment: dict, handle: str, image
     from content.leaf import build_media_leaf  # noqa: PLC0415
     from content.tree import canonical_json  # noqa: PLC0415
 
-    from .onboarding import _anchored_root, _pinned_anchor  # noqa: PLC0415
+    from .onboarding import _pinned_anchor, _settled_root  # noqa: PLC0415
 
     if not _valid_handle(handle):
         return {"status": "missing", "reason": NO_ONE, "handle": handle}
@@ -305,7 +305,7 @@ def put_photo(ctx: Any, *, directory: dict, deployment: dict, handle: str, image
 
     stamp = now or _now()
     actor = getattr(signer, "ss58_address", None) or "custodian"
-    root = _anchored_root(db)
+    root = _settled_root(db)
     if not db.has_path(path):
         # FROM HERE A FAILURE LEAVES: the sealed photo and thumbnail blobs in the store, attested on the channel and
         # pointed at by no leaf (as an identity blob put and never pointed at) — nothing in the tree, the identity

@@ -65,11 +65,31 @@ def seat_answer_rebuild_in(ctx: Any, *, packet: dict, custodian: str, deployment
                           "finishing a seat is join_accept with `existing`).")
     stack = _raw(ctx)
     book = st["book"]
-    rb_book, rb_channel = deployment["custodian_request_book"], int(deployment["custodian_request_channel"])
+    rb_book, rb_channel = st["request_book"]["uuid"], int(st["request_book"]["channel"])      # their own one, or the shared one
+    if not rb_book:
+        raise SeatRefused(f"seat_answer_rebuild refuses {joiner}: the deployment names no request book. Nothing was written.")
+    if rb_book != deployment.get("custodian_request_book"):
+        # A seal cannot be taken back, so their own book must also stand in the list every guard reads: one recorded for two
+        # operators reads as whole on this seat alone.
+        from physical.request_books import own_request_books  # noqa: PLC0415
+        try:
+            listed = any((b["uuid"], b["channel"], b["operator_address"]) == (rb_book, rb_channel, joiner) for b in
+                         own_request_books(stack, deployment.get("custodian_principal_channel"), custodian))
+        except Exception as exc:  # noqa: BLE001
+            raise SeatRefused(f"seat_answer_rebuild refuses {joiner}: the operators' own request books could not be read "
+                              f"({exc}). Nothing was written.") from None
+        if not listed:
+            raise SeatRefused(f"seat_answer_rebuild refuses {joiner}: request book {rb_book} is not listed as theirs. "
+                              "Nothing was written.")
+    try:
+        rb_key = stack.key_for(rb_book)
+    except Exception as exc:  # noqa: BLE001 — absent from the custodian's keyring
+        raise SeatRefused(f"seat_answer_rebuild refuses {joiner}: the custodian holds no key for their request book "
+                          f"{rb_book} ({type(exc).__name__}). Nothing was written.") from None
     # sealed by the joiner's VERIFIED record, as the seat sealed them (v2 to a PQ-native joiner, never v1; N3b)
     keyring = [seal_book_key_entry(book["book_uuid"], book["channel_id"], enc_key, stack.key_for(book["book_uuid"]),
                                    book_label=f"principal book for {joiner[:8]}", recipient=principal),
-               seal_book_key_entry(rb_book, rb_channel, enc_key, stack.key_for(rb_book),
+               seal_book_key_entry(rb_book, rb_channel, enc_key, rb_key,
                                    book_label="request book (mailbox up)", recipient=principal)]
     created = now or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     token = _mint_relay_token(joiner, deployment)

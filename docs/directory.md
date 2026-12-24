@@ -149,9 +149,20 @@ written to both path families in one pinned batch, `/actants/<aa>/<person>/machi
 reading winning. A record filed before 1.3.0 names the person's root address; the toolbox ties it to the handle
 through the identity directory (`directory_address_kind`). Department-owned records left in a book are ignored.
 
-`kind` is `workstation`, `cloud_vm`, `cloud_run` or `unclassified`. **Only the custodian's tick at admit writes
-`workstation`** ("an interactive workstation with a person at it", `machine_kind: "workstation"` on the seat, in the
-digest); every other new machine is written `unclassified` (or the headless kind its invite names), so **an
+**A machine's address is judged by its own row.** Every address a seat binds has a row in the person's identity, and
+that row decides: not active, and the address is refused everywhere; active, and it keeps its access even after the
+person's first address is revoked. A machine from a `register_machine` bundle has no row, so it is judged by the
+first address, which vouched for it. A person who is not active loses every machine. `update_whoami` finds a machine's
+proposal in that machine's own principal book or in the first address's (never a revoked address's), whichever holds
+the document the request names. From its own book only a machine whose record SAYS `workstation` self-publishes (decided 2026-12-23), never an
+address labelled as a service, and once the first address is revoked no other machine self-publishes: those go to the
+custodian. An agent on any of the person's machines is still judged through the first address, so revoking that one stops
+their agents. So **revoking one address does not shut the person out**: when a key may be stolen, look at every machine of
+theirs and revoke each one in doubt, or the person.
+
+`kind` is `workstation`, `cloud_vm`, `cloud_run` or `unclassified`. **Only the custodian writes `workstation`**: by the
+tick at admit ("an interactive workstation with a person at it", `machine_kind: "workstation"` on the seat, in the
+digest), or later, over `unclassified` only, with `directory_mark_workstation`. Every other new machine is written `unclassified` (or the headless kind its invite names), so **an
 unticked machine is never read as interactive**. A record with no `kind` (filed before 1.3.0) reads as a workstation.
 
 **O18′, the seat rule** (`content.machine_seat`): an address a `machine` record lists is seated as an ACTANT of a
@@ -190,6 +201,7 @@ joining address, signed by an active, interactive address of that person other t
 | `directory_set_name` | the custodian's own act: first, last and/or full name (`""` removes one); `dry_run` answers a `digest`, and a write given it as `expect_digest` is refused if the person changed since; refreshes every copy | yes |
 | `directory_set_email` | the custodian's own act: the email, normalised; an email another person holds confirmed is routed; a new email is unconfirmed unless `email_confirmed: true` is given in the same act; `dry_run` and `expect_digest` as for `directory_set_name` | yes |
 | `directory_edit_machine` | a machine's free-form description (`good_at`, machine 1.4.0; prose only, no specs, numbers or hostnames): preview first, then write exactly that in one pinned anchor. `requested_by` is an address on an interactive workstation of the person (a root that is a machine's address follows the same rule), never a retired or headless machine, the machine itself or an agent. The description first arrives in the `register_machine` bundle (no request kind of its own) | yes |
+| `directory_mark_workstation` | the custodian's own act: the seated, `unclassified` machine an address is on becomes a `workstation` (a person sits at it); an active address no record lists (seated before the seat filed one) gets the seat's record, created as a `workstation` (`creates_record`). Preview first, then exactly that in one pinned anchor. It seats nobody, but the machine may then admit others, ask for machine invites and be eligible for a namespace actant seat. Refused for a headless, unknown or missing kind, anything retired, an agent's or a service's address, a machine still registered under an address (run `rename_directory_people` first), and any contested record. No request kind, rule or agent reaches it | yes |
 | `directory_edit_agent` | the commission text of an already-commissioned agent (`role`, `purpose`, `scope`, `capabilities`, agent_identity 1.2.0), checked by the record's closed lists: preview first, then write exactly that in one pinned anchor. An agent can never edit itself or another agent; `commissioned_by`, the address, `reports_to` and the status are closed | yes |
 | `migrate_directory` | the A6 migration: every 1.x actant record into the identity model, beside it. Reads ch1 (`ch1`, else the deployment's `custodian_principal_book` / `custodian_principal_channel`) and refuses without one, when it is the wrong book, or when it can't be read. A binding seat's address is never a person of its own (`bound_skip`). Runbook below | yes, with a `plan_digest` |
 | `backfill_directory` | everyone already seated into the directory (below) | yes, with a `plan_digest` |

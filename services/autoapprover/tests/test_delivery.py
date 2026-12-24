@@ -49,6 +49,28 @@ class _Granter:
     def configured_by_service(self, book_uuid):
         return book_uuid in self.created
 
+    def _channel_for(self, ref):
+        return self.created[ref]
+
+    def home_channels(self):
+        return set()
+
+    def own_request_books(self):
+        return []
+
+    def governs_protected(self, channel, protected):
+        return None
+
+    def index_page(self, channel, book_uuid):
+        return None
+
+    def founding_namespace(self, channel):
+        return None
+
+
+class _RequestBook:
+    book_uuid, channel_id = "bk-req", 4
+
 
 class _Deliverer:
     def __init__(self, ok):
@@ -62,7 +84,7 @@ class _Deliverer:
 
 def _exec(deliverer=None):
     return Executor(bind_requester=BOUND_TO_REQUESTER, submitter=_Submitter(), granter=_Granter(), state=InMemoryStateBook(),
-                    configurator_addr=CUSTODIAN, deliverer=deliverer),
+                    configurator_addr=CUSTODIAN, deliverer=deliverer, request_book=_RequestBook()),
 
 
 def test_create_book_delivered_when_principal_verified():
@@ -104,7 +126,7 @@ def test_grant_existing_delivered():
     cid, bk = granter.create_book(CUSTODIAN)             # a book THIS custodian configured
     state = InMemoryStateBook()
     ex = Executor(bind_requester=BOUND_TO_REQUESTER, submitter=_Submitter(), granter=granter, state=state,
-                  configurator_addr=CUSTODIAN, deliverer=d)
+                  configurator_addr=CUSTODIAN, deliverer=d, request_book=_RequestBook())
     r = ex.execute(build_request("grant_read", bk, ALICE, created_at=CA), at=CA)
     assert r.status is ExecStatus.DELIVERED and state.seal_tasks == []
 
@@ -121,7 +143,7 @@ def test_delivery_error_falls_back_to_seal():
     assert r.status is ExecStatus.IN_PROGRESS and len(state.seal_tasks) == 1   # never blocks the grant
 
 
-def _reseat_executor(monkeypatch, events, *, dep=True, held=False, close=None, granter_channel=None, chain_channel=77):
+def _reseat_executor(monkeypatch, events, *, dep=True, held=False, close=None, granter_channel=77, chain_channel=77):
     """A grant_existing executor whose seat-term seams record their order against the grant."""
     import json
     from autoapprover import execute as X
@@ -156,7 +178,7 @@ def _reseat_executor(monkeypatch, events, *, dep=True, held=False, close=None, g
     cid, bk = granter.create_book(CUSTODIAN)
     ex = Executor(bind_requester=BOUND_TO_REQUESTER, submitter=_Submitter(), granter=granter,
                   state=InMemoryStateBook(), configurator_addr=CUSTODIAN, deliverer=_Deliverer(ok=True),
-                  toolbox_ctx=ctx, placement_env=env)
+                  toolbox_ctx=ctx, placement_env=env, request_book=_RequestBook())
     return ex, bk
 
 
@@ -203,15 +225,15 @@ def test_no_close_answer_leaves_term_close_none(monkeypatch):
     assert ex.execute(build_request("grant_write", bk, ALICE, created_at=CA), at=CA).term_close is None
 
 
-def test_the_granters_channel_is_used_and_the_chain_binding_is_only_a_fallback(monkeypatch):
+def test_the_granters_channel_is_used_and_without_one_nothing_is_granted(monkeypatch):
     events: list = []
     ex, bk = _reseat_executor(monkeypatch, events, granter_channel=88, chain_channel=None)   # no chain binding
     ex.execute(build_request("grant_write", bk, ALICE, created_at=CA), at=CA)
     assert events[0] == ("held?", ALICE, 88) and events[-1][:3] == ("close", ALICE, 88)
     events.clear()
     ex, bk = _reseat_executor(monkeypatch, events, granter_channel=None, chain_channel=77)   # granter cannot say
-    ex.execute(build_request("grant_write", bk, ALICE, created_at=CA), at=CA)
-    assert events[0] == ("held?", ALICE, 77)
+    r = ex.execute(build_request("grant_write", bk, ALICE, created_at=CA), at=CA)
+    assert r.status is ExecStatus.ROUTE and events == []     # its book cannot be told from the custodian's own
     events.clear()
     ex, bk = _reseat_executor(monkeypatch, events, granter_channel=88, chain_channel=77)     # both: the granter's
     ex.execute(build_request("grant_write", bk, ALICE, created_at=CA), at=CA)

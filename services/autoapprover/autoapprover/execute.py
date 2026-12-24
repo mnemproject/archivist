@@ -69,6 +69,7 @@ structurally back in the loop — is encoded here:
 """
 from __future__ import annotations
 
+import copy
 import logging
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -269,9 +270,16 @@ class BookGranter(Protocol):
     `configured_by_service(book_uuid)` routes grant_read/grant_write: True iff THIS custodian is that
     book's configurator (which it is for every book it created; the pallet enforces it on-chain too, so
     we check first to route a grant that targets another custodian's book cleanly). `create_book` /
-    `mint_book_key` / `grant_on_book` / `register_key_custody` mirror the stack.
+    `mint_book_key` / `grant_on_book` / `register_key_custody` mirror the stack. `_channel_for`,
+    `home_channels`, `governs_protected` and `founding_namespace` are
+    what a grant is checked against first (`Executor._never_granted`); a granter without them grants nothing existing.
     """
     def configured_by_service(self, book_uuid: str) -> bool: ...
+    def _channel_for(self, ref: Any) -> int: ...
+    def home_channels(self) -> set: ...                             # the custodian's own principal channels
+    def own_request_books(self) -> list: ...                        # operators' own request books: [{uuid, channel}]
+    def governs_protected(self, channel: int, protected: Any) -> Optional[int]: ...   # a namespace above one of them
+    def founding_namespace(self, channel: int) -> Optional[str]: ...                  # /system, /directory, by name
     def create_book(self, configurator: str) -> tuple: ...          # -> (channel_id, book_uuid)
     def mint_book_key(self, book_uuid: str) -> Any: ...
     def grant_on_book(self, content_channel_id: Any, addr: str, *, tier: str) -> Any: ...
@@ -320,6 +328,22 @@ class CapabilityDeliverer(Protocol):
     def try_deliver(self, book_uuid: str, requester_address: str, token: str, exp: int) -> bool: ...
 
 
+def learn_key(stack: Any, uuid: Any, keyring_path: Any) -> None:
+    """Take ONE book's key from the keyring file when this process does not hold it: the keyring is loaded once, at
+    start, and another hand (the toolbox) saves the keys of books made later. Says nothing on a miss: whatever opens the
+    book next fails with its own reason. A key already held is never replaced."""
+    ring = getattr(stack, "keyring", None)
+    if ring is None or not uuid or not keyring_path or ring.has(uuid):
+        return
+    try:
+        from content.keyring import KeyRing  # noqa: PLC0415
+        fresh = KeyRing.load(keyring_path)
+        if fresh.has(uuid):
+            ring.set(uuid, fresh.key_for(uuid))
+    except Exception:  # noqa: BLE001
+        return
+
+
 class Executor:
     """Runs the AUTO branch for one request against the custodian's local signing key.
 
@@ -347,8 +371,10 @@ class Executor:
                  balance_of: Optional[Callable[[str], int]] = None,
                  clock: Optional[Callable[[], Any]] = None,
                  top_up_ledger: Any = None, top_up_floor: Optional[int] = None,
-                 request_book: Any = None, machine_invite_minter: Optional[Callable[..., dict]] = None,
-                 seat_channel: Optional[int] = None) -> None:
+                 request_book: Any = None, directory_env: Optional[Mapping[str, str]] = None,
+                 machine_invite_minter: Optional[Callable[..., dict]] = None,
+                 seat_channel: Optional[int] = None,
+                 deliver_response: Optional[Callable[[dict], bool]] = None) -> None:
         self._submitter = submitter
         self._granter = granter
         self._state = state
@@ -377,6 +403,8 @@ class Executor:
         # runs (`placement_deployment`), never at construction, so a malformed value routes placements and never
         # stops the loop starting. Unset → the directory is not consulted for placement (as before A3).
         self._placement_env = placement_env
+        # names the directory for `_never_granted` ONLY, where the rest of `placement_env` is not wanted (arann's Approve)
+        self._directory_env = directory_env if directory_env is not None else placement_env
         # `deliver_message` (organization plan D3): the post office drain (`postoffice.drain.MailDrain`), whose
         # `release_held(..., auto=True)` runs every check of the narrow rule before it writes; and the post
         # office's own address — the only requester whose deliver_message this loop acts on. Unwired → route.
@@ -402,6 +430,25 @@ class Executor:
         # the custodian's ch1 (AUTOAPPROVER_SEAT_REGISTRY), printed in every seal_task's note as the real
         # `--seat-channel`, so the human sealing by hand never types a channel number. None → the CLI's default.
         self._seat_channel = seat_channel
+        # `deliver_response(answered_request) -> bool`: a reply sealed into the requester's own book. Unwired: a key
+        # request is answered all the same, and the requester is not told where the namespace is.
+        self._deliver_response = deliver_response
+        self._shared_book = request_book
+        self._own_book: Optional[str] = None        # set by `for_book`: the ask's book, when it is not the shared one
+
+    def for_book(self, request_book: Any, *, bind_requester: Callable[[dict], str]) -> "Executor":
+        """This executor for asks filed in ANOTHER request book: who filed them is proven from THAT book's commits, and a
+        tool that settles its own leaf settles it there. Everything that limits or records what the custodian does (the
+        payment ledger, the floor, the keyring, the chain hand) is the SAME object, so a second book is not a second
+        allowance. No restore lane: a restore is filed, answered and settled in the shared book only."""
+        uuid = getattr(request_book, "book_uuid", None)
+        if not uuid or bind_requester is None:
+            raise ValueError("an executor for a request book needs the book's uuid and its own requester check")
+        other = copy.copy(self)
+        other._request_book, other._bind_requester, other._restorer = request_book, bind_requester, None
+        other._own_book = str(uuid)
+        other._shared_book = self._shared_book        # its own asks may still name the shared book as a target
+        return other
 
     def execute(self, request: dict, *, at: str, top_up: Optional[dict] = None) -> ExecResult:
         kind = request.get("kind")
@@ -435,6 +482,9 @@ class Executor:
         if kind in MACHINE_INVITE_KINDS:
             return self._machine_invite(request, at=at)
         if kind == "restore":
+            if self._own_book is not None:
+                return ExecResult(ExecStatus.ROUTE, "a restore is answered from the shared request book, where the "
+                                                    "restore lane files it, never from an operator's own book — route")
             if self._restorer is None:
                 return ExecResult(ExecStatus.ROUTE, "restore lane not wired (no intake configured) — route")
             return self._restorer.execute(request, at=at)
@@ -537,8 +587,8 @@ class Executor:
           * the requester binding proved who filed the leaf (`_unbound`, already run);
           * the toolbox's own `update_whoami` fulfilment, with `self_publish=True`, re-reads the LIVE leaf, finds the
             filer in the directory — the person's root, or an active address of one of their active machines (M1);
-            never an agent, a retired machine or another person — reads the sealed proposal from the person's own
-            principal book, checks it hashes to the leaf's digest, and checks THOSE bytes change only
+            never an agent, a retired machine or another person — reads the sealed proposal from the root's principal
+            book, or from the machine address's own when that machine is a workstation, checks it hashes to the leaf's digest, and checks THOSE bytes change only
             `PROFILE_FIELDS`. A name, email, `email_confirmed`, `status` or `projects` declines the whole proposal.
 
         Applied: the tool settled the leaf itself (`in_progress` then `done`, the custodian path's record) → SETTLED.
@@ -563,7 +613,9 @@ class Executor:
                 "request": request, "request_book": getattr(self._request_book, "book_uuid", None),
                 "request_channel": getattr(self._request_book, "channel_id", None), "directory": directory,
                 "deployment": deployment, "committed_at": at, "self_publish": True,
-                "live_book": self._request_book})
+                "live_book": self._request_book,
+                # a machine seated since this process started: its own book's key is only in the keyring file
+                "learn_key": lambda uuid: learn_key(stack, uuid, self._keyring_path)})
         except Exception as exc:  # noqa: BLE001 — a fault applies nothing the custodian has not seen
             return ExecResult(ExecStatus.ROUTE, f"the self-publish check could not run ({type(exc).__name__}) — the "
                                                 f"custodian decides")
@@ -603,8 +655,12 @@ class Executor:
         from custodian_toolbox import dispatch
         call = {"request": request, "request_book": getattr(self._request_book, "book_uuid", None),
                 "request_channel": getattr(self._request_book, "channel_id", None),
-                "deployment": {**deployment, "directory_databook": directory}, "committed_at": at,
-                "live_book": self._request_book}
+                "deployment": {**deployment, "directory_databook": directory,
+                               # every request book is counted: the shared one, and the list in ch1
+                               "custodian_principal_channel": self._seat_channel,
+                               "custodian_request_book": getattr(self._shared_book, "book_uuid", None),
+                               "custodian_request_channel": getattr(self._shared_book, "channel_id", None)},
+                "committed_at": at, "live_book": self._request_book}
         if kind in ("invite_machine", "invite_actant"):
             call["mint_link"] = self._machine_invite_minter
         try:
@@ -661,9 +717,11 @@ class Executor:
             return ExecResult(ExecStatus.ROUTE, f"the key request could not be checked ({type(exc).__name__}) — "
                                                 f"the custodian decides")
         status = (out or {}).get("status")
-        books = [{"book_uuid": b.get("book_uuid"), "outcome": b.get("outcome")}
+        books = [{"book_uuid": b.get("book_uuid"), "outcome": b.get("outcome"),
+                  **({k: b[k] for k in ("code", "reason") if b.get(k)} if b.get("outcome") == "refused" else {})}
                  for b in (out or {}).get("books", [])]
         if status == "delivered":
+            self._tell_where(request, out)
             return ExecResult(ExecStatus.DELIVERED, f"key request answered: {out.get('reason')}",
                               result={"request_keys": {"outcome": "delivered", "books": books}})
         if status == "refused" and (out or {}).get("final") is True:
@@ -674,6 +732,24 @@ class Executor:
                                  "reason": (out or {}).get("reason"), "books": books}}
         return ExecResult(ExecStatus.ROUTE, f"key not delivered: {(out or {}).get('reason')} — the custodian "
                                             f"decides", result=note)
+
+    def _tell_where(self, request: dict, out: dict) -> None:
+        """Tell the requester, in their own book and nowhere else, which namespace the key they got is of. The path never
+        goes on the request: everybody seated on the request book can read that. Best effort: the key is theirs already."""
+        from datetime import datetime, timezone  # noqa: PLC0415
+
+        from custodian_toolbox.tools.seat_keys import namespace_reply  # noqa: PLC0415
+        from physical.requests import respond_to_request  # noqa: PLC0415
+        text = namespace_reply(out)
+        if text is None or self._deliver_response is None:
+            return
+        try:
+            at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if not self._deliver_response(respond_to_request(request, text, at=at, status="closed")):
+                _log.warning("key request %s: the reply naming the namespace could not be delivered", request.get("uuid"))
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("key request %s: the reply naming the namespace failed (%s)", request.get("uuid"),
+                         type(exc).__name__)
 
     def _grant_balance(self, request: dict) -> ExecResult:
         target = request.get("target")
@@ -930,7 +1006,7 @@ class Executor:
             return ExecResult(ExecStatus.DELIVERED, result["reason"], book_uuid=book_uuid, result=window)
         # in_progress: on-chain grant done, key seal deferred — queue the human seal exactly like the old
         # _queue_seal did (identical build_seal_task shape), from the tool's `seal` descriptor.
-        task = build_seal_task(request, book_uuid=book_uuid, tier="writer", grant_block=None,
+        task = build_seal_task(request, request_book=self._own_book, book_uuid=book_uuid, tier="writer", grant_block=None,
                                key_custody_ref=result.get("custody_ref"), at=at,
                                seat_channel=self._seat_channel)
         self._state.append_seal_task(task)
@@ -949,11 +1025,14 @@ class Executor:
             return ExecResult(ExecStatus.ROUTE,
                               f"book {book_uuid} was not configured by this custodian (different "
                               f"configurator) — cannot grant; routing to intelligence")
+        never, channel = self._never_granted(book_uuid, writer=tier == "writer")
+        if never:
+            return ExecResult(ExecStatus.ROUTE, never)
         refusal = self._seat_supervision(requester, book_uuid, tier)
         if refusal:
             return ExecResult(ExecStatus.ROUTE, f"{refusal} — the custodian decides by hand")
         reseat = self._reseat_before(requester, book_uuid)
-        grant = self._granter.grant_on_book(self._resolve_channel(book_uuid), requester, tier=tier)
+        grant = self._granter.grant_on_book(channel, requester, tier=tier)   # the channel just checked, not a lookup
         block = getattr(grant, "block_hash", None) if grant is not None else None
         term_close = self._reseat_after(reseat, requester)
         custody_ref = self._granter.register_key_custody(book_uuid, at=at)
@@ -961,6 +1040,58 @@ class Executor:
                                       grant_block=block, custody_ref=custody_ref, at=at,
                                       what=f"{tier} grant on {book_uuid}")
         return replace(res, term_close=term_close) if term_close is not None else res
+
+    def _never_granted(self, book_uuid: Any, *, writer: bool = False) -> "tuple[Optional[str], Optional[int]]":
+        """`(why, None)` when no standing rule ever hands this book out, else `(None, channel)` with the ONE channel
+        that was checked: the caller seats on exactly that, so a second lookup cannot give another answer. Never
+        handed out: the shared request book (its key opens every operator's requests), each operator's own, and the custodian's own principal book
+        (the escrow home, whose key opens every escrowed key), any namespace above one of them or above the
+        directory book, `/system` and `/directory` by name (a writer there governs their seats), a namespace's own book
+        that ever held an index page (it can name what is in sealed namespaces below), nor a `writer`
+        seat on the directory book itself. The console's `grant_book` refuses the same.
+        FAILS CLOSED: no request book wired, or a channel or home that cannot be read, sends the ask to a person."""
+        rb = self._shared_book
+        if rb is None:
+            return "no request book is configured here, so a grant of it could not be told apart — route", None
+        wall = "its key opens every operator's requests, so no rule grants it — route"
+        if book_uuid == getattr(rb, "book_uuid", None):
+            return f"{book_uuid} is the request book: {wall}", None
+        try:
+            directory = ((seat_deployment(self._directory_env) or {}).get("directory_databook") or {}).get("channel")
+        except ValueError as exc:
+            return f"{exc}; the grant cannot consult its directory", None
+        try:
+            channel = int(self._granter._channel_for(book_uuid))
+            homes = self._granter.home_channels()
+            own = self._granter.own_request_books()          # the WHOLE list: this executor's own book is one of many
+            below = self._granter.governs_protected(
+                channel, {*homes, getattr(rb, "channel_id", None), directory, *(b["channel"] for b in own)})
+            founding = self._granter.founding_namespace(channel) if below is None else None
+            page = self._granter.index_page(channel, book_uuid)
+        except Exception as exc:  # noqa: BLE001 — duck-typed ledger and chain reads
+            return (f"could not check {book_uuid} against the custodian's own principal book ({type(exc).__name__}) "
+                    f"— route"), None
+        if str(channel) == str(getattr(rb, "channel_id", None)):
+            return f"{book_uuid} is on the request book's channel: {wall}", None
+        if any(book_uuid == b["uuid"] or channel == b["channel"] for b in own):
+            return (f"{book_uuid} is an operator's own request book: its key opens their correspondence with the "
+                    f"custodian, so no rule grants it — route"), None
+        if writer and directory and channel == int(directory):
+            return (f"{book_uuid} is the people directory: a writer there changes who is an agent and which addresses "
+                    f"are revoked, so no rule grants it — route"), None
+        if founding:
+            return (f"{book_uuid} is the founding namespace {founding}, which holds the custodian's books or people's: "
+                    f"a seat there governs who sits on them, so no rule grants it — route"), None
+        if below is not None:
+            return (f"{book_uuid} is a namespace above the custodian's own books (channel {below}): a seat there "
+                    f"governs who sits on them, so no rule grants it — route"), None
+        if page:
+            return (f"{book_uuid} is a namespace's own book, and {page}: a person decides on its key, and gives it with an "
+                    f"invite or connect_book — route"), None
+        if channel in homes:
+            return (f"{book_uuid} is the custodian's own principal book: its key opens every escrowed key, so no rule "
+                    f"grants it — route"), None
+        return None, channel
 
     def _reseat_before(self, requester: Any, book_uuid: Any) -> Optional[tuple]:
         """`(deployment, channel, held_before)` read BEFORE a hand grant, or None when no seat term can exist (no
@@ -1044,22 +1175,7 @@ class Executor:
         (`setup_directory`, by the toolbox, saved to the same keyring file). On a miss, take THAT ONE book's key from
         the keyring file, so a directory made after boot does not route every grant until a restart (B1d review 2).
         The key stays in memory, as every other key the processor holds; nothing is logged."""
-        ring = getattr(stack, "keyring", None)
-        uuid = ((dep or {}).get("directory_databook") or {}).get("uuid")
-        if ring is None or not uuid or not self._keyring_path or ring.has(uuid):
-            return
-        try:
-            from content.keyring import KeyRing  # noqa: PLC0415
-            fresh = KeyRing.load(self._keyring_path)
-            if fresh.has(uuid):
-                ring.set(uuid, fresh.key_for(uuid))
-        except Exception:  # noqa: BLE001 — the directory open that follows routes with its own reason
-            return
-
-    def _resolve_channel(self, book_uuid: str) -> Any:
-        # The stack resolves book_uuid -> channel internally in the live impl; the duck-typed granter
-        # accepts the uuid for existing-book grants (the live BookGranter maps it). Kept as a seam.
-        return book_uuid
+        learn_key(stack, ((dep or {}).get("directory_databook") or {}).get("uuid"), self._keyring_path)
 
     # ---- stream_capability: the self-serve media-server push capability -----------------------------
 
@@ -1123,7 +1239,7 @@ class Executor:
         # Defer: queue a seal_task (a human seals the already-minted-and-scoped token to the requester) and
         # leave the request in_progress — mirroring the book-grant defer path. The seal_task carries no
         # token bytes (build_seal_task never does); the human re-mints/seals out of band.
-        task = build_seal_task(request, book_uuid=book_uuid, tier="stream_capability",
+        task = build_seal_task(request, request_book=self._own_book, book_uuid=book_uuid, tier="stream_capability",
                                grant_block=None, key_custody_ref=None, at=at,
                                seat_channel=self._seat_channel)
         self._state.append_seal_task(task)
@@ -1188,7 +1304,7 @@ class Executor:
                     custody_ref: Optional[str], at: str, reason: str) -> ExecResult:
         # THE SEAL IS NEVER AUTOMATED. File a seal_task for a human to complete via
         # ops/seal-content-key.py; the request stays in_progress (not done) until they do.
-        task = build_seal_task(request, book_uuid=book_uuid, tier=tier, grant_block=grant_block,
+        task = build_seal_task(request, request_book=self._own_book, book_uuid=book_uuid, tier=tier, grant_block=grant_block,
                                key_custody_ref=custody_ref, at=at,
                                seat_channel=self._seat_channel)
         self._state.append_seal_task(task)

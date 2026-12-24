@@ -68,9 +68,11 @@ def _raw(ctx: Any) -> Any:
 def _people(ctx: Any, directory: dict, deployment: dict, *, signer: Any = None):
     from content import directory_identity as di  # noqa: PLC0415
 
-    from .onboarding import _open_loaded  # noqa: PLC0415
+    from .onboarding import _open_loaded, _open_settled  # noqa: PLC0415
 
-    db = _open_loaded(_raw(ctx), str(directory["uuid"]), int(directory["channel"]))
+    at = (_raw(ctx), str(directory["uuid"]), int(directory["channel"]))
+    # with a signer it may write: opened settled, and settled AGAIN (`_settled_root`) right before the first write
+    db = _open_settled(*at)[0] if signer is not None else _open_loaded(*at)
     return db, di.IdentityDirectory(di.databook_transport(db, signer=signer), key=db.key,
                                     genesis=deployment["genesis"], deployment=deployment["deployment_name"])
 
@@ -151,8 +153,48 @@ def directory_overview(ctx: Any, *, deployment: dict, ch1: dict, directory: Opti
                 "reason": f"could not read the directory ({type(exc).__name__})"}
 
 
-def _principal_reads(ctx: Any, pb: dict, doc: dict) -> dict:
-    """What one address's principal book holds: the whoami, whether the identity copy matches, a proposal."""
+def _refusal(people: Any, handle: str, current: Optional[str], raw: bytes, proposal: Optional[dict]) -> Optional[str]:
+    """Why `update_whoami` would refuse this DOCUMENT whoever approves it, by the checks it makes itself, or None."""
+    from .governance import MAX_PROPOSAL_BYTES, _same_email  # noqa: PLC0415
+
+    if len(raw) > MAX_PROPOSAL_BYTES:
+        return "too_large"
+    if proposal is None:
+        return None                                                            # shown as "malformed" already
+    if current and proposal["based_on"] != current:
+        return "stale"
+    changes = dict(proposal["changes"])
+    if "email" in changes and not _same_email(changes["email"], (people.identity(handle) or {}).get("email")):
+        changes["email_confirmed"] = False
+    try:
+        people.check_update(handle, actor="custodian", now=_now(), **changes)
+    except Exception:  # noqa: BLE001 — as `update_whoami`: whatever it raises, the change is refused
+        return "invalid"
+    return None
+
+
+def _sendable(proposal: Optional[dict]) -> Optional[dict]:
+    """The proposal, or None when it cannot travel as JSON (a lone surrogate, NaN): one bad leaf in a person's own book
+    must not take their whole page down."""
+    try:
+        json.dumps(proposal, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError):
+        return None
+    return proposal
+
+
+def _principal_reads(ctx: Any, pb: dict, doc: dict, people: Any, current: Optional[str]) -> dict:
+    """What one address's principal book holds: the whoami, whether the identity copy matches, a proposal.
+
+    `proposal_sha256` is the digest an `update_whoami` request names (`params.proposal_sha256`), so the console can
+    show WHICH proposal a request is about: a person can have one in the book of each of their machines. It is there
+    for a malformed proposal too. `proposal_unread: true` = whether there is one could not be read, which is never "none".
+    `proposal_refused` = why `update_whoami` would refuse the document whoever approves it (`_refusal`): `too_large`,
+    `stale` (made against an identity other than `current`, the person's identity kuri) or `invalid` (the identity it
+    would write fails validation). Three more refusals are NOT told here, because they are not about the document: a
+    `"malformed"` proposal, a person who is not active (`identity.status`), and who FILED the request
+    (`governance._whoami_filer`: an address that is not theirs, not active or an agent's, or one whose request does
+    not reach this book). The console, which knows the request, tells those."""
     from content import directory_identity as di  # noqa: PLC0415
 
     from .onboarding import _open_loaded  # noqa: PLC0415
@@ -187,10 +229,17 @@ def _principal_reads(ctx: Any, pb: dict, doc: dict) -> dict:
         out["whoami"] = None if w is None else "malformed"
     copy = _leaf(di.PRINCIPAL_IDENTITY_PATH)
     out["identity_copy"] = "missing" if copy is None else ("matches" if _json(copy) == doc else "stale")
-    prop = _leaf(di.PROPOSAL_PATH)
-    if prop:
-        parsed = di.read_proposal(prop, handle=doc["handle"])
+    try:
+        prop = book.retrieve(di.PROPOSAL_PATH) if book.has_path(di.PROPOSAL_PATH) else None
+    except Exception:  # noqa: BLE001 — not the same as no proposal: the custodian is told it could not be read
+        prop, out["proposal_unread"] = None, True
+    if prop is not None:
+        out["proposal_sha256"] = di.proposal_digest(prop)
+        parsed = _sendable(di.read_proposal(prop, handle=doc["handle"]))
         out["proposal"] = {"changes": parsed["changes"], "based_on": parsed["based_on"]} if parsed else "malformed"
+        refused = _refusal(people, doc["handle"], current, prop, parsed)
+        if refused:
+            out["proposal_refused"] = refused
     return out
 
 
@@ -210,7 +259,7 @@ def directory_person_full(ctx: Any, *, directory: dict, deployment: dict, handle
     for row in doc.get("addresses") or []:
         entry = {k: row.get(k) for k in ("address", "status", "device", "via", "added_at", "changed_at")}
         if row.get("principal_book"):
-            entry.update(_principal_reads(ctx, row["principal_book"], doc))
+            entry.update(_principal_reads(ctx, row["principal_book"], doc, people, (actant.get("identity") or {}).get("kuri")))
         seats.append(entry)
     return {"tool": "directory_person_full", "status": "done", "identity": doc, "seats": seats,
             "processing_environments": actant.get("processing_environments") or [],
@@ -224,7 +273,7 @@ def edit_person(ctx: Any, *, directory: dict, deployment: dict, handle: str, cha
     """Preview (no digest) or apply (with the digest of that preview) a custodian's change to one person."""
     from content import directory_identity as di  # noqa: PLC0415
 
-    from .onboarding import _anchored_root, _pinned_anchor  # noqa: PLC0415
+    from .onboarding import _pinned_anchor, _settled_root  # noqa: PLC0415
 
     allowed = set(di.PROFILE_FIELDS)
     if not isinstance(changes, dict) or not changes:
@@ -266,7 +315,7 @@ def edit_person(ctx: Any, *, directory: dict, deployment: dict, handle: str, cha
         return {"status": "refused", "reason": "this person changed since the preview; preview it again"}
     stamp = now or _now()
     actor = getattr(signer, "ss58_address", None) or "custodian"
-    root = _anchored_root(db)
+    root = _settled_root(db)
     try:
         people.update(handle, actor=actor, now=stamp, **{k: (None if v == "" else v) for k, v in changes.items()})
     except (di.InvalidRecord, ValueError) as exc:
@@ -296,11 +345,11 @@ def _open_person(ctx: Any, directory: dict, deployment: dict, handle: str, *, si
 def _write_act(ctx: Any, db: Any, people: Any, handle: str, changes: dict, *, signer: Any, now: Optional[str]) -> dict:
     """Write `changes` to the person as the custodian (`updated_by`), anchor pinned to the root read at load,
     and refresh every copy of their identity. Returns `{updated_by, updated_at, copies}`."""
-    from .onboarding import _anchored_root, _pinned_anchor  # noqa: PLC0415
+    from .onboarding import _pinned_anchor, _settled_root  # noqa: PLC0415
 
     stamp = now or _now()
     actor = getattr(signer, "ss58_address", None) or "custodian"
-    root = _anchored_root(db)
+    root = _settled_root(db)
     people.update(handle, actor=actor, now=stamp, **changes)
     _pinned_anchor(db, root, signer=signer, now=stamp)
     copies = list(refresh_copies(_raw(ctx), people, handle, signer=signer, now=stamp).values())
@@ -459,7 +508,7 @@ def label_address(ctx: Any, *, directory: dict, deployment: dict, handle: str, a
                   preview_digest: Optional[str] = None, now: Optional[str] = None) -> dict:
     """Preview (no digest) or apply the LABEL of one of a person's addresses (what it is for: `laptop`,
     `releaser`; "" removes it). Applying refreshes every copy of the person's identity."""
-    from .onboarding import _anchored_root, _pinned_anchor  # noqa: PLC0415
+    from .onboarding import _pinned_anchor, _settled_root  # noqa: PLC0415
 
     if not isinstance(label, str):
         return {"status": "refused", "reason": "the label is text"}
@@ -487,7 +536,7 @@ def label_address(ctx: Any, *, directory: dict, deployment: dict, handle: str, a
     if preview_digest != digest:
         return {"status": "refused", "reason": "this address changed since the preview; preview it again"}
     stamp = now or _now()
-    root = _anchored_root(db)
+    root = _settled_root(db)
     actor = getattr(signer, "ss58_address", None) or "custodian"
     if people.set_address_fields(handle, address, actor=actor, now=stamp, device=clean) is None:
         return {"status": "done", "handle": handle, "copies": [], "unchanged": True}
@@ -505,7 +554,7 @@ def merge_people(ctx: Any, *, directory: dict, deployment: dict, source: str, ta
     stay where they are; only who they belong to in the directory changes."""
     from content import directory_identity as di  # noqa: PLC0415
 
-    from .onboarding import _anchored_root, _pinned_anchor  # noqa: PLC0415
+    from .onboarding import _pinned_anchor, _settled_root  # noqa: PLC0415
 
     labels = {str(k): (" ".join(str(v).split()) if v is not None else None) for k, v in (labels or {}).items()}
     from content.nickname import NicknameError, check_nickname, check_unique_among  # noqa: PLC0415
@@ -555,7 +604,7 @@ def merge_people(ctx: Any, *, directory: dict, deployment: dict, source: str, ta
     if preview_digest != digest:
         return {"status": "refused", "reason": "one of these people changed since the preview; preview it again"}
     stamp = now or _now()
-    root = _anchored_root(db)
+    root = _settled_root(db)
     actor = getattr(signer, "ss58_address", None) or "custodian"
     try:
         out = people.merge(source, target, actor=actor, now=stamp, labels=labels)
@@ -633,7 +682,7 @@ def add_person(ctx: Any, *, directory: dict, deployment: dict, first_name: Optio
     recorded (departments are gone, §0); the namespaces a person gets are their invite's grants."""
     from content import directory_identity as di  # noqa: PLC0415
 
-    from .onboarding import _anchored_root, _pinned_anchor  # noqa: PLC0415
+    from .onboarding import _pinned_anchor, _settled_root  # noqa: PLC0415
 
     kind = "directory_add_person"
     names = {k: (" ".join(v.split()) if isinstance(v, str) else v)
@@ -700,7 +749,7 @@ def add_person(ctx: Any, *, directory: dict, deployment: dict, first_name: Optio
     actor = getattr(signer, "ss58_address", None) or "custodian"
     if stored is not None:
         return answer("done", plan)                         # a retry of a person already made: no write
-    root = _anchored_root(db)
+    root = _settled_root(db)
     try:
         made = people.create_person(person_id=pid, actor=actor, now=stamp, email=email, slug=slug, **names)
     except di.SlugInUse as exc:
@@ -748,7 +797,7 @@ def set_slug(ctx: Any, *, directory: dict, deployment: dict, handle: str, slug: 
     `expect_digest` as for `set_name` (over handle, before, after)."""
     from content import directory_identity as di  # noqa: PLC0415
 
-    from .onboarding import _anchored_root, _pinned_anchor  # noqa: PLC0415
+    from .onboarding import _pinned_anchor, _settled_root  # noqa: PLC0415
 
     kind = "directory_set_slug"
     if not di.valid_slug(slug):
@@ -786,7 +835,7 @@ def set_slug(ctx: Any, *, directory: dict, deployment: dict, handle: str, slug: 
         return {**done, "status": "planned"}
     stamp = now or _now()
     actor = getattr(signer, "ss58_address", None) or "custodian"
-    root = _anchored_root(db)
+    root = _settled_root(db)
     try:
         people.set_slug(handle, slug, actor=actor, now=stamp)
     except di.SlugInUse as exc:

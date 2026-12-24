@@ -57,7 +57,7 @@ from typing import Any, Callable, Optional
 from ..registry import tool
 from . import invites as inv
 from .governance import _now_iso, _settle_leaf, read_live_leaf
-from .onboarding import ConcurrentChange, _anchored_root, _open_loaded, anchor_failure
+from .onboarding import ConcurrentChange, _open_settled, _settled_root, anchor_failure
 
 APPROVED_STATUS = "in_progress"
 #: The request kinds that only NARROW a requested invite: one still open in the request book holds the seat
@@ -96,10 +96,9 @@ def _reply_sealer(ctx: Any) -> Callable[..., bool]:
 
 
 def _directory(stack: Any, deployment: dict) -> tuple:
-    """`(directory Databook, its anchored root)`."""
+    """`(directory Databook, the anchored root it was loaded at)`."""
     d_book, d_ch = inv._directory_coords(deployment)
-    db = _open_loaded(stack, d_book, d_ch)
-    return db, _anchored_root(db)
+    return _open_settled(stack, d_book, d_ch)
 
 
 def all_invites(db: Any) -> list:
@@ -120,18 +119,32 @@ def all_invites(db: Any) -> list:
     return out
 
 
-def _requests_today(book: Any, addresses: set, now: str) -> Optional[int]:
-    """How many invite requests the person's addresses filed in the 24 hours up to `now`, read from the request
-    book (every status: a refused ask counts too). None when the book cannot be listed (the cap fails closed)."""
+def _every_request_book(raw: Any, named: list, ch1: Any, custodian: Any = None, *, held: Any = None) -> list:
+    """Every request book of the archive, open: the `named` `(uuid, channel)` pairs and each operator's own, listed in
+    the custodian's ch1 (`ch1` as the deployment names it, else found on the chain). `held`: the first
+    of `named`, when the caller already has it open. A person's asks may lie in several: one per address with its own. Raises on a failed read."""
+    from physical.request_books import own_request_books  # noqa: PLC0415
+
+    from .governance import _live_request_book  # noqa: PLC0415
+    books = {int(c): u for u, c in named if u and c}
+    own = {b["channel"]: b["uuid"] for b in own_request_books(raw, ch1, custodian)}
+    if books.keys() <= own.keys():
+        raise LookupError("the shared request book is not named")       # the ask came from an own book: not all of them
+    books.update(own)
+    first = int(named[0][1]) if held is not None else None
+    return [held if channel == first else _live_request_book(raw, uuid, channel)
+            for channel, uuid in sorted(books.items())]
+
+
+def _requests_today(books: Any, addresses: set, now: str) -> Optional[int]:
+    """How many invite requests the person's addresses filed in the 24 hours up to `now`, over every request book
+    (every status: a refused ask counts too). None when one cannot be listed (the cap fails closed)."""
     from datetime import datetime, timedelta  # noqa: PLC0415
 
     from content import machine_invite as mi  # noqa: PLC0415
-    lister = getattr(book, "list_requests", None)
-    if not callable(lister):
-        return None
     try:
         since = (datetime.fromisoformat(now.replace("Z", "+00:00")) - timedelta(days=1)).strftime("%Y-%m-%d")
-        rows = list(lister(since=since))
+        rows = [r for book in books for r in book.list_requests(since=since)]
     except Exception:  # noqa: BLE001
         return None
     return sum(1 for r in rows if isinstance(r, dict) and r.get("kind") in mi.REQUEST_KINDS
@@ -200,10 +213,16 @@ def _fulfil_invite_ask(ctx: Any, kind: str, *, request: dict, request_book: str,
     mb = raw.mnembook
 
     # 1 · who asks: an active, interactive address of an active person
+    # ONE settled read of the directory answers for the asker, their machine and the caps, and the invite is saved on it: a
+    # revocation that lands meanwhile stops the invite
     try:
-        people = inv._open_people(raw, deployment)
+        db, root = _directory(raw, deployment)
+        people = inv._open_people(raw, deployment, db=db)
         who = people.resolve(asker)
-        records = read_directory(raw, deployment, [asker])
+        records = read_directory(raw, deployment, [asker], db=db)
+    except ConcurrentChange:
+        return routed("the directory kept changing while the asker was being checked; nothing was written; try again",
+                      **base)
     except Exception as exc:  # noqa: BLE001 — cannot check → refuse
         return routed(f"the directory could not be read to check the asker ({type(exc).__name__}); nothing was "
                       f"written", **base)
@@ -243,12 +262,19 @@ def _fulfil_invite_ask(ctx: Any, kind: str, *, request: dict, request_book: str,
     # 4 · the caps, at the request
     mine = set(_active_addresses(identity)) | {asker}
     try:
-        db, root = _directory(raw, deployment)
         invites = all_invites(db)
     except Exception as exc:  # noqa: BLE001
         return routed(f"the invites could not be read to check the caps ({type(exc).__name__}); nothing was "
                       f"written", **base)
-    today = _requests_today(book, mine, now)
+    try:
+        books = _every_request_book(raw, [(request_book, request_channel), (deployment.get("custodian_request_book"),
+                                    deployment.get("custodian_request_channel"))],
+                                    deployment.get("custodian_principal_channel"),
+                                    getattr(ctx.signer, "ss58_address", None), held=book)
+    except Exception as exc:  # noqa: BLE001
+        return routed(f"the request books could not be opened to count today's invite requests ({type(exc).__name__}); "
+                      f"nothing was written", **base)
+    today = _requests_today(books, mine, now)
     if today is None:
         return routed("the request book could not be listed to count today's invite requests, so the cap cannot be "
                       "checked; nothing was written", **base)
@@ -268,6 +294,16 @@ def _fulfil_invite_ask(ctx: Any, kind: str, *, request: dict, request_book: str,
     others = [a for a in _active_addresses(identity) if not same_address(a, asker)]
     cool = mi.cool_off_until(now, other_active_address=bool(others), caps=caps)
     expires_at = mi.expiry_after_cool_off(now, expires_at, cool, caps)
+    # the checks above read other books and the chain: a directory that moved meanwhile stops the ask HERE, while it is
+    # still open and no link exists (after this, the pinned save refuses)
+    try:
+        if _settled_root(db) != root:
+            raise ConcurrentChange("the directory changed")
+    except ConcurrentChange:
+        return routed("the directory changed while the ask was being checked; nothing was written; try again", **base)
+    except Exception as exc:  # noqa: BLE001 — cannot check → refuse
+        return routed(f"the directory could not be read again before the approval ({type(exc).__name__}); nothing was "
+                      f"written", **base)
     try:
         book.update_request_status(uuid, APPROVED_STATUS, created_at=created_at, signer=ctx.signer,
                                    committed_at=now, result={"phase": "minting"}, expect_status=live.get("status"))
@@ -602,16 +638,15 @@ def seat_hold_refusal(stack: Any, invite: Optional[dict], now: str) -> Optional[
 
 
 def pending_cancel_refusal(stack: Any, invite: Optional[dict], *, request_book: Any, request_channel: Any,
-                           person_addresses: Any) -> Optional[str]:
+                           ch1_channel: Any, person_addresses: Any) -> Optional[str]:
     """None unless a `revoke_machine_invite` (`NARROWS`) for this REQUESTED invite, filed by an active address of
-    its person, is still open in the custodian's request book: then the seat is refused, fulfilled or not, so a
+    its person, is still open in ANY request book, the shared one or an operator's own (listed in the custodian's ch1,
+    `ch1_channel`, found on the chain when None): then the seat is refused, fulfilled or not, so a
     cancel stops the seat even when nobody has actioned it yet (§10 row C). Any other invite: None. FAILS CLOSED:
-    no request book named, or one that cannot be listed, refuses a requested invite's seat."""
+    no request book named, no ch1 to be found, or one that cannot be listed, refuses a requested invite's seat."""
     from datetime import timedelta  # noqa: PLC0415
 
     from content import machine_invite as mi  # noqa: PLC0415
-
-    from .governance import _live_request_book  # noqa: PLC0415
     if not invite or not invite.get("machine_of") or not invite.get("request_uuid"):
         return None
     if not request_book or not request_channel:
@@ -619,10 +654,10 @@ def pending_cancel_refusal(stack: Any, invite: Optional[dict], *, request_book: 
                 "written")
     try:
         since = (mi._utc(invite.get("invited_at"), "invited_at") - timedelta(days=2)).strftime("%Y-%m-%d")
-        book = _live_request_book(inv._raw(stack), request_book, int(request_channel))
-        rows = list(book.list_requests(since=since))
+        books = _every_request_book(inv._raw(stack), [(request_book, request_channel)], ch1_channel)
+        rows = [r for book in books for r in book.list_requests(since=since)]
     except Exception as exc:  # noqa: BLE001
-        return (f"the request book could not be listed to check for a pending cancel ({type(exc).__name__}); "
+        return (f"the request books could not be listed to check for a pending cancel ({type(exc).__name__}); "
                 f"nothing was written")
     hit = mi.pending_cancel([r for r in rows if isinstance(r, dict) and r.get("kind") in NARROWS],
                             invite_id=invite.get("invite_id"), person_addresses=person_addresses or ())

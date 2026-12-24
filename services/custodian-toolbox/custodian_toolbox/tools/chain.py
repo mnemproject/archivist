@@ -126,20 +126,58 @@ def provision(ctx: Any, *, configurator: str, writers: list[str],
     return {"channel_id": channel_id, "purpose": purpose, "tx_hashes": tx_hashes}
 
 
+def _own_request_book_refusal(ctx: Any, channel_id: int, address: str, ch1_channel: Any) -> Optional[str]:
+    """None when `address` may be seated on `channel_id`, else why not: an operator's OWN request book seats only that
+    operator, at the address they hold now, and the custodian. HERE, not in the callers: the console's Add seat, the
+    organization plan and a direct call all end in this tool. FAILS CLOSED when the list cannot be read."""
+    from physical.request_books import own_request_books  # noqa: PLC0415
+
+    from .reads import _estate_coords  # noqa: PLC0415
+    try:
+        raw = getattr(ctx.stack, "raw", ctx.stack)
+        hand = getattr(ctx.signer, "ss58_address", None)
+        mine = _estate_coords(ctx)[1]
+        if ch1_channel and mine and int(ch1_channel) != int(mine):     # no pointer would show it: the caller's is not believed
+            return (f"the caller names channel {ch1_channel} as the custodian's principal book and this hand's is "
+                    f"{mine}: nobody was seated on channel {channel_id}")
+        book = next((b for b in own_request_books(raw, ch1_channel or mine, hand)
+            if b["channel"] == channel_id), None)
+    except Exception as exc:  # noqa: BLE001
+        return (f"could not read which channels are operators' own request books ({type(exc).__name__}): nobody was "
+                f"seated on channel {channel_id}")
+    if book is None:
+        return None
+    theirs = {hand, getattr(getattr(raw, "escrow", None), "custodian", None)}
+    if book["state"] == "active":
+        theirs.add(book["operator_address"])
+    if address in theirs:
+        return None
+    return (f"channel {channel_id} is an operator's own request book, private to them and the custodian: {address} was "
+            f"not seated")
+
+
 @tool("grant")
-def grant(ctx: Any, *, channel_id: int, address: str, tier: str, deployment: Optional[dict] = None) -> dict:
+def grant(ctx: Any, *, channel_id: int, address: str, tier: str, deployment: Optional[dict] = None,
+          ch1_channel: Optional[int] = None) -> dict:
     """Grant `address` a seat on `channel_id`: `tier="actant"` → write (actant set),
     `tier="listener"` → read (listener set). Idempotent: already-seated → skipped. With `deployment`, an open seat
     term for that address and channel is closed `reseated` afterwards (`seat_terms.close_on_reseat`), reported as
-    `term_close` when there was one."""
+    `term_close` when there was one.
+
+    An operator's own request book is refused (`status: routed`, nothing signed) to anyone but them and the custodian.
+    Those books are listed in the custodian's ch1: `ch1_channel`, else the deployment's, else the hand's own."""
+    if tier not in ("actant", "listener"):
+        raise ValueError(f"unknown tier {tier!r} (want 'actant' or 'listener')")
+    refusal = _own_request_book_refusal(ctx, int(channel_id), address,
+                                        ch1_channel or (deployment or {}).get("custodian_principal_channel"))
+    if refusal:
+        return {"status": "routed", "reason": refusal}
     from .seat_terms import close_on_reseat, seat_held  # noqa: PLC0415
     held = seat_held(ctx, address, channel_id) if deployment else True
     if tier == "actant":
         tx = ctx.chain.ensure_actant(int(channel_id), address, signer=ctx.signer)
-    elif tier == "listener":
-        tx = ctx.chain.ensure_listener(int(channel_id), address, signer=ctx.signer)
     else:
-        raise ValueError(f"unknown tier {tier!r} (want 'actant' or 'listener')")
+        tx = ctx.chain.ensure_listener(int(channel_id), address, signer=ctx.signer)
     out = tx.as_audit()
     if deployment:
         closed = close_on_reseat(ctx, deployment, address, int(channel_id), held_before=held)

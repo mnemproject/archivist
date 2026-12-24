@@ -503,8 +503,8 @@ def share_folder(stack: Any, book_uuid: str, channel_id: int, folder_path: str, 
         promoted_from=promoted_from)
 
     # 3 · ONE anchor, CAS-PINNED to the chain root observed BEFORE the promotion. `Databook.anchor`'s
-    # default re-reads the live root at CAS time, which can therefore never halt — an interleaved writer
-    # on A would be silently clobbered. A promotion holds A open across a whole provisioning flow (many
+    # default would re-apply this promotion on whatever A holds by then, though it was decided from A as
+    # it was. A promotion holds A open across a whole provisioning flow (many
     # chain round trips), so a racer is not hypothetical: pin the base and let the CAS fail loudly.
     book.anchor(signer=signer, committed_at=committed_at, from_root=chain_root)
 

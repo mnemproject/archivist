@@ -11,8 +11,20 @@ from __future__ import annotations
 
 import pytest
 
+from physical.request_books import own_request_books as REAL_OWN_REQUEST_BOOKS
+
 
 @pytest.fixture(autouse=True)
 def _no_ambient_inventory_coords(monkeypatch):
     for var in ("MNEM_INVENTORY_BOOK_UUID", "MNEM_INVENTORY_CHANNEL"):
         monkeypatch.delenv(var, raising=False)
+
+@pytest.fixture(autouse=True)
+def _stand_in_archives_have_no_own_request_books(monkeypatch):
+    """A stand-in stack has no ch1 to read, which `own_request_books` rightly refuses. For those alone the list is empty;
+    a real `bootstrap` Stack is ALWAYS read, so its test world founds ch1, and so is NO stack: a tool that forgot to hand
+    one over must fail here as it would live. A test of the refusal itself sets the real
+    function back (`REAL_OWN_REQUEST_BOOKS`)."""
+    from physical import request_books
+    monkeypatch.setattr(request_books, "own_request_books", lambda stack, *a, **k: (
+        REAL_OWN_REQUEST_BOOKS(stack, *a, **k) if stack is None or type(stack).__module__.startswith("bootstrap.") else []))

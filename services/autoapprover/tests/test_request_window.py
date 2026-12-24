@@ -204,4 +204,4 @@ def test_a_request_that_errored_is_not_executed_again_on_the_next_tick():
     first = proc.run_cycle()
     assert [e["uuid"] for e in first.errors] == [HIGH]
     proc.run_cycle()
-    assert proc._executor._submitter.transfers == [(ALICE, 10)]
+    assert proc._shared.executor._submitter.transfers == [(ALICE, 10)]

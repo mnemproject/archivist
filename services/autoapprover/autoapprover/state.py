@@ -96,6 +96,37 @@ class SqliteCursorStore:
                 (cursor.uuid, cursor.created_at, json.dumps([list(p) for p in cursor.seen])))
 
 
+class SqliteBookCursorStore:
+    """The same, for ONE of several request books, in a table of its own in the same file. The shared book keeps the
+    single-row table above, so a build that knows only that one still resumes from it."""
+
+    _SCHEMA = ("CREATE TABLE IF NOT EXISTS book_cursor "
+               "(book_uuid TEXT PRIMARY KEY, uuid TEXT, created_at TEXT, seen TEXT)")
+
+    def __init__(self, db_path: str, book_uuid: str) -> None:
+        if not book_uuid:
+            raise ValueError("a book's cursor names its book")
+        self._book = str(book_uuid)
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        with self._conn:
+            self._conn.execute(self._SCHEMA)
+
+    def load(self) -> Cursor:
+        row = self._conn.execute("SELECT uuid, created_at, seen FROM book_cursor WHERE book_uuid = ?",
+                                 (self._book,)).fetchone()
+        if not row:
+            return Cursor()
+        return Cursor(uuid=row[0], created_at=row[1], seen=tuple(tuple(p) for p in json.loads(row[2] or "[]")))
+
+    def save(self, cursor: Cursor) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO book_cursor (book_uuid, uuid, created_at, seen) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(book_uuid) DO UPDATE SET uuid = excluded.uuid, created_at = excluded.created_at, "
+                "seen = excluded.seen",
+                (self._book, cursor.uuid, cursor.created_at, json.dumps([list(p) for p in cursor.seen])))
+
+
 class InMemoryCursorStore:
     """A fake cursor store for tests (and a cold-start default when no sqlite path is configured)."""
 
@@ -172,7 +203,8 @@ class JsonlStateBook:
 
 
 def build_seal_task(request: dict, *, book_uuid: str, tier: str, grant_block: Optional[str],
-                    key_custody_ref: Optional[str], at: str, seat_channel: Optional[int] = None) -> dict:
+                    key_custody_ref: Optional[str], at: str, seat_channel: Optional[int] = None,
+                    request_book: Optional[str] = None) -> dict:
     """The `seal_task` record filed into `seal-queue/` after a book grant — everything a human needs
     to run `ops/seal-content-key.py` and finish the grant (then flip the request to `done`). It never
     carries key bytes: `key_custody_ref` is the custody POINTER registered on-chain, not the material.
@@ -182,6 +214,7 @@ def build_seal_task(request: dict, *, book_uuid: str, tier: str, grant_block: Op
     seat = (f"--seat-channel {ch1}" if ch1 else
             "(no --seat-channel: it defaults to MNEM_INVENTORY_CHANNEL, the custodian's own principal channel)")
     return {
+        **({"request_book": request_book} if request_book else {}),      # an operator's own; absent = the shared one
         "kind": "seal_task",
         "request_uuid": request.get("uuid"),
         "request_kind": request.get("kind"),

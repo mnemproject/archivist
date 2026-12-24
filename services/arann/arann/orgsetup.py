@@ -232,7 +232,9 @@ def make_call(http: Callable, deployment: str, *, timeout: float = DEFAULT_TIMEO
             return run("namespace_request", {"request_uuid": rid})
         if tool == "open_namespace_requests":
             # the folders filed for a click and not made yet, so two people planned before either folder exists cannot both
-            # take the same name: the book's open `create_namespace` requests
+            # take the same name: the book's open `create_namespace` requests. The setup files them in the SHARED request
+            # book, which must answer. An operator's own book that cannot be read (`unread`) does not stop the plan: a name
+            # asked for there and made first is refused as taken at the create, and one broken book must not block everyone
             out = run("requests", {})
             if not isinstance(out.get("requests"), list):          # a failed or routed run: FAIL, never read it as "none filed"
                 raise OrgError("the open requests could not be read: " + str(out.get("reason") or out.get("status") or "no answer"))

@@ -5,6 +5,8 @@ every seat, mints a fresh key, and retires the old ledger copy only after the ne
 from __future__ import annotations
 
 import custodian_toolbox.registry  # noqa: F401 — import registers the @tool side effects
+import pytest
+
 from custodian_toolbox import ToolContext
 from custodian_toolbox.registry import TOOLS
 from custodian_toolbox.tools import governance, reads
@@ -106,8 +108,11 @@ class FakeStack:
         self.calls.append(("mint_book_key", bk))
         return b"\x01" * 32
 
-    def save(self, path):
+    def save(self, path, *, merge=False):
         self.calls.append(("keyring.save", path))
+
+    def has(self, bk):  # noqa: ARG002
+        return False
 
     def grant_on_book(self, cid, addr, *, tier, content_signer, sudo_signer, addr_signer):  # noqa: ARG002
         self.calls.append(("grant_on_book", cid, addr))
@@ -193,7 +198,9 @@ def test_create_book_takes_the_pool_first_keeps_the_uuid_rekeys_and_retires_the_
     assert ("create_book", CUST) not in stack.calls          # no new channel
     assert ("mint_book_key", "bk-13") in stack.calls         # a FRESH key under the kept uuid
     assert client.channel_listeners(13) == [] and stack.triage == [13]
-    assert client.channel_actants(13) == ["5Joiner"]         # claimed by the new writer, nobody else
+    # claimed by the new writer, and by the custodian that made the channel (it is an actant on every book it
+    # creates, or the index never serves the book) — nobody else
+    assert client.channel_actants(13) == [CUST, "5Joiner"]
     regs = {(r["project_id"], r["book_uuid"]): r["status"] for r in stack.inventory.grouped.values()}
     assert regs[("new-proj", "bk-13")] == "active" and regs[("old-proj", "bk-13")] == "retired"
     listed = {r["book_uuid"]: r for r in stack.inventory.list_book_registrations()}
@@ -201,6 +208,33 @@ def test_create_book_takes_the_pool_first_keeps_the_uuid_rekeys_and_retires_the_
     assert [b["channel_id"] for b in reads.list_pool(ctx, **COORDS)["books"]] == [19]
     order = [c[0] for c in stack.calls]
     assert order.index("mint_book_key") < order.index("register_book")
+
+
+@pytest.mark.parametrize("autosave", [False, True])              # the tool saves, or the stack does at the mint
+def test_a_pooled_channel_whose_old_key_is_on_file_fails_cleanly(tmp_path, autosave):
+    """Refused before a key is minted. The claim comes off and this process can still make the next book."""
+    from content.keyring import KeyRing
+    path = str(tmp_path / "dep-keyring.json")
+    KeyRing({"bk-13": b"\x05" * 32}).save(path)
+    ctx, stack, client = _ctx([_reg(13, status="pooled")])
+    ring = stack.keyring = KeyRing({"bk-1": b"\x01" * 32})        # loaded before bk-13's key was saved
+
+    def mint(bk):
+        ring.set(bk, b"\x07" * 32)
+        if autosave:
+            ring.save(path, merge=True)
+    stack.mint_book_key = mint
+    if autosave:
+        stack.keyring_paths = (path,)
+    ask = dict(requester="5Joiner", owning_project="new-proj", configurator=CUST,
+               keyring_path=None if autosave else path, **COORDS)
+    with pytest.raises(ValueError, match="already holds a key for the pooled book"):
+        governance.create_book(ctx, use_pool=True, **ask)
+    assert client.channel_actants(13) == [] and KeyRing.load(path).key_for("bk-13") == b"\x05" * 32
+    assert [b["channel_id"] for b in reads.list_pool(ctx, **COORDS)["books"]] == [13]
+    out = governance.create_book(ctx, **ask)
+    assert out["book"]["channel_id"] == 50
+    assert KeyRing.load(path).book_uuids() == ["bk-1", "bk-13", "bk-fresh"]
 
 
 def test_a_pooled_channel_anchored_since_is_skipped_never_reused():
@@ -314,8 +348,9 @@ def test_a_stray_writer_left_by_a_failed_back_off_is_removed_before_registering(
     stack.grant_on_book = grant_then_stray
     out = governance.create_book(ctx, requester="5Joiner", owning_project="new-proj", configurator=CUST,
                                  use_pool=True, **COORDS)
-    assert out["book"]["channel_id"] == 13 and client.channel_actants(13) == ["5Joiner"]
-    assert any(a.get("step") == "pool_stray_writers_removed" for a in out["audit"])
+    assert out["book"]["channel_id"] == 13 and client.channel_actants(13) == [CUST, "5Joiner"]
+    removed = [a for a in out["audit"] if a.get("step") == "pool_stray_writers_removed"]
+    assert removed and removed[0]["removed"] == ["5LostRacer"]        # the racer goes; the custodian stays
 
 
 def test_a_failed_namespace_read_refuses_the_release_instead_of_failing_open():
