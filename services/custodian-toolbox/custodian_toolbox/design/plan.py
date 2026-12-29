@@ -600,23 +600,23 @@ class _Planner:
             self.groups += 1
             group = {"id": f"@records-{self.groups}"}
             mark = {"group": at["made"].split("/")[0]} if "/" in str(at.get("made")) else {}      # a move's own list
-            noted = not seated and bool(sealed or left)
+            # every seat is noted; `in_undo`: an undo may take this one again, for a note of its own (never on a sealed one)
+            again = {} if sealed else {"in_undo": True, **({"left": True} if left else {}), **mark}
             if sealed:
                 self.sealed_writes.append(path)
                 self.warnings.append(f"{path} is sealed. The custodian takes a seat on it for one write and leaves."
                                      if not seated else
                                      f"{path} is sealed. The custodian holds a seat on it and keeps it.")
-            if noted:
-                self.add(group, "note_hand", f"Note in the ledger that the custodian's seat on {path} is temporary", at=at)
             if not seated:
+                self.add(group, "note_hand", f"Note in the ledger that the custodian's seat on {path} is temporary", at=at,
+                         **again)
                 self.add(group, "seat_hand", f"Seat the custodian on {path} for one write", at=at, **mark)
             self.add(group, "write_children", f"List what {path} now holds in its own book", at=at,
                      channels=row["channels"], sealed=sealed,
                      **({"manifests": row["manifests"]} if "manifests" in row else {}), **mark)
             if not seated:
                 self.add(group, "unseat_hand", f"Take the custodian's seat off {path} again", at=at, **mark)
-            if noted:
-                self.add(group, "close_note", f"Note in the ledger that the seat on {path} is gone", at=at)
+                self.add(group, "close_note", f"Note in the ledger that the seat on {path} is gone", at=at, **again)
 
     # ---- seats ----
     def seat_place(self, op: dict) -> Optional[dict]:
@@ -740,6 +740,11 @@ class _Planner:
         if reg is None:
             return
         path, was = reg["path"], w.client.channel_parent(ch)
+        named = w.projects_named(ch)
+        if named:
+            self.bad(op, f"{path} is still where {named} is recorded; the custodian records that in another namespace first "
+                         "(set_project_namespace), then this can be planned again")
+            return
         actants = sorted(set(w.client.channel_actants(ch)) - {w.me})
         self.seen[str(ch)] = {"kind": "namespace", "book_uuid": reg["book_uuid"], "path": path, "parent": was,
                               "governors": w.governors(was), "actants": actants}
@@ -767,4 +772,12 @@ def plan_digest(plan: dict) -> str:
     return digest(plan)
 
 
-__all__ = ["build", "plan_digest", "origin", "book_role", "VERSION"]
+def before_notes(plan: dict) -> dict:
+    """The plan as this toolbox drew it before every seat was noted. One a person approved then is still the plan they
+    approved: it is built as it is. It has a note only where the namespace is sealed or a seat was `left` behind."""
+    steps = [{k: v for k, v in s.items() if k not in ("in_undo", "left")} if s["do"] in ("note_hand", "close_note") else s
+             for s in plan["steps"] if "in_undo" not in s or "left" in s]
+    return {**plan, "steps": steps, "writes": sum(s["writes"] for s in steps)}
+
+
+__all__ = ["build", "plan_digest", "before_notes", "origin", "book_role", "VERSION"]

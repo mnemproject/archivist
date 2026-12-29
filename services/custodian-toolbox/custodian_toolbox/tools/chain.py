@@ -126,11 +126,13 @@ def provision(ctx: Any, *, configurator: str, writers: list[str],
     return {"channel_id": channel_id, "purpose": purpose, "tx_hashes": tx_hashes}
 
 
-def _own_request_book_refusal(ctx: Any, channel_id: int, address: str, ch1_channel: Any) -> Optional[str]:
+def _own_request_book_refusal(ctx: Any, channel_id: int, address: str, ch1_channel: Any,
+                              tier: str = "actant") -> Optional[str]:
     """None when `address` may be seated on `channel_id`, else why not: an operator's OWN request book seats only that
-    operator, at the address they hold now, and the custodian. HERE, not in the callers: the console's Add seat, the
+    operator, at the address they hold now, and the custodian; and, to read it, the service this hand is told reads the
+    request books (`request_books.request_book_reader`). HERE, not in the callers: the console's Add seat, the
     organization plan and a direct call all end in this tool. FAILS CLOSED when the list cannot be read."""
-    from physical.request_books import own_request_books  # noqa: PLC0415
+    from physical.request_books import own_request_books, request_book_reader  # noqa: PLC0415
 
     from .reads import _estate_coords  # noqa: PLC0415
     try:
@@ -150,10 +152,12 @@ def _own_request_book_refusal(ctx: Any, channel_id: int, address: str, ch1_chann
     theirs = {hand, getattr(getattr(raw, "escrow", None), "custodian", None)}
     if book["state"] == "active":
         theirs.add(book["operator_address"])
+    if tier == "listener":              # a rotated operator's book too: what still waits there must be seen
+        theirs.add(request_book_reader()[0])
     if address in theirs:
         return None
-    return (f"channel {channel_id} is an operator's own request book, private to them and the custodian: {address} was "
-            f"not seated")
+    return (f"channel {channel_id} is an operator's own request book, private to them and the custodian (and a console "
+            f"that reads it, if this archive names one): {address} was not seated")
 
 
 @tool("grant")
@@ -164,12 +168,13 @@ def grant(ctx: Any, *, channel_id: int, address: str, tier: str, deployment: Opt
     term for that address and channel is closed `reseated` afterwards (`seat_terms.close_on_reseat`), reported as
     `term_close` when there was one.
 
-    An operator's own request book is refused (`status: routed`, nothing signed) to anyone but them and the custodian.
+    An operator's own request book is refused (`status: routed`, nothing signed) to anyone but them and the custodian,
+    save for the reading seat of the service that reads the request books.
     Those books are listed in the custodian's ch1: `ch1_channel`, else the deployment's, else the hand's own."""
     if tier not in ("actant", "listener"):
         raise ValueError(f"unknown tier {tier!r} (want 'actant' or 'listener')")
     refusal = _own_request_book_refusal(ctx, int(channel_id), address,
-                                        ch1_channel or (deployment or {}).get("custodian_principal_channel"))
+                                        ch1_channel or (deployment or {}).get("custodian_principal_channel"), tier)
     if refusal:
         return {"status": "routed", "reason": refusal}
     from .seat_terms import close_on_reseat, seat_held  # noqa: PLC0415

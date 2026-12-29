@@ -90,9 +90,9 @@ def adopt(tools_dir: Path, tool: Tool, plat: str, source: Path, *, say: Callable
 
 
 def fetch_all(manifest: Manifest, *, plat: Optional[str] = None, opener: Optional[Opener] = None,
-              say: Callable[[str], None] = print) -> list[Path]:
+              say: Callable[[str], None] = print, without: frozenset = frozenset()) -> list[Path]:
     """Fetch every downloadable tool this machine needs (a part placed on GCP needs none here); then name every
-    locally built tool that has not been adopted yet."""
+    locally built tool that has not been adopted yet, except those in `without` (built elsewhere)."""
     plat = plat or host_platform()
     got, missing = [], []
     for tool in manifest.needed_toolchain().values():
@@ -100,7 +100,7 @@ def fetch_all(manifest: Manifest, *, plat: Optional[str] = None, opener: Optiona
             if is_installed(manifest.tools_dir, tool, plat):
                 say(f"  {tool.name} {tool.version}: adopted")
                 got.append(tool_bin(manifest.tools_dir, tool, plat))
-            else:
+            elif tool.name not in without:
                 missing.append(tool)
             continue
         got.append(fetch(manifest.tools_dir, tool, plat=plat, opener=opener, say=say))

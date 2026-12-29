@@ -277,6 +277,7 @@ def test_the_local_approver_is_given_the_request_book_and_the_directory(tmp_path
     book = SimpleNamespace(book_uuid="req-book", channel_id=4)
     r._executor(SimpleNamespace(stack=SimpleNamespace(raw=raw), signer=None), book)
     assert got["request_book"] is book
+    assert got["by_hand"] is True      # a person approves each one: a book with no namespace is still theirs to allow
     assert got["granter_ch1"] == got["seat_channel"] == r.inv_ch         # where each operator's own book is listed
     # the file `Admissions` writes, as `Admissions` names it
     adm = tb.Admissions(intake=None, deployment="d", dep={}, custodian=CUSTODIAN, state_dir=r.state_dir)

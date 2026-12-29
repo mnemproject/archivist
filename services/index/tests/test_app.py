@@ -119,14 +119,15 @@ def _ed_chain_verify(addr, msg, sig):
         return False
 
 
-def _list_client(listeners, *, require_list_auth=False):
+def _list_client(listeners, *, require_list_auth=False, open_list_books=frozenset(), metrics=None):
     repo = InMemoryRepository()
     repo.put_book(BOOK, root_kuri=ROOT, paths={"/": ROOT, "/photos": "blake3://" + "a1" * 32})
     resolver = Resolver(repo)
     authorizer = AuthorizingResolver(resolver, CapabilityMinter(KEY, clock=lambda: 1000.0),
                                      FakeMnembook(listeners), channel_of={BOOK: CHANNEL}.get,
                                      chain_verify=_ed_chain_verify, clock=lambda: 1000.0)
-    return TestClient(create_app(authorizer, resolver, require_list_auth=require_list_auth))
+    return TestClient(create_app(authorizer, resolver, require_list_auth=require_list_auth,
+                                 open_list_books=open_list_books, metrics=metrics))
 
 
 def _list_headers(priv):
@@ -829,3 +830,53 @@ def test_authorize_write_prefix_is_COUNTED_as_a_write():
     rec = type("R", (), {"record": lambda self, book, ep, ok: seen.append((ep, ok))})()
     assert _r3_write_client([pub], metrics=rec).post("/authorize-write-prefix", json=body).status_code == 200
     assert seen == [("write", True)], seen
+
+
+@pytest.mark.parametrize("route", ["list", "resolve"])
+def test_A_NAMED_EXCEPTION_STAYS_LISTED_UNSIGNED_AND_NO_OTHER_BOOK_DOES(route):
+    """One caller that cannot sign yet must not keep every other book open. The exception is the whole uuid, and a
+    signed request for the book is judged as always: a proven outsider is refused there too."""
+    other, outsider = "00000000-0000-4000-8000-00000000000f", _pk()
+
+    def ask(client, book=BOOK, headers=None):
+        if route == "list":
+            return client.get(f"/books/{book}/list", params={"folder": "/"}, headers=headers or {}).status_code
+        return client.post(f"/books/{book}/resolve", json={"paths": ["/photos"]}, headers=headers or {}).status_code
+    named = _list_client({CHANNEL: set()}, require_list_auth=True, open_list_books=frozenset({BOOK}))
+    assert ask(named) == 200 and ask(named, other) == 403
+    assert ask(named, headers=_list_headers(outsider)) == 403
+    assert ask(_list_client({CHANNEL: set()}, require_list_auth=True, open_list_books=frozenset({other}))) == 403
+
+
+def test_THE_EXCEPTIONS_ARE_WHOLE_UUIDS_OR_THE_INDEX_DOES_NOT_START():
+    from index.runtime import open_list_books
+    a, b = "19d75b83-9f48-483d-8f30-103f67465279", "eb9e117e-1e58-4d80-95a5-cc2e49f9ae7a"
+    assert open_list_books("") == open_list_books(" , ") == frozenset()
+    assert open_list_books(f" {a}, {b},") == {a, b}
+    for bad in ("*", "all", a[:-1], a.upper(), a.replace("-", ""), f"{a};{b}", f"{a} {b}"):
+        with pytest.raises(ValueError, match="INDEX_OPEN_LIST_BOOKS"):
+            open_list_books(bad)
+
+
+def test_A_REFUSED_UNSIGNED_CALL_IS_COUNTED_AS_ONE():
+    """So an operator who closed an index can see who it still cuts off, apart from refused signed readers."""
+    from index.metrics import MetricsRecorder
+    rec = MetricsRecorder(channel_of={BOOK: CHANNEL}.get)
+    client = _list_client({CHANNEL: set()}, require_list_auth=True, metrics=rec)
+    client.get(f"/books/{BOOK}/list", params={"folder": "/"})
+    client.get(f"/books/{BOOK}/list", params={"folder": "/"}, headers=_list_headers(_pk()))
+    row = rec.snapshot()["channels"][str(CHANNEL)]
+    assert row["list_unsigned"]["deny"] == 1 and row["list"]["deny"] == 1
+
+
+def test_A_SIGNED_HEADER_WITH_A_WRONG_TYPE_IS_A_REFUSAL_FOR_ANY_BOOK():
+    """Not a 500 for a book that exists and a 403 for one that does not."""
+    import json
+    good = _list_headers(_pk())
+    for change in ({"ts": "abc"}, {"ts": None}, {"nonce": 5}, {"signature": []}, {"ts": True}):
+        bad = {**good, "X-Mnem-Token": json.dumps({**json.loads(good["X-Mnem-Token"]), **change})}
+        client = _list_client({CHANNEL: set()})
+        assert client.get(f"/books/{BOOK}/list", params={"folder": "/"}, headers=bad).status_code == 403, change
+    for field in ("address", "device_pub"):
+        bad = {**good, "X-Mnem-Delegation": json.dumps({**json.loads(good["X-Mnem-Delegation"]), field: "\ud800"})}
+        assert client.get(f"/books/{BOOK}/list", params={"folder": "/"}, headers=bad).status_code == 403, field

@@ -67,6 +67,20 @@ unconfirmed again until the custodian confirms the new one.
 
 Service seats (machines such as the drive seat) default to `"none"`. They are not people.
 
+**Only the identity model records who was revoked.** Where a directory book is named under any other model, three acts
+refuse everyone that book lists, because their standing cannot be told: a book placed by a standing rule, an automated
+top-up, and an archive / activate asked for by a namespace's writer. The custodian still does each by hand. A restore is
+not one of them: it reads no standing there and goes on to its own checks.
+
+**An address two people claim is nobody's.** When a live machine of one person lists an address the directory binds to
+another, the same three acts refuse that address ("of contested ownership"), and the seat's key check gives it no book key
+(`machine_claimed_twice`, which is not final: the request waits for the custodian). A machine belongs to the handle that
+owns it, or to whoever that person was merged into. The address it is filed under is only a key, and may be revoked; but
+it must lead to the owner, so a machine filed under one person's address and owned by another is contested for both
+checks. (The key check judges an agent's address by its reporting chain instead, not by who owns the machine.) If the two
+are really one person, `directory_merge_people` settles it. Retiring the machine does not: its
+addresses retire with it, so the address is still refused, and its waiting key requests are then rejected for good.
+
 **The custodian approves what will be written.** Before approving, the console calls the read-only tool
 `seat_preview` (`tools/seat_records.py`). It shows:
 - the full `/whoami.yobj`, except the relay token, which is only said to be issued

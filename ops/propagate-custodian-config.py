@@ -200,7 +200,12 @@ def main(argv=None) -> int:
             print(f"  {operator}: DRY-RUN would {'create' if was_absent else 'update'} /whoami.yobj",
                   file=sys.stderr)
         else:
-            seed.file_whoami(stack, signer, whoami, book, key)
+            try:
+                seed.file_whoami(stack, signer, whoami, book, key)
+            except SystemExit as e:  # another writer got there first: said, and the others are still done
+                print(f"  {operator}: skipped — {e}", file=sys.stderr)
+                counts["skipped"] += 1
+                continue
             print(f"  {operator}: {'created' if was_absent else 'updated'} /whoami.yobj", file=sys.stderr)
         counts["created" if was_absent else "updated"] += 1
 

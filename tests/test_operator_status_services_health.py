@@ -204,3 +204,12 @@ def test_requests_fallback_when_never_flushed():
     m = {"requests": {"channels": {"7": {"list": {"ok": 8, "deny": 0}, "total": 8}}}}
     v = opstat.index_metrics_view(m, {}, {})
     assert v["top_channels"][0]["total"] == 8
+
+
+def test_refused_unsigned_listings_count_as_denied():
+    """An index with INDEX_REQUIRE_LIST_AUTH=1 counts them in their own classes; a channel whose one caller is cut off
+    must still raise attention."""
+    m = _metrics(**{"9": {"list": {"ok": 0, "deny": 0}, "list_unsigned": {"ok": 0, "deny": 60},
+                          "resolve_unsigned": {"ok": 0, "deny": 40}, "total": 100}})
+    v = opstat.index_metrics_view(m, {}, {})
+    assert v["top_channels"][0]["deny"] == 100 and any("channel `9` denies" in a for a in v["attention"])

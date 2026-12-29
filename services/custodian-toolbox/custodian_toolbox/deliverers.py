@@ -236,15 +236,17 @@ class KeyDeliverer:
             return "no_enc_key", None, None, None
         return "ok", book, principal, enc_key
 
-    def has_grant(self, book_uuid: str, address: str) -> Optional[bool]:
+    def has_grant(self, book_uuid: str, address: str, *, post_quantum: bool = False) -> Optional[bool]:
         """Does `address` already hold `book_uuid`'s content key? True when a key grant for this book, sealed to
         the address's VERIFIED enc_key, is filed in its principal book (every keyring leaf for the book, merged,
         exactly as the readers and `try_deliver` resolve them). False when it is not, or when no grant can be
         on file (no principal book, nothing anchored in it, no verified enc_key: a delivery would defer).
         None when it cannot be answered (no seating record configured, the record or the book unreadable, a
         keyring leaf for this book unreadable with no grant found in the others): the caller reports such an
-        address as unknown and does not deliver. Writes nothing; never raises for a read that fails."""
-        from content.keygrants import KEYRING_FOLDER, merge_grants, select_grants_paths
+        address as unknown and does not deliver. Writes nothing; never raises for a read that fails.
+        `post_quantum`: only a grant sealed v2 counts; a v1 one is False, and a delivery seals it again."""
+        from content.keygrants import KEYRING_FOLDER, merge_grants, scheme_for, select_grants_paths
+        from content.keywrap import WRAP_SCHEME_V2
         try:
             state, book, _principal, enc_key = self._recipient(book_uuid, address)
         except Exception:  # noqa: BLE001 — a chain read that fails is "unknown", never "no grant"
@@ -265,7 +267,8 @@ class KeyDeliverer:
             except Exception:  # noqa: BLE001
                 unreadable = True
         merged = merge_grants(leaves, book_uuid)
-        if merged and bytes.fromhex(enc_key).hex() in merged.get("grants", {}):
+        if merged and bytes.fromhex(enc_key).hex() in merged.get("grants", {}) and (
+                not post_quantum or scheme_for(merged, bytes.fromhex(enc_key)) == WRAP_SCHEME_V2):
             return True
         return None if unreadable else False
 
@@ -274,6 +277,19 @@ class KeyDeliverer:
         is made, so a design whose requester cannot receive the keys is sent back instead of half built."""
         state, _book, _principal, _enc = self._recipient("(a new book)", address)
         return None if state == "ok" else _WRAP_REFUSALS.get(state, f"its principal book could not be used ({state})")
+
+    def native_recipient(self, address: str) -> tuple:
+        """`(why not | None, enc_key | None)`: whether a key can be delivered to `address` now AND would be sealed
+        post-quantum, because it was born native. Reads only."""
+        from content.keydelivery import carries_pq_seed_entry
+        state, _book, principal, enc_key = self._recipient("(a new book)", address)
+        if state != "ok":
+            return _WRAP_REFUSALS.get(state, f"its principal book could not be used ({state})"), None
+        if not carries_pq_seed_entry(principal):
+            return "it has no post-quantum key of its own, so its asks could not be protected in one", None
+        if not hybrid_delivery_enabled():
+            return f"this hand delivers no post-quantum key now ({HYBRID_ENV} is off)", None
+        return None, enc_key.lower()
 
     def wrap_for(self, book_uuid: str, address: str) -> dict:
         """The `keygrants` envelope that hands `book_uuid`'s key to `address` alone, sealed exactly as `try_deliver`

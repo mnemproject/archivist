@@ -44,8 +44,16 @@ from .manifest import REPO_ROOT
 #: the manifest's console services, in start order (the web app last: it needs the other three)
 SERVICES = ("console-auth", "console-hand", "console-session", "console")
 #: the secrets `install` makes, by store name (each is an owner-only file in <data>/secrets/)
-SECRETS = ("console-pepper", "console-session-secret", "console-hand-token", "console-custodian-key",
-           "console-owners")
+SECRETS = ("console-pepper", "console-session-secret", "console-hand-token", "console-session-token",
+           "console-custodian-key", "console-owners")
+#: the random ones, made once and kept: a re-install never changes a password pepper
+RANDOM_SECRETS = ("console-pepper", "console-session-secret", "console-hand-token", "console-session-token")
+#: what a build must have for the console's acts (S2g): the session's own queue behind its token, and a hand that saves
+#: new keys into the archive's keyring under the one-writer lock
+ACTS_MARKERS = (("services/custodian-session/src/custodian_session/local_tasks.py", "class TokenGate"),
+                ("services/mnem-toolbox/src/mnem_toolbox/app.py", "MNEM_KEYRING_SAVE"))
+#: the services that must run from that build, with this manifest, before an act is accepted
+ACTS_SERVICES = ("console-hand", "console-session", "console")
 #: the archivist packages the session and the hand import (the Dockerfiles install the same set)
 ARCHIVIST_PACKAGES = ("physical", "bootstrap", "content", "mnembook", "index", "intake", "custodian-toolbox")
 #: the mnem-cloud packages the four services are, installed after the archivist ones with --no-sources (their
@@ -280,6 +288,10 @@ def adopt(tools_dir: Path, checkout: Path, *, python: str, run: Run = _run, say=
         say(f"  console {commit[:12]}: making its Python environment")
         run(["uv", "venv", "--python", python, str(venv)])
         vpy = str(venv / "bin" / "python")
+        # mnem-core first: it is on no package index (a stranger could take the name there), only in this wheelhouse
+        wheels = archivist_root / "services" / "_wheels"
+        run(["uv", "pip", "install", "--python", vpy, "--no-index", "--find-links", str(wheels), "--no-deps",
+             "--require-hashes", "-r", str(wheels / "mnem-core.txt")])
         run(["uv", "pip", "install", "--python", vpy,
              *(str(archivist_root / "services" / p) for p in ARCHIVIST_PACKAGES)])
         run(["uv", "pip", "install", "--python", vpy, "--no-sources",
@@ -313,6 +325,10 @@ class Places:
     @property
     def current(self) -> Path:                           # the symlink the manifest's services run from
         return self.folder / "current"
+
+    @property
+    def acts(self) -> Path:                              # the session's queue of approved acts, and its switch
+        return self.folder / "acts"
 
     @property
     def live(self) -> Path:                              # the build the running console services were started from
@@ -432,11 +448,7 @@ def _install(data: Path, tools_dir: Path, *, owners: Sequence[str], custodian_wo
     next `arann up`. `custodian_words` reads the custodian's words from the operator vault (never printed)."""
     rec, owner_list = _pick_build(data, tools_dir, owners=owners, commit=commit, archivist_root=archivist_root)
     store = store or secretstore.FileStore(data)
-    made = []
-    for name in ("console-pepper", "console-session-secret", "console-hand-token"):
-        if not store.has(name):
-            store.put(name, _secrets.token_urlsafe(48))
-            made.append(name)
+    made = _random_secrets(store)
     words = custodian_words()
     if not store.has("console-custodian-key") or store.get("console-custodian-key") != words:
         store.put("console-custodian-key", words)
@@ -452,11 +464,94 @@ def _install(data: Path, tools_dir: Path, *, owners: Sequence[str], custodian_wo
     return rec
 
 
+def _random_secrets(store: secretstore.FileStore) -> list[str]:
+    """Make each random secret that is not there yet."""
+    made = [name for name in RANDOM_SECRETS if not store.has(name)]
+    for name in made:
+        store.put(name, _secrets.token_urlsafe(48))
+    return made
+
+
+def acts_on(data: Path) -> bool:
+    """Whether the console may act: the file its session reads at every approval."""
+    try:
+        return json.loads((Places(data).acts / "on.json").read_text()).get("on") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _set_acts(pl: "Places", on: bool) -> None:
+    pl.folder.mkdir(mode=0o700, exist_ok=True)
+    pl.acts.mkdir(mode=0o700, exist_ok=True)
+    tmp = pl.acts / ".on.tmp"
+    tmp.write_text(json.dumps({"on": bool(on)}) + "\n")
+    tmp.replace(pl.acts / "on.json")
+
+
+def _switch_written(pl: "Places") -> tuple:
+    """Which write of the switch is the last one: every write is a new file."""
+    st = (pl.acts / "on.json").stat()
+    return st.st_ino, st.st_mtime_ns
+
+
+def acts(m, on: bool, *, backend=None, restart=None, check=None, say=print, wait: float = 30.0) -> None:
+    """Let the console act (approve, seat, fund, make a book), or stop it (S2g). OFF until the person says so.
+
+    On: the build and the manifest must both know how; then the console's services that run are restarted, so what
+    accepts an act is what was just checked, and only then is the switch written. Any failure leaves it off. Off is at
+    once and restarts nothing; an act already accepted is finished."""
+    pl = Places(m.data)
+    if not on:
+        _set_acts(pl, False)                             # at once, whatever else runs
+    with _console_lock(m.data, wait=wait, say=say):
+        if not on:
+            _set_acts(pl, False)                         # an `acts on` that was running has ended: off is the last word
+            say("  the console's acts are off (an act already approved is finished)")
+            return
+        if installed(m.data) is None:
+            raise ConsoleError(f"the custodian console is not installed here: arann console {m.deployment} install")
+        src = pl.current / "src"
+        for rel, marker in ACTS_MARKERS:
+            if marker not in ((src / rel).read_text() if (src / rel).is_file() else ""):
+                raise ConsoleError("the installed console is older than this: move it to a newer mnem-cloud commit first "
+                                   f"(arann console {m.deployment} converge <commit>)")
+        env = {n: m.service(n).env for n in ACTS_SERVICES}
+        if not (env["console-session"].get("CHAIN_TASKS_LOCAL_DIR") and env["console-hand"].get("MNEM_KEYRING_SAVE") == "1"
+                and "MNEM_OPERATOR_PQ_WORDS" in env["console-hand"]
+                and env["console"].get("MNEM_SESSION_TOKEN_FILE")):
+            raise ConsoleError(f"this archive's manifest is older than this: arann init {m.deployment} --refresh")
+        _set_acts(pl, False)                             # stays off if anything below fails
+        ours = _switch_written(pl)
+        if backend is None:
+            from .cli import backend_for
+            backend = backend_for(m)
+        from .backends import label_for
+        running = [n for n in SERVICES if backend.is_running(label_for(m.deployment, n))]
+        names = [n for n in ACTS_SERVICES if n in running]
+        if names:
+            why = _ready_to_restart(m, backend, names, check=check)
+            if why:
+                raise ConsoleError(why)
+            try:
+                (restart or _restart)(m, backend, say=say, names=names)
+            except ConsoleError as e:
+                raise ConsoleError(f"{e}. The acts stay off; to start the console again: arann up {m.deployment}") from None
+        if _switch_written(pl) != ours:                  # an `acts off` came meanwhile: it wins
+            raise ConsoleError("the acts were turned off while they were being turned on, so they stay off")
+        _set_acts(pl, True)
+        say("  the console's acts are ON: what an owner approves in it is signed with the custodian key"
+            + ("" if names else " (it starts with the next arann up)"))
+        say(f"  an act that needs sudo asks for it: keep `arann sign {m.deployment}` open in your own terminal")
+
+
 def _uninstall(data: Path, *, purge: bool = False, store: Optional[secretstore.FileStore] = None, say=print) -> None:
     """Turn the console off (its services stop being started). The copy of the custodian's words always goes (install
     makes it again from the operator vault); the pepper, session secret and token stay unless `purge`, so a
     re-install keeps every login working. Its accounts stay in the archive's Datastore either way."""
     pl = Places(data)
+    if acts_on(data):
+        _set_acts(pl, False)                             # a console installed again later starts with its acts off
+    (pl.acts / "queue.sqlite").unlink(missing_ok=True)   # and with no act approved in this one
     if pl.current.is_symlink() or pl.current.exists():
         pl.current.unlink()
     store = store or secretstore.FileStore(data)

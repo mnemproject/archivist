@@ -167,6 +167,9 @@ The call is `sudo.sudo(system.setCode(0x<wasm-bytes>))`, signed by the sudo acco
 - **Recommended surface: `ops/chain-set-code.py`** (`--data-book <channel> --data-book-uuid <uuid>`). It
   repeats that check, refuses a data book that lives on another chain (genesis compare), checks the Wasm's
   hash and embedded spec, matches the secret against the live `Sudo::key`, and asks once before signing.
+  After the answer it dials the chain again and repeats the chain checks, so waiting at the question does no
+  harm. It sends at most once: if it is stopped after sending, or ends without `LIVE`, check the
+  chain (spec, `:code`, the sudo account's nonce) before running it again.
 - **Prefer `system.setCode`** (runs the version/compat checks) over `setCodeWithoutChecks`.
 - **The weight is fine — don't reach for `sudoUncheckedWeight`.** `setCode` is an `Operational` call
   with a declared weight (~0.16 s ref-time) well under the Operational per-extrinsic limit, and

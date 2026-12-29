@@ -72,6 +72,16 @@ class LiveStack:
     def key_for(self, book_uuid: str) -> bytes:
         return self._stack.key_for(book_uuid)
 
+    def find_book_key(self, book_uuid: str) -> Optional[bytes]:
+        """The book's key, also when another process made it since this one started (`Stack.find_book_key`)."""
+        fn = getattr(self._stack, "find_book_key", None)
+        return fn(book_uuid) if fn is not None else self._stack.key_for(book_uuid)
+
+    def finish_book_key(self, book_uuid: str, channel_id: int) -> bytes:
+        """The key of a book whose making stopped somewhere (`Stack.finish_book_key`)."""
+        fn = getattr(self._stack, "finish_book_key", None)
+        return fn(book_uuid, channel_id) if fn is not None else self._stack.key_for(book_uuid)
+
     def file_yobj(self, book_uuid: str, channel_id: int, key: Any, yobj: dict, path: str, *,
                   signer: Any, ytype: str, public: bool = False) -> str:
         bk = self._stack.conversation_book(book_uuid, channel_id, key=key)
@@ -166,14 +176,14 @@ class LiveStack:
         return bool(got) and got == root
 
     def file_operator_seat(self, book_uuid: str, channel_id: int, seat_yobj: dict, *,
-                           signer: Any, committed_at: str) -> str:
+                           signer: Any, committed_at: str, only: Optional[tuple] = None) -> str:
         """File an `operator_seat` member record into the custodian's ch1 principal book (PART 2). Opens ch1
         with the CUSTODIAN's own key (`key_for`), ensures the book-local `operator_seat` type is defined,
         and files the record (re-seating the same address supersedes the same leaf). Returns the leaf kuri."""
         bk = self._stack.conversation_book(book_uuid, channel_id, key=self._stack.key_for(book_uuid))
         # Pinned to the root it read: ch1 has other writers, and a seat must neither undo theirs nor be undone unseen. The
         # type leaf rides in the same anchor.
-        kuri, _path = bk.file_operator_seat_pinned(seat_yobj, signer=signer, committed_at=committed_at)
+        kuri, _path = bk.file_operator_seat_pinned(seat_yobj, signer=signer, committed_at=committed_at, only=only)
         return kuri
 
     def commission_held_domain(self, book_uuid: str, channel_id: int, *, apex: str, signer: Any,
@@ -222,7 +232,9 @@ def build_live_stack(*, rpc: str, cloud_store_ref: str = "", keyring_path: str =
       • CLOUD caller (the mnem-cloud mnem-toolbox wrapper): leave this empty and persist out of band — the
         wrapper reads the IN-MEMORY keyring after a minting tool and pushes it as a new keyring SECRET
         version (the mount is read-only, so a file path here can't be durable anyway). The library stays
-        secrets-free either way (it never touches Secret Manager).
+        secrets-free either way (it never touches Secret Manager). Such a wrapper sets `stack.raw.keyring_saver`
+        (`(book_uuid) -> None`, raising when the key is not kept): then a new key is saved before anything uses it or
+        anybody is given it. Without one, only the escrow copy is certain when a tool delivers a key.
 
     KEYRING ESCROW (K2, docs/k2-keyring-escrow-build-plan.md): by default every key this hand mints is
     ALSO sealed under the custodian principal book's own key and filed there on chain
@@ -292,6 +304,10 @@ def build_live_stack(*, rpc: str, cloud_store_ref: str = "", keyring_path: str =
         keyring=KeyRing.load(keyring_path), keyring_paths=tuple(keyring_paths or ()),
         index_pusher=index_pusher, escrow=escrow)
     from .seat_trace import count_anchors  # noqa: PLC0415
+    if keyring_path and keyring_path not in tuple(keyring_paths or ()):
+        # The ring is a copy from this process's start; another copy of this hand may have saved keys since. A Cloud Run
+        # secret mounted at `latest` answers each read of the file with the newest version.
+        stack.keyring_source = lambda: KeyRing.load(keyring_path)
     if getattr(stack, "mnembook", None) is not None:
         count_anchors(stack.mnembook)       # SR6a: every anchor extrinsic, whichever Databook made it
     # hand LiveStack the pusher (best-effort immediacy push) AND the index origin (the keyless, un-gated

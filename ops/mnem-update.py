@@ -86,6 +86,10 @@ from content import code_release as cr  # noqa: E402
 SKIPPED = "skipped (no public RPC on this deployment)"
 
 
+#: `install --exit-code` when nothing was newer: the same number ops/update.py and arann use
+NOTHING_APPLIED = 3
+
+
 class Refused(SystemExit):
     """The install or rollback must not happen. The message says why, in the operator's words."""
 
@@ -651,6 +655,9 @@ def cmd_install(args) -> int:
         raise Refused(f"this release has not landed on {e['deployment']!r}'s chain yet")
     have = (e.get("installed") or {}).get("version")
     if not cr.is_newer(latest["version"], have):
+        if args.exit_code:
+            print(f"{args.product}: already on {have}, and the newest release is {latest['version']}; nothing to install")
+            return NOTHING_APPLIED
         raise Refused(f"{latest['version']} is not newer than the installed {have}; going back is `rollback`")
     blob = fetch_zip(e, latest["size"])
     chain = chain_proof(e, args.product, latest, blob, signature_only=args.signature_only, first=False)
@@ -755,6 +762,9 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--signature-only", action="store_true",
                            help="no public RPC: accept the publisher's signature without the chain's arikuri "
                                 "(only on the operator's explicit word)")
+            p.add_argument("--exit-code", action="store_true",
+                           help=f"exit {NOTHING_APPLIED} when there is nothing newer to install, so a caller does not undo "
+                                "what this did not do")
     a = sub.add_parser("adopt")
     a.add_argument("--product", required=True, choices=cr.PRODUCTS)
     a.add_argument("--deployment", required=True)

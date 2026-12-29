@@ -208,9 +208,18 @@ def topo_order(services) -> list[Service]:
 
 # ---- loading ---------------------------------------------------------------------------------------
 
+#: libyaml's reader where PyYAML has it: the same safe types and errors, about ten times faster, and every arann command
+#: (and each look of the page) reads arann.yaml more than once
+_SAFE = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def read_yaml(text: str) -> Any:
+    return yaml.load(text, Loader=_SAFE)
+
+
 def load(path: Path | str, *, deployment: str, data: Path | str, tools_dir: Path | str,
          plat: Optional[str] = None) -> Manifest:
-    raw = yaml.safe_load(Path(path).read_text())
+    raw = read_yaml(Path(path).read_text())
     return parse(raw, deployment=deployment, data=Path(data), tools_dir=Path(tools_dir), plat=plat)
 
 

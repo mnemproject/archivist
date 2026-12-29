@@ -12,6 +12,25 @@ the archive's services: the index (port 8067), the media server (8066), the cust
 (8070) and the chain watcher that keeps the index current. Its last step writes the Reading Room's join,
 so the room opens your archive the way it opens a hosted one (A6, below).
 
+## The page
+
+`arann ui` opens the Archivist page on this computer (http://127.0.0.1:8000): your deployments, a checklist of the
+services each one needs, and their updates. It starts the page when it is not running and signs this browser in with a
+link that works once. That sign-in can install, update and go back a version, and add a deployment. It can
+also prepare and start a chain upgrade when the Archivist holds the archive's key; any other sudo act still needs your
+wallet or your words, and founding is only ever done in your terminal. After an update, `arann ui` starts the
+page again by itself, unless a job is running or you started the page another way.
+
+**Pause archive** stops what costs most in Google Cloud (the chain node first of all) and keeps everything you have. While it
+is paused nobody can open the archive, and nothing installs, updates or copies. **Resume archive** starts it again, usually in
+a few minutes. The page shows what each costs before you confirm. In a terminal: `arann pause <name> --target gcp` and
+`arann resume <name> --target gcp`.
+
+**Copies on your hard drives** lists the encrypted disks you copy the archive to, and copies what is new onto one that is
+connected. Setting up a disk erases it, so the page only gives you the command for that. Each copy first has the chain
+node save its history, which stops the chain for a moment, so that a disk holds everything needed to bring the archive back.
+In a terminal: `arann copies <name>`.
+
 ## The short way
 
 ```bash

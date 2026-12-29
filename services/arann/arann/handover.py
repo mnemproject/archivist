@@ -93,15 +93,20 @@ class NewValidator:
     grandpa: str       # 0x-hex public key
 
 
-def _signers(phrase: str, node: int):
+NOT_THEIRS = "these words are not this chain's: their sudo is not the chain's sudo"
+
+
+def _signers(phrase: str, node: int, chain_sudo: str):
     """(sudo keypair, the new validator's keypair, its public facts) — in memory only."""
     from substrateinterface import Keypair, KeypairType
 
-    from .keys import _normal, derive, validator_seeds
+    from .keys import _normal, derive, sudo_keypair, validator_seeds
     words = _normal(phrase)
     keys = derive(words, node=node)
     seeds = validator_seeds(words, node=node)
-    sudo = Keypair.create_from_uri(words + "//sudo", ss58_format=42)
+    sudo = sudo_keypair(words, chain_sudo)
+    if sudo is None:
+        raise ChainError(NOT_THEIRS)
     val = Keypair.create_from_seed(seeds.aura.hex(), crypto_type=KeypairType.SR25519, ss58_format=42)
     if val.ss58_address != keys.validator_address:
         raise ChainError("the validator key does not match its address")          # a derivation bug, not the person's
@@ -150,7 +155,7 @@ def add_validator(ops: ChainOps, *, phrase: str, node: int, ask: Ask, ready: Cal
     connected); once it is in the set, finality needs it."""
     if not isinstance(node, int) or isinstance(node, bool) or node < 2:
         raise ChainError("node 1 is the chain's first validator; a node added in a move is 2 or higher")
-    sudo, val, new = _signers(phrase, node)
+    sudo, val, new = _signers(phrase, node, ops.sudo_key())
     if ops.sudo_key() != sudo.ss58_address:
         raise ChainError("these words are not this chain's: their sudo is not the chain's sudo")
     todo = pending_adds(ops, new)
@@ -216,12 +221,10 @@ def remove_validators(ops: ChainOps, *, phrase: str, keep: list[str], ask: Ask, 
     already out of the set is still waited for, so a run killed after its removal landed but before it had
     left the authority sets does not end early. In any case it ends only when no key but `keep`'s is an
     Aura authority or a GRANDPA voter at the finalized head."""
-    from substrateinterface import Keypair
-
-    from .keys import _normal
-    sudo = Keypair.create_from_uri(_normal(phrase) + "//sudo", ss58_format=42)
-    if ops.sudo_key() != sudo.ss58_address:
-        raise ChainError("these words are not this chain's: their sudo is not the chain's sudo")
+    from .keys import sudo_keypair
+    sudo = sudo_keypair(phrase, ops.sudo_key())
+    if sudo is None:
+        raise ChainError(NOT_THEIRS)
     current = ops.validators()
     if not keep:
         raise ChainError("nothing to keep: removing every validator would stop the chain")

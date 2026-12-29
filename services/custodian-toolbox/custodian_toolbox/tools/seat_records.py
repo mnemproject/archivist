@@ -42,6 +42,16 @@ class SeatRefused(ValueError):
     """The seat would not write what the custodian approved, or cannot run as configured."""
 
 
+def seat_tier(params: dict) -> str:
+    """The seat's tier, refused before anything is written when it is not one: the seat would land, and its record in the
+    custodian's main book, the last step, would not."""
+    from physical.app_role import SEAT_TIERS  # noqa: PLC0415
+    tier = params.get("tier", "reader")
+    if tier not in SEAT_TIERS:
+        raise SeatRefused(f"a seat is one of {', '.join(SEAT_TIERS)}, not {tier!r}; nothing was written")
+    return tier
+
+
 class WaitingForAdmission(SeatRefused):
     """A refusal that is not an error: the invite adds one more machine of an existing person and nobody has admitted this
     address yet (docs/design/admit-this-address.md §5). It is still a `SeatRefused` (nothing seats, every caller that
@@ -391,11 +401,13 @@ def plan_seat(*, params: dict, principal: dict, stack: Any, rb_book: str, rb_cha
     checked with `verify`, the sr25519 verifier); the confirmation and the machine's kind (`seat_machine`) are in
     the digest, so a card ticked differently is a different digest."""
     from content.joinpackets import build_whoami  # noqa: PLC0415
+    from ..own_request_book import refuse_rotated  # noqa: PLC0415 — it imports this module
 
     dep = params["deployment"]
     joiner = principal.get("address") or params["packet"]["address"]
     enc_key = params["packet"]["enc_key"]
-    tier = params.get("tier", "reader")
+    tier = seat_tier(params)
+    refuse_rotated(stack, dep, joiner, params["custodian"])       # whatever the deployment names: ch1 is found without it too
     existing = params.get("existing") or None
     pb_uuid = str(existing["book_uuid"]) if existing else NEW_BOOK
     pb_ch = int(existing["channel_id"]) if existing else 0
@@ -424,10 +436,16 @@ def plan_seat(*, params: dict, principal: dict, stack: Any, rb_book: str, rb_cha
         writes.append({"book": "custodian principal book (ch1)", "path": "/members/active/<seat>.yobj",
                        "what": f"operator seat ({tier})"})
 
+    from physical.request_books import request_book_reader  # noqa: PLC0415
+    reader, reader_problem = request_book_reader()
     if own_request_book:
         claimed = next((a["channel"] for a in channel_answers or () if a["said"] == "their request book"), None)
-        writes.append({"book": "their own request book", "path": "/", "what": "made for this joiner; only they and the "
-                       "custodian read it" if claimed is None else f"channel {claimed}, put back on record as theirs. "
+        if reader_problem:
+            raise SeatRefused(f"{reader_problem}; nothing was written")
+        also = f", and this archive's console ({reader}) may read it" if reader else ""
+        who = f"they, the custodian and this archive's console ({reader})" if reader else "they and the custodian"
+        writes.append({"book": "their own request book", "path": "/", "what": f"made for this joiner; only {who} read it"
+                       if claimed is None else f"channel {claimed}, put back on record as theirs{also}. "
                        "Nothing takes it off again: look at what it holds"})
     for a in channel_answers or ():
         if a["said"] == "their principal book":
@@ -448,7 +466,7 @@ def plan_seat(*, params: dict, principal: dict, stack: Any, rb_book: str, rb_cha
             notes.append(f"channel {a['channel']} is said to be none of theirs, and it could not be looked into: if it is their "
                          "request book, a second one is made")
         if a["said"] == "none of theirs" and a["may_be_their_request_book"]:
-            notes.append(f"channel {a['channel']} is said to be none of theirs, but only they and the custodian are on it: "
+            notes.append(f"channel {a['channel']} is said to be none of theirs, but only they and the custodian{', and the console that reads it,' if reader else ''} are on it: "
                          "if it is their request book, a second one is made and what they sent is split between the two")
 
     lo_why = listener_only_refusal(params, invite)
@@ -551,9 +569,12 @@ def plan_seat(*, params: dict, principal: dict, stack: Any, rb_book: str, rb_cha
                 # invite's prefill) against the person's. A mismatch is refused, not only noted on the card.
                 said = declared_identity(principal, None)["names"].get("full_name")
                 if not di.same_name(said, di.person_name(person)):
-                    raise SeatRefused(f"the joiner did not declare the name of {attach}, the person this invite "
-                                      "binds: check who arrived, then revoke the invite or re-file it without "
-                                      "attach_handle; nothing was written")
+                    # short on purpose: the console's secret filter reads twelve plain words in a row as recovery words, and
+                    # it hid the half of this sentence that says what to do (2026-12-28)
+                    what = ("did not declare the name of" if said else "sent no name, and did not declare the name of")
+                    raise SeatRefused(f"the joiner {what} {attach}, who this invite is for. If it is them, ask them to send "
+                                      "the join request again with the name you wrote; if it is not, decline it. "
+                                      "Nothing was written")
             elif inv_mof:
                 pass                              # the person and the confirmation are checked just below
             elif attach not in {c["handle"] for c in cands}:
@@ -710,6 +731,8 @@ def plan_seat(*, params: dict, principal: dict, stack: Any, rb_book: str, rb_cha
                             if k not in ("existing", "source", "principal_copy", "candidates", "attach", "attach_via")}}
     if invite_view is not None:                       # absent → the digest of a plain seat is unchanged
         stable["invite"] = invite_view
+    if own_request_book and reader:                   # likewise: who else reads the book is part of what was approved
+        stable["request_book_reader"] = reader
     said = {"channel_answers": channel_answers} if channel_answers else {}      # absent → every other digest is unchanged
     stable.update(said)
     return {**said, "version": PREVIEW_VERSION, "joiner": joiner, "tier": tier, "whoami": whoami, "directory": dir_view,
@@ -1120,6 +1143,8 @@ def directory_create(ctx: Any, *, deployment: dict, custodian: Optional[str] = N
             from content.book_id import book_uuid as _canonical  # noqa: PLC0415
             if _canonical(raw.mnembook.genesis_hash(), int(existing["channel"])) != str(existing["uuid"]):
                 raise ValueError("not the canonical book for that channel")
+            if hasattr(raw, "finish_book_key"):       # a run that stopped before the book's key names it as existing
+                raw.finish_book_key(str(existing["uuid"]), int(existing["channel"]))
             raw.key_for(str(existing["uuid"]))
             who_cfg = custodian or getattr(ctx.signer, "ss58_address", None)
             actants = getattr(getattr(raw, "mnembook", None), "channel_actants", None)
@@ -1143,8 +1168,11 @@ def directory_create(ctx: Any, *, deployment: dict, custodian: Optional[str] = N
             ledger=system_ledger(raw, deployment.get("custodian_principal_book"),
                                  deployment.get("custodian_principal_channel")))
     except Exception as exc:  # noqa: BLE001
+        made = getattr(exc, "provisioned", None)
         return {"tool": "directory_create", "status": "failed",
-                "reason": f"could not provision the directory book ({type(exc).__name__})"}
+                "reason": f"could not provision the directory book ({type(exc).__name__})" + (
+                    f"; book {made['book_uuid']} (ch{made['channel_id']}) was made without its key: run this again naming it "
+                    "as existing, never a second one" if made else "")}
     placement = _placement_of(raw, book)
     return {"tool": "directory_create", "status": "done", "model": "identity",
             "directory": {"uuid": str(book), "channel": int(channel)},

@@ -75,6 +75,7 @@ class CycleReport:
     superseded: int = 0           # decided elsewhere while this tick worked on it: the other decision stands
     errors: list = field(default_factory=list)
     decisions: list = field(default_factory=list)   # [(uuid, outcome, reason)] for the session log
+    left_to_a_person: list = field(default_factory=list)   # request books this loop may not write to, so did not read
 
     def as_dict(self) -> dict:
         out = self._as_dict()
@@ -82,6 +83,8 @@ class CycleReport:
             out["delegated_asks"] = self.delegated
         if self.agent_notes is not None:          # likewise: only when the lane ran
             out["agent_notes"] = self.agent_notes
+        if self.left_to_a_person:                 # likewise: only when there is one
+            out["left_to_a_person"] = self.left_to_a_person
         return out
 
     def _as_dict(self) -> dict:
@@ -377,6 +380,8 @@ class RequestProcessor:
                     report.errors.append({"uuid": None, "error": "a request book with no uuid was listed: skipped"})
                 elif lane.uuid not in {x.uuid for x in lanes}:
                     lanes.append(lane)
+                    if getattr(lane.book, "left_to_a_person", False):
+                        report.left_to_a_person.append(lane.uuid)
             self._all_books_known = self._all_books_known or not nameless
         except Exception as exc:  # noqa: BLE001
             report.errors.append({"uuid": None, "error": f"the list of request books could not be read "

@@ -46,6 +46,8 @@ def test_the_check_records_what_would_move_and_moves_nothing(m, monkeypatch):
     assert body["available"] and body["code_moves"] and body["latest"] == "0.5.0" and body["behind"] == ["processor"]
     assert up.read_check(m.data)["services"][0]["name"] == "processor"
     assert ins.read(m.data)["services"]["processor"]["version"] == "0.4.0"
+    assert up.due(m.data, NOW)                               # the timer keeps its own day: the page's check is not its look
+    up._write(up.tick_file(m.data), {"at": NOW.isoformat()})
     assert not up.due(m.data, NOW + timedelta(hours=23)) and up.due(m.data, NOW + timedelta(hours=24))
 
 
@@ -250,3 +252,82 @@ def test_a_failed_check_keeps_a_failed_auto_update_blocking(m, monkeypatch):
     applied = []
     line = up.daily(m, now=NOW + timedelta(days=2), run=fetched, apply=lambda *a, **k: applied.append(1))
     assert not applied and "waits until the person" in line
+
+
+# ---- "chain upgrade available": an item of its own, never acted on ---------------------------------------------------
+
+def _chain_at(m, commit):
+    (m.data / "chain").mkdir(parents=True, exist_ok=True)
+    (m.data / "chain" / "build.json").write_text(json.dumps({"commit": commit}))
+
+
+def test_a_release_with_another_metarium_is_reported_with_both_commits_and_moves_nothing(tmp_path):
+    from arann import feed
+    from arann.installed import suite_pin
+    m = manifest(tmp_path)
+    own = suite_pin().metarium_in((feed.REPO_ROOT / "services/arann/arann/local.yaml").read_text())
+    here = {"version": "0.4.0", "commit": NEW}
+    latest = {"version": "0.5.0", "_signed": True, "_signature": "s", "_tag": None, "metarium": {"commit": "e" * 40}}
+    cu = up.chain_upgrade(m, latest, here)               # no build record: the deployment's own arann.yaml says
+    assert (cu["from"], cu["to"], cu["release"], cu["known_older"]) == (own, "e" * 40, "0.5.0", True)
+    assert up.chain_upgrade(m, {**latest, "metarium": {"commit": own}}, here) is None
+    assert up.chain_upgrade(m, {**latest, "_signed": False}, here) is None       # an unsigned word is no word
+    _chain_at(m, "f" * 40)                                                       # a chain built from its own commit
+    cu = up.chain_upgrade(m, latest, here)
+    assert cu["from"] == "f" * 40 and not cu["known_older"] and "check which is newer" in cu["note"]
+    _chain_at(m, "e" * 40)
+    assert up.chain_upgrade(m, latest, here) is None
+    plan = up.Plan("dep", {"from": "0.4.0", "to": "0.4.0", "moves": False}, None, chain_upgrade=cu)
+    assert plan.behind() == [] and "chain upgrade available" in plan.render() and "nothing to move" in plan.render()
+    assert up.plan_id(plan) == up.plan_id(up.Plan("dep", plan.code, None))
+
+
+def _releases(own, *, at, signed=True):
+    """0.3.0 pinned 3…, 0.4.0 this checkout's own, 0.5.0 pins 5…, 0.6.0 pins 6…: the signed description of `at`."""
+    pins = {"0.3.0": "3" * 40, "0.4.0": own, "0.5.0": "5" * 40, "0.6.0": "6" * 40}
+    rows = [{"version": v, "metarium": {"commit": c}} for v, c in reversed(pins.items()) if v < at]
+    return {"version": at, "_signed": signed, "_signature": "s", "_tag": None, "metarium": {"commit": pins[at]},
+            "history": {"complete": True, "releases": rows}}
+
+
+def test_the_chain_is_offered_an_upgrade_from_what_its_node_runs_now(tmp_path):
+    from arann import feed
+    from arann.installed import suite_pin
+    m = manifest(tmp_path)
+    own = suite_pin().metarium_in((feed.REPO_ROOT / "services/arann/arann/local.yaml").read_text())
+    here = {"version": "0.4.0", "commit": NEW}
+
+    def runs(commit):
+        (m.data / "chain" / "running.json").write_text(json.dumps({
+            "format": "arann-chain-node/1", "program": "p", "sha256": "1" * 64, "build": "b", "commit": commit}))
+
+    def item(at, **kw):
+        cu = up.chain_upgrade(m, _releases(own, at=at, **kw), here)
+        return cu and (cu["from"][:1], cu["to"], cu["known_older"])
+    _chain_at(m, "3" * 40)                                              # never upgraded: what its genesis was made from
+    assert item("0.4.0") == ("3", own, True) and item("0.5.0") == ("3", "5" * 40, True)
+    assert item("0.4.0", signed=False) == ("3", own, False)             # an unsigned history proves nothing
+    runs(own)                                                           # upgraded once; build.json still says 3…
+    assert item("0.4.0") is None and item("0.5.0") == (own[0], "5" * 40, True)
+    runs("5" * 40)                                                      # then the Archivist went back from 0.5.0 to 0.4.0
+    assert up.chain_upgrade(m, None, here)["known_older"] is False
+    assert item("0.4.0") == ("5", own, False) and item("0.3.0") == ("5", own, False)
+    assert item("0.5.0") is None and item("0.6.0") == ("5", "6" * 40, True)
+    same = {**_releases(own, at="0.4.0"), "metarium": {"commit": "5" * 40}}                   # this release is not before itself
+    assert up.chain_upgrade(m, same, here)["known_older"] is False
+    for body in ("{", "[]", "null", '{"commit": 1}', '{"commit": "short"}', "{}"):       # unknown: never the genesis build
+        (m.data / "chain" / "running.json").write_text(body)
+        assert item("0.4.0") is None and item("0.5.0") is None, body
+    (m.data / "chain" / "running.json").write_bytes(b"\xff\xfe")
+    assert item("0.5.0") is None
+    (m.data / "chain" / "running.json").unlink()
+    (m.data / "chain" / "running.json").symlink_to(tmp_path / "gone")
+    assert item("0.5.0") is None
+
+
+def test_a_joined_nodes_chain_is_not_this_archives_to_upgrade(tmp_path, monkeypatch):
+    from arann import joinnode
+    m = manifest(tmp_path)
+    monkeypatch.setattr(joinnode, "is_joined", lambda root: True)
+    latest = {"version": "0.5.0", "_signed": True, "_signature": "s", "_tag": None, "metarium": {"commit": "e" * 40}}
+    assert up.chain_upgrade(m, latest, {"version": "0.4.0", "commit": NEW}) is None

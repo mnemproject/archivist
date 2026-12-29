@@ -26,7 +26,7 @@ CEILING = {
     "services/custodian-toolbox/custodian_toolbox/tools/machine_reads.py": 7,
     "services/custodian-toolbox/custodian_toolbox/tools/onboarding.py": 3,
     "services/custodian-toolbox/custodian_toolbox/tools/seat_records.py": 1,
-    "services/physical/physical/policy.py": 1,
+    "services/physical/physical/policy.py": 2,      # the 1.x type name, and the read-both of an address entry's link
     "services/postoffice/postoffice/senders.py": 2,
 }
 SKIP = ("/tests/", "/test_", "/.venv/", "/node_modules/", "/_wheels/", "/.claude/")

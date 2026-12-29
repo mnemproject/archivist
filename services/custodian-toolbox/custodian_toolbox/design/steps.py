@@ -139,6 +139,9 @@ class Run:
             raise Blocked(f"channel {channel} is older than this job, so it is not what {op} made")
         if not filed and (channel in self.w.protected() or not self.client.is_never_anchored(channel)):
             raise Blocked(f"channel {channel} is in use already, so it is not what {op} made")
+        # `find` looked at the notes itself; a channel that the custodian named was not looked at yet
+        if not filed and self.job["made"].get(op, {}).get("named") and channel in self.requests_notes()[0]:
+            raise Blocked(f"channel {channel} was made for another request, so it is not what {op} made")
         if not self.w.ours(channel):
             raise Blocked(f"channel {channel} is not this custodian's")
 
@@ -186,6 +189,16 @@ class Run:
                     or not self.w.ours(ch) or not self.client.is_never_anchored(ch):
                 continue
             (further if self.client.book_uuid_of(ch) else found).append(ch)
+        if found or further:                           # read after the search: a note is there before its channel is
+            self.w.reload()
+            named, open_ = self.requests_notes()
+            found, further = ([c for c in some if c not in named and not self.w.registrations(c)]
+                              for some in (found, further))
+            maybe = [c for c in found if any(n["since"] < c and n.get("parent") == want for n in open_)]
+            if maybe:
+                raise Look(f"channel {', '.join(map(str, maybe))} may be the one made for {op}, or one that another request "
+                           "was making when it stopped. Nothing proves which. Say landed with its number if this design made "
+                           "it, or not_landed", op)
         if len(found) + len(further) > 1 or further:
             raise Look(f"more than one new channel could be the one made for {op}, or one was taken further by another "
                        f"call (channels {', '.join(map(str, found + further))})", op)
@@ -193,6 +206,12 @@ class Run:
             self.note(op, found[0])
             return found[0]
         return None
+
+    def requests_notes(self) -> tuple:
+        """What the ledger, as it was last read, says of channels made for other requests (`physical.channel_note`): the ones that
+        are named, and the notes of tries that may have made one and did not say which."""
+        notes = self.w.ledger.list_channel_notes()
+        return {n["channel_id"] for n in notes if n.get("channel_id")}, [n for n in notes if not n.get("channel_id")]
 
     def book_uuid(self, step: dict) -> str:
         return acts.book_id(self.client, self.at({"made": step["op"]}))
@@ -204,6 +223,10 @@ class Run:
     def in_ring(self, book: str) -> bool:
         """Does the hand hold a key of the book's OWN (never a shared default)?"""
         return str(book) in set(self.stack.keyring.book_uuids())
+
+    def has_key(self, book: str) -> bool:
+        """`in_ring`, after fetching a key that another copy of this hand made and saved. Raises when it cannot tell."""
+        return self.in_ring(book) or (self.stack.find_book_key(book) is not None and self.in_ring(book))
 
     def persist(self, book: str) -> None:
         """Put the key in its durable home and be sure of it; raises when it is not there."""
@@ -218,7 +241,7 @@ class Run:
             raise RuntimeError("the new key did not read back from where it is kept")
 
     def is_saved(self, book: str) -> bool:
-        if not self.in_ring(book):
+        if not self.has_key(book):
             return False
         if self.save_keys is not None:
             return True                                # `persist` raised unless its durable home took it
@@ -233,15 +256,16 @@ class Run:
         return bool(self.key_paths())
 
     def is_escrowed(self, book: str) -> bool:
-        """Is the key's sealed copy in the custodian's escrow home? True where the archive keeps no escrow."""
+        """Is this key's sealed copy in the custodian's escrow home? True where the archive keeps no escrow."""
         if not getattr(self.stack, "escrow", None):
             return True
-        from content.escrow import escrow_leaf_path  # noqa: PLC0415
-        home = self.stack.escrow_home()
-        if home is None:
+        if self.stack.escrow_home() is None:
             return False
-        _base, missing = self.stack.plan_escrow(home)
-        return escrow_leaf_path(book) not in missing
+        held = self.stack._escrow_holds(book)
+        if held is not None and self.in_ring(book) and held != self.stack.keyring.key_for(book):
+            raise Blocked("the escrow holds another key for the new book than this hand does. Nothing was changed: "
+                          "compare them with ops/keyring-escrow.py check")
+        return held is not None
 
     # ---- preconditions ----
     def same_places(self, step: dict) -> None:
@@ -625,24 +649,22 @@ def _mint_holds(run: Run, step: dict) -> bool:
 
 
 def _mint_write(run: Run, step: dict) -> int:
-    """Mint once, save, and be sure. A key the hand holds but its durable home lacks is saved again, never replaced:
-    something may already be sealed under it."""
-    book, ch, minted = run.book_uuid(step), run.at({"made": step["op"]}), not run.in_ring(run.book_uuid(step))
-    if minted:
+    """Mint once, save, and be sure. The mint takes the key the book already has, from the saved keyring or the escrow; a
+    key the hand holds but its durable home lacks is saved again, never replaced: something may already be sealed under it."""
+    book, ch, held = run.book_uuid(step), run.at({"made": step["op"]}), run.has_key(run.book_uuid(step))
+    if not held:
         if run.w.registrations(ch) or not run.client.is_never_anchored(ch):
-            raise Look(f"channel {ch} is already in use, but this hand has no key for it: find the key, never make "
-                       f"another")
-        run.stack.mint_book_key(book)
+            raise Look(f"channel {ch} is already in use, but no key for it is in the keyring or the escrow: find the key, "
+                       f"never make another")
+        run.stack.mint_book_key(book)                  # its escrow copy is filed first, in its one commit, or it raises
+        run.persist(book)
+        return step["writes"]
+    filed = not run.is_escrowed(book)
+    if filed and run.stack.settle_escrow(book, run.stack.keyring.key_for(book), converge=True) != \
+            run.stack.keyring.key_for(book):
+        raise Blocked("another copy of this hand filed another key for the new book: look at it before going on")
     run.persist(book)
-    if minted and run.is_escrowed(book):
-        return step["writes"]                          # minting files the escrow copy in its one commit
-    if minted or not run.is_escrowed(book):
-        if not minted:
-            run.stack.flush_escrow()
-        if not run.is_escrowed(book):
-            raise RuntimeError("the new key is saved, but its escrow copy could not be filed")
-        return 1
-    return 0
+    return int(filed)
 
 
 def _custody_holds(run: Run, step: dict) -> bool:
@@ -905,7 +927,8 @@ def _dropped(run: Run, step: dict) -> bool:
         ch = run.at(step["at"])
     except Blocked:
         return True
-    return run.w.namespace(ch) is None or not run.w.inside(ch)
+    # one that a project was recorded in stays (`_drop_ready`), so its list has to be right
+    return run.w.namespace(ch) is None or not (run.w.inside(ch) or run.w.projects_in(ch))
 
 
 def _hand_on(run: Run, step: dict) -> bool:
@@ -940,9 +963,11 @@ def _nothing_to_list(run: Run, step: dict) -> bool:
     return _children_holds(run, next(s for s in _group(run, step) if s["do"] == "write_children"))
 
 
+# On EVERY namespace an open note in the ledger goes before the seat and is closed after it (`physical.temporary_seat`,
+# `governance._seated_on_namespace`): without one, a seat an abandoned design left on looks given on purpose. A plan from
+# before that has no note steps for a namespace that is not sealed, and is built and undone as it is.
 # A SEALED namespace: the custodian takes a seat there only to list a new book, on a person's approval of this very design
-# (`design_start(sealed_namespace_ok=True)`), and a seat it happens to hold is no approval. An open note in the ledger
-# goes before the seat and is closed after it (`physical.temporary_seat`, `governance._write_namespace_records_seated`).
+# (`design_start(sealed_namespace_ok=True)`), and a seat it happens to hold is no approval.
 
 def _my_note(run: Run, ch: int) -> Optional[dict]:
     from physical.temporary_seat import temporary_seat_uuid  # noqa: PLC0415
@@ -959,6 +984,13 @@ def is_noted(run: Run, op: str) -> bool:
     return run.plan_step(op, "note_hand") is not None
 
 
+def seat_in_undo(run: Run, op: str) -> bool:
+    """May an undo take this group's seat too? With a note only where the plan says so: not on a sealed namespace, nor
+    in a plan from before every seat was noted."""
+    note = run.plan_step(op, "note_hand")
+    return note is None or note.get("in_undo") is True
+
+
 def _late(run: Run, step: dict) -> bool:
     """Was a seat asked for whose answer was lost, and never seen since? It may still land, so its note stays open for the
     next approved write to find."""
@@ -966,6 +998,8 @@ def _late(run: Run, step: dict) -> bool:
 
 
 def _note_hand_holds(run: Run, step: dict) -> bool:
+    if _dropped(run, step):
+        return True
     if note_is_open(run, step):
         return True
     if _hand_on(run, step):                            # with no note at all it was given on purpose since the plan: it stays
@@ -1078,6 +1112,13 @@ def _children(run: Run, step: dict) -> tuple:
     return book, put, drop
 
 
+def _recorded_elsewhere(run: Run, here: set) -> set:
+    """Projects the ledger has in a namespace that is none of `here`: a copy of their details found here is an old one."""
+    from physical.app_registry import project_id_of  # noqa: PLC0415
+    return {project_id_of(p) for p in run.w.ledger.list_projects() if (p.get("status") or "active") == "active"
+            and channel_of(p.get("namespace_channel")) not in (None, *here)}
+
+
 def _manifests(run: Run, step: dict, book: Any) -> list:
     """The project manifests the old namespace's book holds and the new one's does not yet."""
     from physical.namespace_book import list_manifests  # noqa: PLC0415
@@ -1086,6 +1127,7 @@ def _manifests(run: Run, step: dict, book: Any) -> list:
         return []
     path = run.plan_step(step["at"]["made"], "file_namespace")["path"]
     have = {m["project_id"] for m in list_manifests(book) if channel_of(m.get("namespace_channel")) == ch}
+    have |= _recorded_elsewhere(run, {old["channel"], ch})
     return [contents.manifest_at(m, path, ch) for m in contents.manifests_of(run.w, old["channel"], old["book_uuid"])
             if m["project_id"] not in have]
 
@@ -1097,7 +1139,7 @@ def _children_holds(run: Run, step: dict) -> bool:
     _book, put, drop = _children(run, step)
     if _manifests(run, step, _book):
         return False
-    if (put or drop) and step.get("undo") and (is_noted(run, step["op"]) or run.w.sealed_over(run.at(step["at"]))):
+    if (put or drop) and step.get("undo") and (not seat_in_undo(run, step["op"]) or run.w.sealed_over(run.at(step["at"]))):
         raise Keep("the custodian's seat there went with a note (the namespace is sealed, or an earlier run left its seat on), "
                    "and an undo takes no such seat: that namespace's own list stays as it is")
     return not put and not drop
@@ -1176,9 +1218,12 @@ def _going(run: Run, step: dict) -> int:
     if why:
         raise Blocked(why)
     run.empty(ch)
-    if step.get("group") and run.w.projects_in(ch):
-        raise Blocked(f"a project was recorded in the old namespace (channel {ch}) since the plan was approved: record it in the "
-                      "new one, then resume")
+    named = run.w.projects_named(ch)
+    if named and step.get("group"):
+        raise Blocked(f"a project was recorded in the old namespace (channel {ch}) since the plan was approved ({named}): record "
+                      "it in the new one, then resume")
+    if named:
+        raise Blocked(f"the namespace (channel {ch}) is where {named} is recorded: record that in another one, then resume")
     return ch
 
 
@@ -1375,6 +1420,11 @@ def _drop_ready(run: Run, step: dict) -> None:
         return
     elif run.w.inside(ch) or run.client.namespace_child_count(ch):
         raise Keep("something is still in it")
+    elif not step.get("group") and (named := run.w.projects_named(ch)):
+        if _drop_begun(run, step, ch):                 # out of the tree already: it is finished, never left like that
+            raise Blocked(f"the new namespace (channel {ch}) is out of the tree already, and {named} was recorded in it since: "
+                          "record that in another one, then resume")
+        raise Keep("a project was recorded in it since")    # goes out in the reply, so it names none
     if step.get("group"):                              # made in place of an old one: one of the two has to stay
         if not stands(run, int(step["op"].split("/")[1])):
             raise Keep("the old namespace was not put back, so the new one stays")

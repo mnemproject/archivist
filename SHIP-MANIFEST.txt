@@ -1,7 +1,7 @@
 Public snapshot manifest
 
-commit: 57adab3a97ffea5930726aafc13d56c5eabf5fe6
-files: 1939 (plus this manifest)
+commit: f34a8908b87a03ca1b889223763e402a24d959fe
+files: 2016 (plus this manifest)
 scan: passed (release mode)
 built-in checks: secret patterns, home-path, email-address, gcp-project-id, gcp-project-number, gcp-service-account, gcs-bucket, private-ip
 scan corpus: 41 generic phrases

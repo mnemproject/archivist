@@ -39,11 +39,13 @@ def manifests_of(w: Any, channel: int, book_uuid: str) -> list:
 
 
 def manifest_at(m: dict, path: str, channel: int) -> dict:
-    """The same manifest, of the namespace that takes over."""
+    """The same manifest, of the namespace that takes over: every field it carries stays (its status and history above all:
+    an archived project stays archived), and only what names the namespace changes."""
     from physical.app_registry import build_manifest  # noqa: PLC0415
-    return build_manifest(m["project_id"], m.get("display_name") or m["project_id"], namespace=path,
-                          namespace_channel=int(channel), books=m.get("books") or (), owner=m.get("owner"),
-                          origin_request=m.get("origin_request"), created_at=m.get("created_at"))
+    fresh = build_manifest(m["project_id"], m.get("display_name") or m["project_id"], namespace=path,
+                           namespace_channel=int(channel), books=m.get("books") or ())
+    return {**fresh, **{k: v for k, v in m.items() if k != "ytype_version"},
+            **{k: fresh[k] for k in ("namespace", "namespace_channel", "description")}}
 
 
 def seats_on(w: Any, channel: int) -> dict:

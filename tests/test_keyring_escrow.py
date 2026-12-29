@@ -11,7 +11,7 @@ import pytest
 
 from _metarium_fake import MetariumFake
 from bootstrap.plan import default_config
-from bootstrap.stack import build_stack
+from bootstrap.stack import EscrowRefused, build_stack
 from content.escrow import (EscrowConfig, escrow_leaf_path, home_grant_path, home_grant_yobj, open_keyring,
                             recovery_keypair_from_seed)
 
@@ -170,31 +170,19 @@ def test_a_per_book_ring_persisted_out_of_band_refuses_without_escrow(tmp_path):
     assert bk not in s.keyring.book_uuids()                           # refused BEFORE anything was minted
 
 
-def test_a_failed_filing_keeps_the_book_and_the_pending_entry_and_the_next_mint_heals(tmp_path, monkeypatch,
-                                                                                     caplog):
+def test_a_filing_that_fails_makes_no_key_and_says_what_is_left_and_the_next_run_finishes(tmp_path, monkeypatch):
     from content.databook import Databook
     s = _stack(tmp_path)
     r = _found(s)
-    real = Databook.anchor
-    calls = {"n": 0}
-
-    def flaky(self, **kw):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise RuntimeError("simulated CAS loss")
-        return real(self, **kw)
-
-    monkeypatch.setattr(Databook, "anchor", flaky)
-    with caplog.at_level(logging.ERROR, logger="mnem.stack"):
-        cid, bk, key = s.provision_book(CUST, signer=CUST)       # the BOOK is still created (D2)
-    assert s.key_for(bk) == key and bk in s.escrow_pending
-    assert "keyring escrow" in caplog.text and "FAILED" in caplog.text
-    # the failure did not report success
+    cid, bk = s.create_book(CUST, signer=CUST)
+    with monkeypatch.context() as m:
+        m.setattr(Databook, "anchor", lambda self, **kw: (_ for _ in ()).throw(RuntimeError("simulated CAS loss")))
+        with pytest.raises(LookupError, match="simulated CAS loss.*not kept and nothing is sealed.*again finishes"):
+            s.mint_book_key(bk)
+    assert bk not in s.keyring.book_uuids() and s.escrow_pending == []
     assert escrow_leaf_path(bk) not in _home(s, r["inv_cid"], r["inv_book_uuid"]).leaf_map()
-    cid2, bk2, key2 = s.provision_book(CUST, signer=CUST)       # the next mint flushes BOTH
-    assert s.escrow_pending == []
-    keys = _open_with_words(s, r["inv_cid"], r["inv_book_uuid"])["keys"]
-    assert keys[bk] == key and keys[bk2] == key2
+    key = s.mint_book_key(bk)
+    assert _open_with_words(s, r["inv_cid"], r["inv_book_uuid"])["keys"][bk] == key == s.key_for(bk)
 
 
 def test_an_entry_dropped_by_a_stale_writer_is_refiled_on_the_next_flush(tmp_path):
@@ -218,18 +206,40 @@ def test_an_entry_dropped_by_a_stale_writer_is_refiled_on_the_next_flush(tmp_pat
     assert _open_with_words(s, home_cid, home_bk)["keys"][bk] == key
 
 
-def test_a_re_mint_supersedes_the_stale_escrow_entry(tmp_path):
-    """project_flow's adopt-or-complete repair re-mints a book whose first key was lost before the keyring
-    persisted. The first mint already escrowed key 1; the re-mint must REPLACE it, or a words-only recovery
-    opens a key that seals nothing."""
+def test_a_book_whose_key_was_never_saved_gets_the_same_key_again(tmp_path):
+    """project_flow's adopt-or-complete repair mints for a book whose first key was lost before the keyring was saved. The
+    first mint already escrowed it, so the repair takes that one: a book never gets a second key."""
     s = _stack(tmp_path)
     r = _found(s)
     cid, bk, first = s.provision_book(CUST, signer=CUST)
-    _lose_key(s, bk)                                      # the crash: key 1 never reached the keyring
-    second = s.mint_book_key(bk)                                 # the repair re-mint
-    assert second != first and s.escrow_pending == []
-    keys = _open_with_words(s, r["inv_cid"], r["inv_book_uuid"])["keys"]
-    assert keys[bk] == second
+    _lose_key(s, bk)                                      # the crash: the key never reached the keyring
+    at = s.mnembook.channel_custodian_metadata(r["inv_cid"])
+    assert s.mint_book_key(bk) == first == s.key_for(bk) and s.escrow_pending == []
+    assert s.mnembook.channel_custodian_metadata(r["inv_cid"]) == at              # and nothing was written
+
+
+def test_a_flush_never_replaces_an_entry(tmp_path, caplog):
+    s = _stack(tmp_path)
+    r = _found(s)
+    _cid, bk, first = s.provision_book(CUST, signer=CUST)
+    s.keyring.set(bk, b"x" * 32)
+    s.escrow_pending = [bk]
+    with caplog.at_level(logging.ERROR, logger="mnem.stack"):
+        s.flush_escrow()
+    assert s.escrow_pending == [bk] and "ANOTHER key" in caplog.text
+    assert _open_with_words(s, r["inv_cid"], r["inv_book_uuid"])["keys"][bk] == first
+    with pytest.raises(ValueError, match="keyring conflict"):
+        s.mint_book_key(bk)
+
+
+def test_a_filing_planned_on_an_empty_home_is_refused_when_there_is_a_root_after_all(tmp_path):
+    from content.escrow import ESCROWED_KEY_YTYPE, escrow_key_yobj
+    s = _stack(tmp_path)
+    r = _found(s)
+    home = (r["inv_cid"], r["inv_book_uuid"])
+    leaf = escrow_key_yobj("bk", b"k" * 32, home_book_uuid=home[1], home_key=r["inv_key"])
+    with pytest.raises(Exception, match="Mismatch"):
+        s.apply_escrow(home, "", {escrow_leaf_path("bk"): (leaf, ESCROWED_KEY_YTYPE, "bk")})
 
 
 def test_a_key_the_keyring_never_got_is_taken_from_the_escrow(tmp_path, monkeypatch):
@@ -279,13 +289,28 @@ def test_a_key_that_landed_before_the_error_is_settled(tmp_path, monkeypatch):
     assert s.settle_escrow("bk", b"o" * 32) == b"o" * 32
 
 
-def test_a_key_dropped_from_the_escrow_as_it_is_made_says_so(tmp_path, monkeypatch):
+def test_a_save_that_is_refused_leaves_no_key_behind_and_other_books_can_be_saved(tmp_path, monkeypatch):
     s = _stack(tmp_path)
     _found(s)
-    monkeypatch.setattr(type(s), "settle_escrow", lambda self, uuid, key: key)
-    with pytest.raises(LookupError, match="left the escrow"):
-        s.mint_book_key_once("bk")
-    assert "bk" not in s.keyring.book_uuids()
+    _cid, bk = s.create_book(CUST, signer=CUST)
+    with monkeypatch.context() as m:
+        m.setattr(type(s), "save_keyring", lambda self, *a, **k: (_ for _ in ()).throw(ValueError("refused")))
+        with pytest.raises(ValueError, match="refused"):
+            s.mint_book_key(bk)
+    assert bk not in s.keyring.book_uuids()
+    _cid, _other, key = s.provision_book(CUST, signer=CUST)
+    assert key and s.mint_book_key(bk) == s.escrowed_key(bk)          # the one that was filed
+
+
+def test_a_saved_keyring_that_cannot_be_read_makes_nothing(tmp_path):
+    s = _stack(tmp_path)
+    _found(s)
+    with open(s.keyring_paths[0], "w") as f:
+        f.write("{")
+    before = s.mnembook._client._cid
+    with pytest.raises(LookupError, match="saved keyring could not be read"):
+        s.provision_book(CUST, signer=CUST)
+    assert s.mnembook._client._cid == before
 
 
 def test_a_key_that_cannot_be_settled_is_in_no_keyring(tmp_path, monkeypatch):
@@ -299,7 +324,7 @@ def test_a_key_that_cannot_be_settled_is_in_no_keyring(tmp_path, monkeypatch):
     monkeypatch.setattr(s.mnembook, "principal_channel_of", lambda *_a: None)
     with pytest.raises(LookupError, match="cannot be read"):
         s.settle_escrow("bk", b"o" * 32)
-    with pytest.raises(LookupError, match="cannot be read"):
+    with pytest.raises(LookupError, match="holds escrow records, so there may be one"):
         s.escrowed_key("bk")                                      # never "there is none"
 
 
@@ -348,11 +373,12 @@ def test_every_production_key_mint_goes_through_mint_book_key():
                     offenders.append(f"{path.relative_to(REPO)}::{fn.name}")
     # PQ4: `adopt_successor` pins the NEW HOME KEY, which is no book key to escrow: it is granted v2 to the PQ seed and
     # reopened from the chain before it is set. `merge_escrowed` sets keys it has just read from the escrow, so each is
-    # escrowed already (tests of both in services/bootstrap/tests/test_home_successor.py). So does `take_escrowed_key`.
+    # escrowed already (tests of both in services/bootstrap/tests/test_home_successor.py). `_hold_key` keeps what
+    # `mint_book_key` settled or `take_escrowed_key` read; `refresh_keyring` takes keys another process saved.
     assert sorted(set(offenders)) == ["services/bootstrap/bootstrap/home_move.py::adopt_successor",
                                       "services/bootstrap/bootstrap/home_move.py::merge_escrowed",
-                                      "services/bootstrap/bootstrap/stack.py::mint_book_key",
-                                      "services/bootstrap/bootstrap/stack.py::take_escrowed_key"], offenders
+                                      "services/bootstrap/bootstrap/stack.py::_hold_key",
+                                      "services/bootstrap/bootstrap/stack.py::refresh_keyring"], offenders
 
 
 def test_build_live_stack_escrows_by_default_from_its_signer(monkeypatch):
@@ -453,7 +479,7 @@ def test_the_escrow_anchor_is_pinned_and_never_clobbers_another_writer(tmp_path)
     assert "/keyring/other.yobj" in _home(s, *home).leaf_map()  # the other writer's leaf survived
 
 
-def test_a_read_back_that_does_not_match_keeps_the_books_pending(tmp_path, monkeypatch, caplog):
+def test_a_read_back_that_does_not_match_makes_no_key(tmp_path, monkeypatch):
     from content.databook import Databook
     s = _stack(tmp_path)
     _found(s)
@@ -463,31 +489,32 @@ def test_a_read_back_that_does_not_match_keeps_the_books_pending(tmp_path, monke
         raw = real(self, path)
         if "/keyring/escrow/" in path:
             y = json.loads(raw)
-            y["sealed"] = "00" + y["sealed"][2:]
+            y["sealed"] = f"{int(y['sealed'][:2], 16) ^ 0xff:02x}" + y["sealed"][2:]     # always another byte
             return json.dumps(y).encode()
         return raw
 
     monkeypatch.setattr(Databook, "read_public", lying)
-    with caplog.at_level(logging.ERROR, logger="mnem.stack"):
-        _c, bk, _k = s.provision_book(CUST, signer=CUST)
-    assert bk in s.escrow_pending and "did not read back" in caplog.text
+    held = s.keyring.book_uuids()
+    with pytest.raises(Exception, match="does not open with this home key"):
+        s.provision_book(CUST, signer=CUST)
+    assert s.keyring.book_uuids() == held
 
 
-def test_an_unreachable_home_is_logged_not_silent(tmp_path, caplog):
+def test_an_unreachable_home_refuses_before_a_channel_is_made(tmp_path):
     s = _stack(tmp_path)
     r = _found(s)
     s.mnembook._client.actants[r["inv_cid"]].discard(CUST)      # the custodian lost its seat in its own book
-    with caplog.at_level(logging.ERROR, logger="mnem.stack"):
-        _c, bk, _k = s.provision_book(CUST, signer=CUST)
-    assert bk in s.escrow_pending and "CANNOT FILE (custodian-not-seated)" in caplog.text
+    before = s.mnembook._client._cid
+    with pytest.raises(LookupError, match="custodian-not-seated"):
+        s.provision_book(CUST, signer=CUST)
+    assert s.mnembook._client._cid == before
 
 
-def test_a_minted_key_for_a_book_not_on_this_chain_stays_pending(tmp_path, caplog):
-    s = _stack(tmp_path)
-    _found(s)
-    with caplog.at_level(logging.ERROR, logger="mnem.stack"):
+def test_a_book_the_chain_does_not_show_gets_no_key_while_founding(tmp_path):
+    s = _stack(tmp_path)                                         # a node that is behind, or another chain's book
+    with pytest.raises(LookupError, match="may be behind"):
         s.mint_book_key("not-a-chain-book")
-    assert s.escrow_pending == ["not-a-chain-book"] and "not on this chain" in caplog.text
+    assert s.keyring.book_uuids() == [] and s.escrow_pending == []
 
 
 def test_d3_refuses_before_any_channel_is_created(tmp_path):
@@ -528,3 +555,396 @@ def test_join_accept_uses_the_guard_on_its_existing_path():
     src = inspect.getsource(onboarding._join_accept)
     branch = src[src.index("if existing:"):src.index("else:", src.index("if existing:"))]
     assert 'refuse_escrow_home(stack, book_uuid, where="join_accept")' in branch
+
+
+def test_a_key_saved_in_one_place_only_is_saved_in_all_before_it_is_used(tmp_path, monkeypatch):
+    from content.keyring import KeyRing
+    s = _stack(tmp_path)
+    _found(s)
+    first, second = str(tmp_path / "one-test-keyring.json"), str(tmp_path / "two-test-keyring.json")
+    s.keyring.save(first)
+    s.keyring.save(second)
+    s.keyring_paths = (first, second)
+    _cid, bk = s.create_book(CUST, signer=CUST)
+    real = KeyRing.save
+
+    def save(self, path, *a, **k):
+        if path == second:
+            raise OSError("the backup is not there")
+        return real(self, path, *a, **k)
+    with monkeypatch.context() as m:
+        m.setattr(KeyRing, "save", save)
+        for ask in (s.mint_book_key, s.mint_book_key, s.find_book_key, lambda b: (s.refresh_keyring(), s.mint_book_key(b))):
+            with pytest.raises(OSError):
+                ask(bk)
+            assert bk not in s.keyring.book_uuids()
+        s.keyring.save(first, merge=True)                         # takes the key in from the file, by the side door
+        assert bk in s.keyring.book_uuids()
+        for ask in (s.find_book_key, s.mint_book_key):
+            with pytest.raises(OSError):
+                ask(bk)
+    key = s.find_book_key(bk)
+    assert key == s.escrowed_key(bk) and all(KeyRing.load(p).key_for(bk) == key for p in (first, second))
+
+
+def test_a_refused_save_while_founding_leaves_nothing_pending(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    with monkeypatch.context() as m:
+        m.setattr(type(s), "save_keyring", lambda self, *a, **k: (_ for _ in ()).throw(ValueError("refused")))
+        with pytest.raises(ValueError, match="refused"):
+            s.mint_book_key(s.create_book(CUST, signer=CUST)[1])
+    assert s.escrow_pending == []
+    _found(s)
+    assert s.escrow_pending == []
+
+
+def test_a_book_with_content_gets_no_key_while_the_escrow_home_is_not_found(tmp_path):
+    s = _stack(tmp_path)
+    r = _found(s)
+    _cid, bk, _k = s.provision_book(CUST, signer=CUST)
+    book = s.open_book(bk, _cid, key=s.key_for(bk))
+    book.file_leaf("/a.txt", b"x", signer=CUST)
+    book.anchor(signer=CUST, committed_at="t")
+    _lose_key(s, bk)
+    s.escrow = EscrowConfig(custodian="5somebodyelse", signer=CUST, recovery_public=PUB)
+    with pytest.raises(LookupError, match="No key was made"):
+        s.mint_book_key(bk)
+
+
+def test_a_failed_filing_of_a_key_in_use_says_to_keep_it(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    _found(s)
+    s.escrow, cfg = False, s.escrow
+    _cid, bk, key = s.provision_book(CUST, signer=CUST)
+    s.escrow = cfg
+    monkeypatch.setattr(type(s), "apply_escrow", lambda self, *a, **k: (_ for _ in ()).throw(RuntimeError("down")))
+    with pytest.raises(LookupError, match="still holds the key: keep it"):
+        s.mint_book_key(bk)
+    assert s.key_for(bk) == key
+
+
+def test_an_unfinished_book_never_takes_the_rings_shared_key(tmp_path):
+    from content.keyring import KeyRing
+    s = _stack(tmp_path)
+    _found(s)
+    s.keyring = KeyRing(dict(s.keyring._keys), default=b"d" * 32)
+    cid, bk = s.create_book(CUST, signer=CUST)
+    key = s.finish_book_key(bk, cid)
+    assert key != b"d" * 32 and key == s.key_for(bk) == s.escrowed_key(bk)
+
+
+def test_a_mark_left_by_a_refused_save_never_makes_the_shared_key_a_books_own(tmp_path):
+    from content.keyring import KeyRing
+    s = _stack(tmp_path)
+    _found(s)
+    s.keyring = KeyRing(dict(s.keyring._keys), default=b"d" * 32)
+    _cid, bk = s.create_book(CUST, signer=CUST)
+    s.half_saved.add(bk)
+    s.find_book_key(bk)
+    assert bk not in s.keyring.book_uuids()
+
+
+# ---- no principal book on the chain: an archive without an escrow home, or a home that was not found ----
+
+def _no_pointer(s, monkeypatch):
+    monkeypatch.setattr(s.mnembook, "principal_channel_of", lambda *_a: None)
+
+
+def _refused(s, monkeypatch, match):
+    """No key, and nothing written: no channel, no key in the ring, no file changed, no filing. By every way in."""
+    _cid, bk = s.create_book(CUST, signer=CUST)
+    chain, held = s.mnembook._client, s.keyring.book_uuids()
+    channels, roots = chain._cid, dict(chain.custodian_metadata)
+    files = {p: open(p).read() for p in s.keyring_paths if os.path.exists(p)}
+    for ask in (lambda: s.provision_book(CUST, signer=CUST), lambda: s.mint_book_key(bk), lambda: s.find_book_key(bk),
+                lambda: s.finish_book_key(bk, _cid)):
+        with pytest.raises(LookupError, match=match):
+            ask()
+    assert chain._cid == channels and dict(chain.custodian_metadata) == roots and s.keyring.book_uuids() == held
+    assert {p: open(p).read() for p in files} == files and s.escrow_pending == []
+
+
+def test_a_home_that_is_not_found_but_was_filed_in_refuses(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    _found(s)
+    _no_pointer(s, monkeypatch)
+    _refused(s, monkeypatch, "holds escrow records, so there may be one")
+
+
+def test_the_refusal_says_how_the_custodian_gets_its_own_home_back_and_that_works(tmp_path):
+    s = _stack(tmp_path)
+    home = _found(s)["inv_cid"]
+    s.mnembook._client.inventory_channel.pop(CUST)
+    with pytest.raises(LookupError) as exc:
+        s.provision_book(CUST, signer=CUST)
+    said = str(exc.value)
+    assert said.index("ask again first") < said.index("and you are sure that it is the home")
+    assert f"{CUST} points itself at it: set_principal_channel({home})" in said
+    assert "nobody else was ever given its key (the chain shows only who is seated now)" in said
+    s.mnembook.set_principal_channel(channel_id=home, signer=CUST)
+    _cid, bk, key = s.provision_book(CUST, signer=CUST)
+    assert s.escrowed_key(bk) == key
+
+
+def test_the_refusal_tells_another_custodians_home_from_ones_own(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    home = _found(s)["inv_cid"]
+    _no_pointer(s, monkeypatch)
+    real = s.mnembook.channel_configurator
+    monkeypatch.setattr(s.mnembook, "channel_configurator", lambda c: "5Other" if c == home else real(c))
+    with pytest.raises(LookupError, match="if it is another custodian's, take this one's seat on it away") as exc:
+        s.provision_book(CUST, signer=CUST)
+    assert "set_principal_channel" not in str(exc.value)             # never: point at somebody else's book
+
+
+def test_the_refusal_never_points_the_custodian_at_the_book_the_escrow_moved_to(tmp_path, monkeypatch):
+    from content.home_successor import PREDECESSOR_PATH
+    s = _stack(tmp_path)
+    r = _found(s)
+    book = _home(s, r["inv_cid"], r["inv_book_uuid"])
+    book.file_leaf(PREDECESSOR_PATH, b"{}", signer=CUST)
+    book.anchor(signer=CUST, committed_at="t1")
+    _no_pointer(s, monkeypatch)
+    with pytest.raises(LookupError, match="Load the current keyring") as exc:
+        s.provision_book(CUST, signer=CUST)
+    assert "set_principal_channel" not in str(exc.value)
+
+
+def shown_whole(said):
+    """A hosted toolbox cuts an error at 600 characters, and takes a long run of plain words for a seed phrase."""
+    import re
+    longest = re.sub(r"(ch|channel\()\d+", r"\g<1>12345", said.replace(CUST, "5" + "x" * 47))
+    assert len(longest) <= 550, (len(longest), longest)
+    run = re.search(r"(?<![A-Za-z])[A-Za-z]{3,8}(?:[\s,;.:!?'-]{1,6}[A-Za-z]{3,8}){11,}(?![A-Za-z])", longest)
+    assert run is None, run[0]
+
+
+@pytest.mark.parametrize("state", ["own", "member", "other", "successor", "pinned", "unseated", "moved"])
+def test_every_refusal_fits_where_it_is_shown(tmp_path, monkeypatch, state):
+    from content.home_successor import PREDECESSOR_PATH, pin_name
+    s = _stack(tmp_path)
+    if state == "member":
+        _member_book(s)
+    else:
+        r = _found(s)
+        home = r["inv_cid"]
+        if state == "successor":
+            book = _home(s, home, r["inv_book_uuid"])
+            book.file_leaf(PREDECESSOR_PATH, b"{}", signer=CUST)
+            book.anchor(signer=CUST, committed_at="t1")
+        if state in ("pinned", "moved"):
+            s.keyring.set(pin_name(r["inv_book_uuid"]), b"p" * 32)
+        if state in ("unseated", "moved"):
+            s.mnembook.remove_actant(home, CUST, signer=CUST)
+        else:
+            _no_pointer(s, monkeypatch)
+        if state == "other":
+            real = s.mnembook.channel_configurator
+            monkeypatch.setattr(s.mnembook, "channel_configurator", lambda c: "5Other" if c == home else real(c))
+    with pytest.raises(EscrowRefused) as exc:
+        s.require_escrow("own request book")
+    shown_whole(str(exc.value))
+
+
+def _member_book(s):
+    """A member's principal book as `join_accept` makes it, on an archive older than the escrow."""
+    from content.escrow import ESCROWED_KEY_TYPE_DOC, ESCROWED_KEY_YTYPE, escrow_key_yobj, escrow_leaf_path
+    s.escrow, cfg = False, s.escrow
+    cid, bk, key = s.provision_book(CUST, signer=CUST, writers=("5Member",), readers=("5Member",))
+    some = "00000000-0000-4000-8000-000000000001"
+    book = s.open_book(bk, cid, key=key)
+    book.define_type(ESCROWED_KEY_TYPE_DOC, signer="5Member")
+    book.file_record(escrow_key_yobj(some, b"z" * 32, home_book_uuid=bk, home_key=key), escrow_leaf_path(some),
+                     signer="5Member", ytype=ESCROWED_KEY_YTYPE, public=True)
+    book.anchor(signer="5Member", committed_at="t")
+    s.escrow = cfg
+    return cid
+
+
+def test_a_members_book_with_an_escrow_record_is_never_named_as_the_home(tmp_path):
+    s = _stack(tmp_path)
+    _member_book(s)
+    with pytest.raises(LookupError, match="must not point at it. It is not the custodian's alone") as exc:
+        s.require_escrow("x")
+    assert "set_principal_channel" not in str(exc.value)
+
+
+@pytest.mark.parametrize("why", ["a writer", "a reader", "no seat of its own", "no key here", "another book has its key", "the default key",
+                                 "another configurator"])
+def test_a_book_others_can_open_is_not_fit_for_the_escrow_home(tmp_path, monkeypatch, why):
+    s = _stack(tmp_path)
+    s.escrow, cfg = False, s.escrow
+    cid, bk, key = s.provision_book(CUST, signer=CUST)
+    s.escrow = cfg
+    assert s.fit_for_escrow_home(cid)
+    if why == "a writer":
+        s.mnembook.add_actant(cid, "5Member", signer=CUST)
+    elif why == "a reader":
+        s.mnembook.add_listener(cid, "5Member", signer=CUST)
+    elif why == "no seat of its own":
+        s.mnembook.remove_actant(cid, CUST, signer=CUST)
+    elif why == "no key here":
+        s.keyring._keys.pop(bk)
+    elif why == "another book has its key":
+        s.keyring.set("00000000-0000-4000-8000-000000000001", key)
+    elif why == "the default key":
+        s.keyring._default = key
+    else:
+        monkeypatch.setattr(s.mnembook, "channel_configurator", lambda _c: "5Other")
+    assert not s.fit_for_escrow_home(cid)
+
+
+def test_a_record_that_only_names_a_predecessor_makes_no_escrow_home(tmp_path):
+    from content.home_successor import PREDECESSOR_PATH
+    s = _stack(tmp_path)
+    s.escrow, cfg = False, s.escrow
+    cid, bk, key = s.provision_book(CUST, signer=CUST)
+    book = s.open_book(bk, cid, key=key)
+    book.file_leaf(PREDECESSOR_PATH, b"{}", signer=CUST)
+    book.anchor(signer=CUST, committed_at="t")
+    s.escrow = cfg
+    s.require_escrow("x")
+
+
+def test_after_a_move_the_refusal_names_the_book_the_seat_is_needed_on(tmp_path):
+    from content.book_id import book_uuid
+    from content.home_successor import pin_name
+    s = _stack(tmp_path)
+    old = _found(s)["inv_cid"]
+    cid = s.mnembook.create_channel(CUST, signer=CUST)
+    bk = book_uuid(s.mnembook.genesis_hash(), cid)
+    s.mnembook.set_book_uuid(cid, bk, signer=CUST)
+    s.keyring.set(pin_name(bk), b"p" * 32)
+    with pytest.raises(EscrowRefused, match=f"ask again first. The escrow moved to {bk}: that is the book") as exc:
+        s.require_escrow("x")
+    assert f"ch{old}" not in str(exc.value) and "set_principal_channel" not in str(exc.value)
+
+
+def test_a_principal_book_pointer_that_was_moved_away_is_named(tmp_path):
+    s = _stack(tmp_path)
+    home = _found(s)["inv_cid"]
+    other = s.mnembook.create_channel("5Other", signer="5Other")
+    s.mnembook.set_principal_channel(channel_id=other, signer=CUST)
+    with pytest.raises(LookupError, match=f"{CUST} points at ch{other} as its principal book"):
+        s.provision_book(CUST, signer=CUST)
+    s.mnembook.set_principal_channel(channel_id=home, signer=CUST)
+    s.provision_book(CUST, signer=CUST)
+
+
+def test_a_home_that_is_not_found_but_is_pinned_refuses(tmp_path, monkeypatch):
+    from content.home_successor import pin_name
+    s = _stack(tmp_path)
+    s.keyring.set(pin_name("0b1f3c55-1111-5222-8333-444455556677"), b"p" * 32)      # it names no book on this chain
+    _refused(s, monkeypatch, "pins an escrow home, so there is one")
+
+
+def test_a_book_that_may_be_the_home_and_cannot_be_read_refuses(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    _found(s)
+    _no_pointer(s, monkeypatch)
+    real = type(s).open_book
+
+    def broken(self, *a, **k):
+        book = real(self, *a, **k)
+        book.load = lambda *_a, **_k: (_ for _ in ()).throw(OSError("store down"))
+        return book
+    monkeypatch.setattr(type(s), "open_book", broken)
+    _refused(s, monkeypatch, "could not be read")
+
+
+def test_a_chain_read_that_fails_is_never_no_home(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    _found(s)
+    _cid, bk = s.create_book(CUST, signer=CUST)
+    monkeypatch.setattr(s.mnembook, "principal_channel_of", lambda *_a: (_ for _ in ()).throw(OSError("node down")))
+    held = s.keyring.book_uuids()
+    for ask in (s.mint_book_key, s.find_book_key):
+        with pytest.raises(Exception, match="node down"):
+            ask(bk)
+    assert s.keyring.book_uuids() == held
+
+
+def test_an_archive_that_never_had_a_home_goes_by_its_saved_keyring(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    s.escrow, cfg = False, s.escrow
+    _cid, old, _key = s.provision_book(CUST, signer=CUST)                             # from before the escrow, in use
+    book = s.open_book(old, _cid, key=s.key_for(old))
+    book.file_leaf("/a.txt", b"x", signer=CUST)
+    book.anchor(signer=CUST, committed_at="t")
+    s.escrow = cfg
+    _cid, bk, key = s.provision_book(CUST, signer=CUST)
+    s.keyring._keys.pop(bk)                                                          # another process: only the files have it
+    assert s.finish_book_key(bk, _cid) == s.mint_book_key(bk) == key
+    cid, unborn = s.create_book(CUST, signer=CUST)
+    assert s.escrowed_key(unborn) is None
+    assert s.finish_book_key(unborn, cid) == s.key_for(unborn) and unborn in s.keyring.book_uuids()
+    reads = []
+    real = type(s).open_book
+    monkeypatch.setattr(type(s), "open_book", lambda self, *a, **k: reads.append(a) or real(self, *a, **k))
+    s.provision_book(CUST, signer=CUST)
+    assert reads == []                                                               # a root is looked at once
+
+
+def _in_escrow_only(s):
+    """A book with nothing in it yet whose key is in the escrow, and in no keyring this hand can read."""
+    from content.keyring import KeyRing
+    cid, bk, _key = s.provision_book(CUST, signer=CUST)
+    s.keyring = KeyRing({b: s.keyring.key_for(b) for b in s.keyring.book_uuids() if b != bk})
+    for p in s.keyring_paths:
+        if os.path.exists(p):
+            os.unlink(p)
+            s.keyring.save(p)
+    return cid, bk
+
+
+@pytest.mark.parametrize("why", ["another custodian is set up", "no seat on the home", "only its home grant is left"])
+def test_a_key_in_a_home_this_hand_does_not_recognise_is_never_made_twice(tmp_path, monkeypatch, why):
+    from content.escrow import escrow_paths
+    s = _stack(tmp_path)
+    home = _found(s)["inv_cid"]
+    cid, bk = _in_escrow_only(s)
+    if why == "another custodian is set up":
+        s.escrow = EscrowConfig(custodian="5Second", signer="5Second", recovery_public=PUB)
+    else:
+        _no_pointer(s, monkeypatch)
+    if why == "no seat on the home":
+        real = s.mnembook.channel_actants
+        monkeypatch.setattr(s.mnembook, "channel_actants", lambda c: [] if c == home else real(c))
+        monkeypatch.setattr(s.mnembook, "channel_configurator", lambda _c: "5Other")
+    if why == "only its home grant is left":
+        book = _home(s, home, s.mnembook.channel_book_uuid(home) if hasattr(s.mnembook, "channel_book_uuid") else _uuid_of(s, home))
+        book.unfile_records(list(escrow_paths(book.leaf_map()).values()))
+        book.anchor(signer=CUST, committed_at="t9", from_root=s.mnembook.channel_custodian_metadata(home))
+    held = s.keyring.book_uuids()
+    for ask in (lambda: s.find_book_key(bk), lambda: s.finish_book_key(bk, cid), lambda: s.mint_book_key(bk)):
+        with pytest.raises(LookupError, match="No key was made"):
+            ask()
+    assert s.keyring.book_uuids() == held
+
+
+def _uuid_of(s, cid):
+    from content.book_id import book_uuid
+    return book_uuid(s.mnembook.genesis_hash(), cid)
+
+
+def test_a_book_whose_key_is_lost_or_a_members_keyring_does_not_stop_an_archive_without_a_home(tmp_path):
+    from content.keyring import KeyRing
+    s = _stack(tmp_path)
+    s.escrow, cfg = False, s.escrow
+    cid, bk, key = s.provision_book(CUST, signer=CUST)
+    book = s.open_book(bk, cid, key=key)
+    book.file_leaf("/a.txt", b"x", signer=CUST)
+    book.file_leaf("/keyring/some-book.yobj", b"{}", signer=CUST)                      # where a member's keys are delivered
+    book.anchor(signer=CUST, committed_at="t")
+    s.escrow = cfg
+    s.keyring = KeyRing({"0b1f3c55-1111-5222-8333-444455556699": b"q" * 32})
+    s.keyring_paths = (str(tmp_path / "new-dep-keyring.json"),)
+    s.provision_book(CUST, signer=CUST)
+    assert _found(s) and s.escrow_home() is not None and s.escrow_pending == []
+
+
+def test_a_second_custodian_can_found(tmp_path):
+    s = _stack(tmp_path)
+    _found(s)
+    s.escrow = EscrowConfig(custodian="5Second", signer="5Second", recovery_public=PUB)
+    assert _found(s, "5Second") and s.escrow_pending == []

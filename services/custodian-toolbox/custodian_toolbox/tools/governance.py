@@ -66,6 +66,7 @@ already covered by the archivist `bootstrap` suite; here we assert the param map
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 from time import sleep as _sleep
@@ -1113,6 +1114,14 @@ def _membership_refusal(project_id: str, requester: str, state: str) -> str:
             f"is read-only and cannot create books), then re-file create_book")
 
 
+def _reserved_project_refusal(project_id: str) -> str:
+    """Why nobody but the custodian gets a book under a system project: said the same for a new request and for one that
+    names a fulfilled request (see `_membership_refusal`), so the two cannot be told apart. (Not when the request also names
+    a namespace that does not resolve: a new one is refused for that first.)"""
+    return (f"project {project_id!r} is a reserved system project — create your own "
+            f"(new_project) or join one (join_project), then re-file naming it")
+
+
 def _entitled_to_adopt(inv: Any, project_id: str, requester: str, configurator: str,
                        registration: Optional[dict] = None) -> bool:
     """May `requester` be handed the ARTIFACT recorded under `project_id` — its coordinates AND its content
@@ -1153,6 +1162,19 @@ def _entitled_to_adopt(inv: Any, project_id: str, requester: str, configurator: 
         return False
     return any(project_id_of(p) == project_id and p.get("owner") == requester
                for p in inv.list_projects())
+
+
+def _not_made(tool: str, exc: Any, audit: list) -> dict:
+    """The answer when `bootstrap.making` refuses. The channel in the way is in the audit too: the reason reaches the
+    requester, and leaves it out when it is somebody else's."""
+    audit.extend({"step": "channel_in_the_way", "channel_id": ch} for ch in exc.channels)
+    return {"tool": tool, "status": "routed", "reason": str(exc), "audit": audit}
+
+
+def _as_anchored(inv: Any) -> None:
+    """Read the ledger as the chain holds it now: this hand may have read it long ago, or hold a record that never landed."""
+    if hasattr(inv, "base_on_anchored"):
+        inv.base_on_anchored()
 
 
 def _find_fulfilled_registration(inv: Any, project_id: str, request_uuid: str) -> Optional[dict]:
@@ -1209,8 +1231,9 @@ def book_name_refusal(name: Any, *, projectless: bool) -> Optional[str]:
 
 
 def _named_child(child: dict, name: Optional[str], role: str) -> dict:
-    """The `children/` entry, carrying the book's NAME when it has one (else exactly as built: `ch<N>`)."""
-    if name:
+    """The `children/` entry, carrying the book's NAME when it has one (else exactly as built: `ch<N>`). A registration
+    with no name of its own carries the book's id there: that is no name."""
+    if name and name != child.get("book_uuid"):
         child = {**child, "name": name, "label": f"{name} ({role})"}
     return child
 
@@ -1367,7 +1390,51 @@ def _namespace_write_refusal(client: Any, ns_ch: int, me: str, *, approved: bool
 def _write_namespace_records_seated(stack: Any, ledger: Any, ns_ch: int, *, signer: Any, audit: list,
                                     committed_at: str, sealed_ok: bool = False,
                                     request_uuid: Optional[str] = None, **kw: Any) -> dict:
-    """`_write_namespace_records`, with this hand SEATED on the namespace channel for exactly the length of the write.
+    """`_write_namespace_records` through `_seated_on_namespace`."""
+    return _seated_on_namespace(
+        stack, ledger, ns_ch,
+        lambda: _write_namespace_records(stack, ledger, ns_ch, signer=signer, committed_at=committed_at, **kw),
+        signer=signer, audit=audit, committed_at=committed_at, sealed_ok=sealed_ok, request_uuid=request_uuid)
+
+
+def _namespace_act_refusal(client: Any, ledger: Any, ns_ch: int, me: str) -> Optional[str]:
+    """`_namespace_write_refusal` for an act that carries no approval for a sealed namespace (every one but
+    `create_book` and a design) — or None. SEALED: this hand is never seated for it. Only a seat somebody gave it there
+    on purpose is used; one that an open `temporary_seat` note says was left behind is not. Reads only."""
+    ch = int(ns_ch)
+    if _sealed_by(client, ch) is None:
+        return _namespace_write_refusal(client, ch, me, approved=False)
+    seated = me in client.channel_actants(ch)
+    if seated and not any(n.get("address") == me for n in ledger.list_temporary_seats(ch)):
+        return None
+    if seated:
+        return (f"namespace ch{ch} is sealed, or sits under a sealed one, and the custodian's seat there was left behind "
+                f"by an earlier act, so it is no permission. Take it off first (remove_actant ch{ch} {me})")
+    return (f"namespace ch{ch} is sealed, or sits under a sealed one, and the custodian ({me}) has no seat there; this "
+            f"act never takes one. Use a namespace that is not sealed, or seat the custodian there by hand "
+            f"(add_actant ch{ch} {me}), ask again, and take the seat off after")
+
+
+def _write_on_namespace(stack: Any, ledger: Any, ns_ch: int, write: Any, *, signer: Any, audit: list,
+                        committed_at: str, note_id: Optional[str] = None) -> Any:
+    """Run `write` (a write into namespace `ns_ch`'s own book) for an act that carries no approval for a sealed one:
+    seated for the length of the write, or on the seat this hand was given in a sealed namespace. Raises, with
+    nothing seated or written, when `_namespace_act_refusal` says no. `note_id` marks the seat's note as this act's own."""
+    client, me = stack.mnembook, _signer_address(signer)
+    refused = _namespace_act_refusal(client, ledger, ns_ch, me)
+    if refused:
+        raise RuntimeError(f"{refused}; nothing was seated and nothing was written")
+    if _sealed_by(client, ns_ch) is not None:
+        audit.append({"step": "custodian_already_seated", "channel_id": int(ns_ch), "actant": me, "sealed": True,
+                      "note": "not added by this act, so not removed by it"})
+        return write()                              # never `_seated_on_namespace`: it could add a seat inside a seal
+    return _seated_on_namespace(stack, ledger, ns_ch, write, signer=signer, audit=audit, committed_at=committed_at,
+                                request_uuid=note_id)
+
+
+def _seated_on_namespace(stack: Any, ledger: Any, ns_ch: int, write: Any, *, signer: Any, audit: list,
+                         committed_at: str, sealed_ok: bool = False, request_uuid: Optional[str] = None) -> Any:
+    """`write()`, with this hand SEATED on the namespace channel for exactly the length of the write.
 
     A namespace made by `create_namespace` has NO seats but its admin's (runtime 108: a namespace's actants govern
     everything beneath it, so a standing custodian seat is refused on purpose), and the chain takes a write to the
@@ -1377,11 +1444,11 @@ def _write_namespace_records_seated(stack: Any, ledger: Any, ns_ch: int, *, sign
     error, an interrupt, an `add_actant` that landed but raised on the way back (the seat is looked for again, for a
     while). A removal that fails, or an add whose answer was lost, raises `NamespaceSeatLeft`, naming the channel.
 
-    On a SEALED namespace (or under one) the ledger is told first: an open `temporary_seat` note goes in before the
-    seat is asked for, and is closed once the seat is seen to be gone. A run that was killed, or could not remove its
-    seat, leaves the note open, and the next approved run finds both, uses the seat and removes it. (A note that
+    The ledger is told first, on every namespace: an open `temporary_seat` note goes in before the seat is asked for,
+    and is closed once the seat is seen to be gone. A run that was killed, or could not remove its
+    seat, leaves the note open, and the next run that may write there finds both, uses the seat and removes it. (A note that
     stayed open with no seat behind it can cost the custodian a seat given on purpose later: less authority, never
-    more, and the act says so.) An open note of ANOTHER address still seated (the custodian's key before a change) is
+    more, and the act's audit says so.) An open note of ANOTHER address still seated (the custodian's key before a change) is
     reported, not touched. A seat with NO open note (an
     older namespace such as /mnembyte, one somebody gave the custodian on purpose) is left as found, and the audit
     SAYS it was not added by this act."""
@@ -1392,17 +1459,17 @@ def _write_namespace_records_seated(stack: Any, ledger: Any, ns_ch: int, *, sign
     if refused:
         raise RuntimeError(f"{refused}; nothing was seated and nothing was written")
     sealed = _sealed_by(client, ch) is not None
-
-    def write() -> dict:
-        return _write_namespace_records(stack, ledger, ns_ch, signer=signer, committed_at=committed_at, **kw)
+    if sealed and not sealed_ok:                    # sealed since the line above asked
+        raise RuntimeError(f"namespace ch{ch} was sealed just now; nothing was seated and nothing was written")
 
     held = me in client.channel_actants(ch)
-    notes = ledger.list_temporary_seats(ch) if sealed or held else []
+    notes = ledger.list_temporary_seats(ch)         # always: this act closes the ones left open with no seat, too
     ours = [n for n in notes if n.get("address") == me]
     for other in {str(n.get("address")) for n in notes} - {me}:
         if other in client.channel_actants(ch):
-            audit.append({"step": "another_key_left_a_seat", "channel_id": ch, "actant": other, "sealed": True})
-    said = {"sealed": True} if sealed or ours else {}
+            audit.append({"step": "another_key_left_a_seat", "channel_id": ch, "actant": other,
+                          **({"sealed": True} if sealed else {"noted": True})})
+    said = {"sealed": True} if sealed else {"noted": True} if ours else {}
     if held and not ours:
         audit.append({"step": "custodian_already_seated", "channel_id": ch, "actant": me, **said,
                       "note": "not added by this act, so not removed by it"})
@@ -1415,14 +1482,14 @@ def _write_namespace_records_seated(stack: Any, ledger: Any, ns_ch: int, *, sign
         audit.append({"step": "custodian_seat_left_behind", "channel_id": ch, "actant": me, **said,
                       "note": "noted by another run that has not removed it; this one does"})
     else:
-        if sealed:
-            from physical.temporary_seat import build_temporary_seat  # noqa: PLC0415 — lazy
-            mine = build_temporary_seat(ch, me, "open", at=committed_at, request_uuid=request_uuid)
-            note([mine])                            # raises → nothing was seated
-            ours = [n for n in ours if n.get("uuid") != mine["uuid"]] + [mine]
+        from physical.temporary_seat import build_temporary_seat  # noqa: PLC0415 — lazy
+        mine = build_temporary_seat(ch, me, "open", at=committed_at, request_uuid=request_uuid)
+        note([mine])                                # raises → nothing was seated
+        ours = [n for n in ours if n.get("uuid") != mine["uuid"]] + [mine]
         audit.append({"step": "seat_custodian", "channel_id": ch, "actant": me, "temporary": True,
                       **({**said, "by": "a person's approval of this request"} if sealed else {})})
-    again = ("; approving the same request again takes it away" if ours else "")
+    again = ("" if not ours else "; approving the same request again takes it away" if sealed_ok else
+             "; the next act that writes in this namespace takes it away too")
     lost: Optional[BaseException] = None            # the add raised: whether it landed is not known
     try:
         if not held:
@@ -1468,34 +1535,35 @@ def _write_namespace_records_seated(stack: Any, ledger: Any, ns_ch: int, *, sign
             try:
                 note([closed(n, at=committed_at) for n in ours])     # only the notes this run saw or made
             except Exception as exc:  # noqa: BLE001 — the seat IS gone; the next run closes the note
-                audit.append({"step": "temporary_seat_note_left_open", "channel_id": ch, **said,
+                audit.append({"step": "temporary_seat_note_left_open", "channel_id": ch, **(said or {"noted": True}),
                               "error": str(exc)[:200]})
 
 
 def _sealed_seat_sentence(audit: list) -> str:
     """What a sealed namespace's owner should read about this hand's seat there, for the act's own `reason` (the
-    audit's details do not travel to every console). "" when no seat inside a seal was involved."""
-    steps = [a for a in audit if a.get("sealed") is True]
+    audit's details do not travel to every console). "" when no seat inside a seal, or left behind by another run, was involved."""
+    steps = [a for a in audit if a.get("sealed") is True or a.get("noted") is True]
     names = {a.get("step") for a in steps}
     if not names:
         return ""
     ch, out = steps[0].get("channel_id"), ""
+    where = f"{'sealed ' if steps[0].get('sealed') else ''}namespace ch{ch}"
     if "unseat_custodian" in names and "custodian_seat_left_behind" in names:
-        out += (f"; a seat the custodian had on sealed namespace ch{ch}, noted as temporary by another run and never "
+        out += (f"; a seat the custodian had on {where}, noted as temporary by another run and never "
                 f"given back, was used for this write and is gone again")
     elif "unseat_custodian" in names:
-        out += (f"; on this approval the custodian held a seat on sealed namespace ch{ch} for the one write that "
+        out += (f"; on this approval the custodian held a seat on {where} for the one write that "
                 f"lists the book, and it is gone again")
     elif "custodian_already_seated" in names:
-        out += (f"; the custodian HOLDS A SEAT on sealed namespace ch{ch} that this act did not add and did not "
+        out += (f"; the custodian HOLDS A SEAT on {where} that this act did not add and did not "
                 f"remove — check whether it should be there")
     for a in steps:
         if a.get("step") == "another_key_left_a_seat":
-            out += (f"; ANOTHER KEY ({a.get('actant')}) STILL HOLDS A SEAT on sealed namespace ch{ch} that was meant "
+            out += (f"; ANOTHER KEY ({a.get('actant')}) STILL HOLDS A SEAT on {where} that was meant "
                     f"to be temporary — remove it")
     if "temporary_seat_note_left_open" in names:
         out += (f"; the ledger's note of the seat on ch{ch} could not be closed, so a seat given to the custodian there "
-                f"would be taken away by the next approved book")
+                f"would be taken away by the next {'approved book' if steps[0].get('sealed') else 'write in it'}")
     return out
 
 
@@ -1537,6 +1605,19 @@ def _write_namespace_records(stack: Any, ledger: Any, ns_ch: int, *, signer: Any
     if note:
         out["note"] = note
     return out
+
+
+def _kept_manifest(book: Any, fresh: dict) -> dict:
+    """The manifest to write for a project that may have one here already: that one as it stands (its status, history,
+    origin and any book added since), with the project's own two books put right. None there, or one that names neither
+    of them: `fresh`."""
+    from physical.namespace_book import list_manifests  # noqa: PLC0415 — lazy
+    there = next((m for m in list_manifests(book) if m.get("project_id") == fresh["project_id"]), None)
+    own = {b["channel_id"]: b for b in fresh["books"]}
+    if there is None or not any(b.get("channel_id") in own for b in there.get("books") or []):
+        return fresh                                # none, or an earlier project's that had this id
+    books = [own.pop(b.get("channel_id"), b) for b in (there.get("books") or [])]
+    return {**{k: v for k, v in there.items() if k != "ytype_version"}, "books": books + list(own.values())}
 
 
 def _mount_of(namespace: str, project_id: str) -> str:
@@ -1589,11 +1670,10 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
     book — returns its coordinates and re-attempts key delivery — instead of provisioning a second one. This
     is what makes the CALLER's own outcome record (e.g. mnem-cloud's ChainAction coords) an optimisation
     rather than a correctness dependency: even a retry that lost every record converges on the one book.
-    Callers that pass no `request_uuid` get the old always-create behaviour. Residual window: a crash between
-    `create_book` (step 2) and `register_book` (step 5) leaves the book unstamped, so THAT re-drive still
-    re-provisions — the registration is deliberately the COMPLETION record (registered ⇒ key minted +
-    persisted + writer granted), so an adopted book is never a half-made one (its key-custody record is
-    filed on adoption too).
+    Callers that pass no `request_uuid` get the old always-create behaviour. A try that stopped between the channel
+    and its registration (step 5) is found by its `channel_note` (`bootstrap.making`): the note is filed before the channel is
+    made and names it straight after, and the re-drive runs steps 2-7 on that channel. Where the note names none and a
+    new channel nothing explains is there, it refuses and names it; it never makes a second one.
 
     ADOPTION IS GATED, NOT TRUSTED. The dedup match is on `origin_request == request_uuid` alone, so the
     match proves the ARTIFACT exists, never that this caller owns it — and the request uuid is not a secret
@@ -1679,7 +1759,8 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
                               `label`), which is what a name-form link (`mnem::<chain>/<path>/<name>`)
                               resolves. `[a-z0-9][a-z0-9._-]{0,63}`, never all digits (a digit segment is a
                               channel). Refused before any chain write when malformed or misplaced  [optional]
-      - `own_namespace_only`: the AUTOAPPROVER's flag (a STANDING rule's fulfilment). Set, a book with a namespace
+      - `own_namespace_only`: the AUTOAPPROVER's flag (a STANDING rule's fulfilment). Set, a book that names NO
+                              namespace is routed (nothing about the requester could be checked), and one with a namespace
                               is placed only when the requester is a person and an ACTANT of the namespace's
                               own channel, read from the chain (organization plan A3 by seat, O17 R1), or —
                               D13's project bridge, for a PERSON only, until projects go (O17 R4) — when
@@ -1735,11 +1816,26 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
         from physical.policy import non_delegable_reason  # noqa: PLC0415 — pure, lazy
         why = non_delegable_reason({"kind": "create_book", "params": {"namespace": namespace}})
         return {"tool": "create_book", "status": "routed", "reason": f"{why} — no book was made"}
+    #     And one that names NO namespace: every check a rule's book gets (the directory, the chain seat) is made against
+    #     its namespace, so a person whose access was revoked would still get a book, or a first drive's key, from it.
+    if own_namespace_only and namespace is None:
+        return {"tool": "create_book", "status": "routed",
+                "reason": "a standing rule only makes a book in a namespace, and this request names none; the "
+                          "custodian decides by hand — no book was made"}
 
     now = committed_at or _now_iso()
     stack = getattr(ctx.stack, "raw", ctx.stack)
     signer = ctx.signer
     audit: list[dict] = []
+
+    def rule_refusal(channel: int) -> Optional[str]:
+        """Why a standing rule may not give this requester a book in the namespace on `channel` NOW, or None."""
+        from ..placement import standing_placement_refusal  # noqa: PLC0415
+        return standing_placement_refusal(
+            stack, ns_ch=channel, requester=requester,
+            project=None if projectless else _find_active_project([reg_inv], owning_project),
+            deployment=deployment, requester_directory=requester_directory, hand=_placement_hand(ctx))
+
     # Two inventories, mirroring StackBookGranter: `custody_inv` is the DEDICATED ch3 custody book (None
     # unless coords are given — the key-custody record files ONLY here); `reg_inv` is the one the GATE and
     # register_book read.
@@ -1834,6 +1930,7 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
     #      to prove this requester owns the artifact before anything is returned or delivered. What moves
     #      ahead of the gates is the reality check, not the release of a key.
     if request_uuid and reg_inv is not None:
+        _as_anchored(reg_inv)
         prior = _find_fulfilled_registration(reg_inv, owning_project, request_uuid)
         if prior is not None:
             # FAIL CLOSED on a malformed/legacy registration. These keys are schema-required, but an
@@ -1883,11 +1980,30 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
                               "origin_request": request_uuid, "requester": requester,
                               "reason": "not entitled to the recorded artifact"})
                 return {"tool": "create_book", "status": "routed", "audit": audit,
-                        "reason": _membership_refusal(
-                            owning_project, requester,
-                            _project_membership(reg_inv, owning_project, requester))}
+                        "reason": (_reserved_project_refusal(owning_project) if owning_project in SYSTEM_APPS
+                                   else _membership_refusal(owning_project, requester,
+                                                            _project_membership(reg_inv, owning_project, requester)))}
+            if own_namespace_only:      # the key goes out below: a rule may give it only to someone it would still place
+                was_in = prior.get("namespace_channel")
+                refused = ("the book this request made is in no namespace, so the requester's standing cannot be checked"
+                           if was_in is None else rule_refusal(int(was_in)))
+                if not refused:         # as a new request is checked: `rule_refusal` lets a member in and leaves this to us
+                    member = _project_membership(reg_inv, owning_project, requester)
+                    refused = (None if member in PROJECT_PASSES
+                               else _membership_refusal(owning_project, requester, member))
+                if refused:
+                    audit.append({"step": "adopt_refused", "book_uuid": bk, "channel_id": cid,
+                                  "origin_request": request_uuid, "requester": requester, "reason": refused})
+                    return {"tool": "create_book", "status": "routed", "audit": audit,
+                            "reason": f"{refused} — a standing rule hands over no key; no second book was made"}
             audit.append({"step": "adopt_book", "book_uuid": bk, "channel_id": cid,
                           "origin_request": request_uuid})
+            if hasattr(stack, "finish_book_key"):       # made in another process, or not at all: the first drive's key was
+                from ..design.acts import key_is_in     # noqa: PLC0415 — refused after the channel was there
+                stack.finish_book_key(bk, cid)          # raises when it cannot tell
+                if keyring_path and bk in stack.keyring.book_uuids() and not key_is_in(keyring_path, stack, bk):
+                    stack.keyring.save(keyring_path, merge=True)     # or its save was: it is saved before it is delivered
+                audit.append({"step": "finish_book_key", "book_uuid": bk})
             # a first drive that died after registering but before the namespace book's records (5c) is
             # finished here — re-writing them is idempotent (the paths are keyed on the channel / project)
             _prior_ns = prior.get("namespace_channel")
@@ -1998,8 +2114,7 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
         audit.append(governor_audit(stack, ns_ch, requester))
     if owning_project in SYSTEM_APPS and requester != configurator and not projectless:
         return {"tool": "create_book", "status": "routed",
-                "reason": f"project {owning_project!r} is a reserved system project — create your own "
-                          f"(new_project) or join one (join_project), then re-file naming it"}
+                "reason": _reserved_project_refusal(owning_project)}
     # The membership gate, in its refusable states (`_project_membership`) rather than one boolean — an
     # ownerless project record is refused with the sentence that names the repair, and a read-only member
     # with the sentence that names the role create_book actually needs. OWNERSHIP passes, and so does an
@@ -2020,12 +2135,8 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
     #      bridge, until projects go — the namespace is the owning project's own. The directory decides the
     #      requester's kind (fail-closed: "agent") and bars one who is not active. Reads only; routed before
     #      anything is written.
-    if own_namespace_only and ns_ch is not None:
-        from ..placement import standing_placement_refusal  # noqa: PLC0415
-        refused = standing_placement_refusal(
-            stack, ns_ch=ns_ch, requester=requester,
-            project=None if projectless else _find_active_project([reg_inv], owning_project),
-            deployment=deployment, requester_directory=requester_directory, hand=_placement_hand(ctx))
+    if own_namespace_only:
+        refused = rule_refusal(ns_ch)
         if refused:
             return {"tool": "create_book", "status": "routed", "reason": f"{refused} — no book was made"}
     # 1d · A NAMESPACE this hand may not write in (sealed, or not its configurator) is refused HERE, not at step 5c: found there, the book is
@@ -2033,8 +2144,34 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
     if ns_ch is not None:
         refused = _namespace_write_refusal(stack.mnembook, ns_ch, _signer_address(signer),
                                            approved=sealed_namespace_ok)
+        me = _signer_address(signer)
+        if (not refused and ns_ledger is not reg_inv and me not in stack.mnembook.channel_actants(ns_ch)
+                and me not in stack.mnembook.channel_actants(int(ns_ledger.channel_id))):
+            refused = (f"namespace ch{ns_ch} has no seat for this hand, and it cannot note one it would take: it has "
+                       f"no write seat on the ledger that holds the namespace (ch{ns_ledger.channel_id})")
         if refused:
             return {"tool": "create_book", "status": "routed", "reason": f"{refused} — no book was made"}
+
+    # 1e · DID AN EARLIER TRY OF THIS REQUEST MAKE THE CHANNEL and stop before registering it? Reads only: it is finished
+    #      below, or this refuses and names it.
+    note = None
+    if request_uuid:
+        from bootstrap import making  # noqa: PLC0415 — live-only, lazy
+        if making.keeps_notes(reg_inv):
+            seated = writer if writer is not None else requester
+            try:
+                note = making.look(reg_inv, stack.mnembook, f"create_book:{request_uuid}", me=configurator,
+                                   requester=requester, signer=signer, parent=ns_ch, seats=(seated, configurator),
+                                   readers=(getattr(stack, "triage_agent", None),),
+                                   once=making.for_one_request(request_uuid),
+                                   done=lambda: _find_fulfilled_registration(reg_inv, owning_project, request_uuid))
+                claimed = [r["channel_id"] for r in (() if note.fresh or note.channel is not None else _pooled_registrations(reg_inv))
+                           if seated in stack.mnembook.channel_actants(r["channel_id"])]
+                if claimed:
+                    raise making.MakingRefused("an earlier try, or another request, may have taken a channel from the pool. A "
+                                               "person looks at the channels in the audit first. Nothing was written", *claimed)
+            except making.MakingRefused as exc:
+                return _not_made("create_book", exc, audit)
 
     # 2 · create the book — the custodian is the configurator of the books it creates. K2 D3 first: a stack
     #     that cannot escrow the key step 3 mints refuses HERE, before the channel exists.
@@ -2050,21 +2187,43 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
     # a new one is made. It keeps its book uuid (uuid5 of genesis:channel, bound bind-once on
     # chain), gets a FRESH key at step 3 and no seat it had before; its old ledger copy is retired after the
     # new registration lands (step 5b). An empty pool — or a ledger that holds none — creates as before.
-    pooled = (_take_from_pool(stack, reg_inv, signer=signer, configurator=configurator,
-                              seated=writer if writer is not None else requester, audit=audit,
-                              place_under=ns_ch)
-              if use_pool else None)
+    if use_pool and note is not None and note.channel is None:
+        try:
+            note.begin()                       # a claimed channel is noted like a new one
+        except making.MakingRefused as exc:
+            return _not_made("create_book", exc, audit)
+    try:
+        pooled = (_take_from_pool(stack, reg_inv, signer=signer, configurator=configurator,
+                                  seated=writer if writer is not None else requester, audit=audit,
+                                  place_under=ns_ch)
+                  if use_pool and (note is None or note.channel is None) else None)
+    except Exception:
+        if note is not None:
+            try:
+                note.over()
+            except Exception:  # noqa: BLE001 — the first failure is the one to report
+                pass
+        raise
     if pooled is not None:
         cid, bk, pooled_reg = pooled
+        if note is not None:
+            note.name(cid)
         audit.append({"step": "take_from_pool", "channel_id": cid, "book_uuid": bk,
                       "from_project": pooled_reg.get("project_id")})
     else:
         pooled_reg = None
         # A FRESH channel in a namespace is created AND placed in one act (`channel_added_under`, through
         # `Stack.create_book(namespace_channel=…)`): a failed second step can never leave it at the root.
-        cid, bk = (stack.create_book(configurator, signer=signer, namespace_channel=ns_ch)
-                   if ns_ch is not None else stack.create_book(configurator, signer=signer))
-        audit.append({"step": "create_book", "channel_id": cid, "book_uuid": bk,
+        resumed = note is not None and note.channel is not None
+        try:
+            cid, bk = stack.create_book(configurator, signer=signer,
+                                        **({"namespace_channel": ns_ch} if ns_ch is not None else {}),
+                                        **({"making": note} if note is not None else {}))
+        except RuntimeError as exc:
+            if note is None or not isinstance(exc, making.MakingRefused):
+                raise
+            return _not_made("create_book", exc, audit)
+        audit.append({"step": "create_book", "channel_id": cid, "book_uuid": bk, **({"resumed": True} if resumed else {}),
                       **({"created_under": ns_ch} if ns_ch is not None else {})})
     # 2b · the namespace (NS2a), before anything is registered — so "registered with a namespace_channel" means
     #      "placed". A fresh channel is already there (this only reads its parent back). A POOLED channel is
@@ -2078,6 +2237,8 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
         try:
             stack.mnembook.remove_actant(cid, claimed_by, signer=signer)
             audit.append({"step": "pool_release", "channel_id": cid, "removed": claimed_by})
+            if note is not None:
+                note.over()
         except Exception as rel:  # noqa: BLE001 — the error that led here is the one to raise
             audit.append({"step": "pool_release_failed", "channel_id": cid, "error": repr(rel)})
     if ns_ch is not None:
@@ -2091,14 +2252,27 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
     #     A POOLED channel's book may already have a key on file (read in just above). The save will not replace one,
     #     and a refused save would leave the new key in memory for every later save to trip on. So it is refused
     #     BEFORE the mint and the claimed seat comes off: reuse needs a deliberate re-key before the pool is on.
-    if pooled_reg is not None and stack.keyring.has(bk):
+    try:
+        kept = pooled_reg is not None and (stack.keyring.has(bk) or (
+            hasattr(stack, "find_book_key") and stack.find_book_key(bk) is not None))
+    except Exception:
         _release_claim()
-        raise ValueError(f"create_book: the keyring already holds a key for the pooled book {bk} (channel {cid}); "
+        raise
+    if kept:
+        _release_claim()
+        raise ValueError(f"create_book: the keyring or the escrow already holds a key for the pooled book {bk} (channel {cid}); "
                          f"re-key it deliberately before reusing it. No key was minted")
-    stack.mint_book_key(bk)
-    if keyring_path:
-        stack.keyring.save(keyring_path, merge=True)      # never drop a key another process saved meanwhile
-    audit.append({"step": "mint_book_key", "book_uuid": bk})
+    unkeyed = None
+    try:
+        stack.mint_book_key(bk)
+        if keyring_path:
+            stack.keyring.save(keyring_path, merge=True)      # never drop a key another process saved meanwhile
+        audit.append({"step": "mint_book_key", "book_uuid": bk})
+    except Exception as exc:  # noqa: BLE001 — raised after step 5, once the same request can adopt the book
+        if pooled_reg is not None or reg_inv is None or not request_uuid:
+            _release_claim()
+            raise
+        unkeyed = exc
 
     # 4 · grant write on the new book: the requester, or the ONE writer the request names in its place.
     seated = writer if writer is not None else requester
@@ -2158,6 +2332,9 @@ def create_book(ctx: Any, *, requester: str, owning_project: Optional[str] = Non
         if pooled_reg is not None:
             _retire_pooled_copy(reg_inv, pooled_reg, signer=signer, committed_at=now)
             audit.append({"step": "retire_pooled_copy", "project": pooled_reg.get("project_id")})
+    if unkeyed is not None:
+        raise RuntimeError(f"the book was made (ch{cid}, {bk}) and registered, but its key was not made or not saved, and nobody was given one; "
+                           f"approving the same request again adopts this book and finishes: {unkeyed}") from unkeyed
     if custody_inv is not None:
         custody_ref = stack.register_encryption_key(
             bk, signer=signer, committed_at=now, inventory=custody_inv,
@@ -2288,6 +2465,8 @@ def _book_keyed(stack: Any, book_uuid: Optional[str]) -> bool:
     is never re-minted. A missing uuid counts as UNKEYED (fail closed → gate 4 applies)."""
     if not book_uuid:
         return False
+    if getattr(stack, "keyring", None) is not None and hasattr(stack, "find_book_key"):
+        return stack.find_book_key(book_uuid) is not None      # the saved keyring and the escrow too; raises if unread
     try:
         (stack.keyring.key_for(book_uuid) if getattr(stack, "keyring", None) is not None
          else stack.key_for(book_uuid))
@@ -2503,6 +2682,8 @@ def create_project(ctx: Any, *, requester: str, configurator: str,
     # the gate reads BOTH distinct ledgers: the one the caller pointed us at AND the default inventory the
     # recipe actually files the project record into.
     ledgers = [reg_inv] + ([default_inv] if default_inv is not reg_inv else [])
+    for _inv in ledgers:
+        _as_anchored(_inv)
     existing_project = _find_active_project(ledgers, pid)
     # what the RECIPE itself will read — its adopt/refuse verdicts key on default_inv alone, so the
     # pre-gates below must probe the SAME ledger or the recipe's own refusal (a raise) escapes this tool.
@@ -2580,9 +2761,14 @@ def create_project(ctx: Any, *, requester: str, configurator: str,
     # ALREADY BEING KEYED, probed the same way the recipe probes (`_book_keyed`). (Gate finding M1 on #411.)
     full_adopt = recipe_project is not None and all(
         existing_books.get(p) for p in ("code", data_book_purpose))
-    mints_nothing = full_adopt and all(
-        _book_keyed(stack, (existing_books.get(p) or {}).get("book_uuid"))
-        for p in ("code", data_book_purpose))
+    try:
+        mints_nothing = full_adopt and all(
+            _book_keyed(stack, (existing_books.get(p) or {}).get("book_uuid"))
+            for p in ("code", data_book_purpose))
+    except Exception as exc:  # noqa: BLE001 — unread is never "it has no key"
+        return {"tool": "create_project", "status": "routed",
+                "reason": f"whether this project's books have a key could not be read ({type(exc).__name__}: {exc}), so "
+                          "nothing was made. Ask again with the same project id"}
     if not mints_nothing and not keyring_path and not getattr(stack, "keyring_paths", ()):
         return {"tool": "create_project", "status": "routed",
                 "reason": "create_project mints a content key for BOTH the code and the data book and has "
@@ -2592,6 +2778,16 @@ def create_project(ctx: Any, *, requester: str, configurator: str,
         audit.append({"step": "adopt_repair_mint_expected",
                       "note": "a fully-adopted project holds an unkeyed book — the recipe will re-mint its "
                               "key, which gate 4 has confirmed there is somewhere to persist"})
+
+    # A NAMESPACE this hand may not write in is refused HERE, not at step 3b: found there, both books are made and
+    # registered, and the namespace lists neither.
+    if ns_ch is not None:
+        try:
+            refused = _namespace_act_refusal(stack.mnembook, default_inv, ns_ch, _signer_address(signer))
+        except Exception as exc:  # noqa: BLE001 — a gate never raises; unread is never "allowed"
+            refused = f"could not read who may write in {namespace} (ch{ns_ch}) ({type(exc).__name__}: {exc})"
+        if refused:
+            return {"tool": "create_project", "status": "routed", "reason": f"{refused} — nothing was made"}
 
     # 2 · the composition: project record (kind="project") + code book (per codebook_source) + data book,
     #     both registered to the project, requester seated writer on both.
@@ -2617,12 +2813,15 @@ def create_project(ctx: Any, *, requester: str, configurator: str,
             # the recipe files the project record + registrations HERE, not into stack.inventory
             inventory=default_inv,
             **({"namespace_channel": ns_ch} if ns_ch is not None else {}))
-    except BaseException:
+    except BaseException as exc:
         if keyring_path:
             try:
                 stack.save_keyring(keyring_path)
             except Exception:   # noqa: BLE001 — a failing save must never MASK the original error, which
                 pass            #                is the one telling the operator what actually broke
+        from bootstrap.making import MakingRefused  # noqa: PLC0415 — live-only, lazy
+        if isinstance(exc, MakingRefused):          # an earlier try's channel is in the way: a person reads why
+            return _not_made("create_project", exc, audit)
         raise
     code_book = dict(summary.get("code_book") or {})
     data_book = dict(summary.get("data_book") or {})
@@ -2673,14 +2872,25 @@ def create_project(ctx: Any, *, requester: str, configurator: str,
                 _books.append({"channel_id": int(_b["channel_id"]), "book_uuid": _b["book_uuid"], "role": _role,
                                "purpose": _label,
                                **({"mount": _mount_of(namespace, _pid_now)} if _role == "volume" else {})})
-        audit.append(_write_namespace_records(
-            stack, default_inv, ns_ch, signer=signer, committed_at=now,
-            manifest=build_manifest(_pid_now, display or _pid_now, namespace=namespace, namespace_channel=ns_ch,
-                                    books=_books, owner=requester, origin_request=request_uuid,
-                                    created_at=now),
-            children=[build_namespace_child(b["channel_id"], b["book_uuid"], b["role"], namespace_channel=ns_ch,
-                                            project_id=_pid_now, purpose=b["purpose"],
-                                            origin_request=request_uuid) for b in _books]))
+        manifest = build_manifest(_pid_now, display or _pid_now, namespace=namespace, namespace_channel=ns_ch,
+                                  books=_books, owner=requester, origin_request=request_uuid, created_at=now)
+        children = [build_namespace_child(b["channel_id"], b["book_uuid"], b["role"], namespace_channel=ns_ch,
+                                          project_id=_pid_now, purpose=b["purpose"], origin_request=request_uuid)
+                    for b in _books]
+        try:
+            audit.append(_write_on_namespace(
+                stack, default_inv, ns_ch,
+                lambda: _write_namespace_records(
+                    stack, default_inv, ns_ch, signer=signer, committed_at=now, children=children,
+                    manifest=_kept_manifest(_namespace_book_of(stack, default_inv, ns_ch)[0], manifest)),
+                signer=signer, audit=audit, committed_at=now))
+        except NamespaceSeatLeft as exc:           # said with what stands; the next call takes the seat off
+            raise NamespaceSeatLeft(f"{exc}. Project {_pid_now} and its books {[b['channel_id'] for b in _books]} were "
+                                    f"made; ask again with the same project id to finish it") from exc
+        except Exception as exc:  # noqa: BLE001 — said plainly: the project EXISTS
+            raise RuntimeError(f"project {_pid_now} and its books {[b['channel_id'] for b in _books]} were made and "
+                               f"registered; recording them in namespace ch{ns_ch} failed; asking again with the same "
+                               f"project id is safe — it keeps these books and finishes the records: {exc}") from exc
 
     # 4 · a key-custody record per book — ONLY into a DEDICATED custody inventory (create_book does the same;
     #     live.register_key_custody returns None rather than filing custody into the default book).
@@ -2723,6 +2933,9 @@ def create_project(ctx: Any, *, requester: str, configurator: str,
               "custody_refs": custody_refs, "delivered": delivered, "audit": audit}
     if ns_ch is not None:
         result.update(namespace=namespace, namespace_channel=ns_ch)
+    source_note = summary.get("codebook_source_note")
+    if source_note:
+        result["codebook_source_note"] = source_note
     # `reason` is what the console operator (and, via the closed request leaf, the requester) READS — an
     # idempotent re-drive must SAY it adopted rather than claim a creation that did not happen this run.
     if len(adopted) == 2:
@@ -2733,6 +2946,8 @@ def create_project(ctx: Any, *, requester: str, configurator: str,
                 f"{adopted[0]} book and provisioned the missing one")
     else:
         head = f"created project {result['project_id']} with its code + data books"
+    if source_note and "code" in adopted:
+        head += f"; {source_note}"
     if seals:
         # the project + books + seats stand; the outstanding key seals are a HUMAN step — hand the caller a
         # descriptor per undelivered book (the loop maps each to its build_seal_task).
@@ -2937,22 +3152,47 @@ def _live_connect_book() -> tuple:
 FULFILLABLE_STATUSES = ("pending", "in_progress")
 CONNECT_FULFILLABLE_STATUSES = FULFILLABLE_STATUSES   # the original name, kept for existing callers
 
+# What an ask SAYS. Everything else on a request leaf (status, answer, result, relay, labels) is the authority's own
+# record of it and moves while it stays the same ask. The same fields as the console's `ask` digest (mnem-cloud
+# `request_projection.ASK_FIELDS`). The uuid is the leaf's own, never the console's `<book>_<ask>` for an operator's own
+# request book: that one is not the leaf's name, so the console posts the leaf as filed.
+ASK_FIELDS = ("uuid", "kind", "created_at", "requester", "target", "amount", "params", "in_reply_to")
+
+
+def _ask_differs(posted: dict, live: dict) -> list:
+    """The `ASK_FIELDS` that `live` does not say as `posted` does. Compared as JSON, where `true` is not `1`. A field that
+    is absent is one that asks for nothing, the same as null or empty (a re-file at a new status drops an empty one); it
+    is never "not checked", or an ask filed again WITH an amount would pass for the one without."""
+    def said(y: dict, field: str) -> str:
+        value = y.get(field)
+        return json.dumps(None if value in ("", {}) else value, sort_keys=True, default=str)
+    return [f for f in ASK_FIELDS if said(posted, f) != said(live, f)]
+
 
 def read_live_leaf(ctx: Any, *, tool: str, request: Any, request_book: Any, request_channel: Any,
                    kind: str, needs_book_because: str, wrong_kind_because: str, book: Any = None) -> tuple:
     """THE PROLOGUE EVERY GOVERNED FULFILMENT SHARES — returns `(stack, book, live, error)`, where `error`
     is a routed-refusal reason and everything before it is None when it is set.
 
-    Address the leaf from the posted copy (uuid + created_at ONLY), open the request book, RE-READ the leaf,
+    Address the leaf from the posted copy (uuid + created_at), open the request book, RE-READ the leaf,
     and gate on what is actually there: the kind (`kind` is one kind, or a tuple of the kinds one fulfilment
-    serves — `grant_book` answers both `grant_read` and `grant_write`, reading WHICH from the live leaf), and
-    the live status against `FULFILLABLE_STATUSES`.
+    serves — `grant_book` answers both `grant_read` and `grant_write`, reading WHICH from the live leaf), the
+    live status against `FULFILLABLE_STATUSES`, and that it still asks for what was posted (below).
 
     **THE COPY IS NOT TRUSTED, AND THAT IS THE WHOLE POINT.** A governance decision travels as a yObj through
     a console, a Datastore record and a Cloud Task, and by the time it arrives the leaf may have been
     REJECTED. Gating on the copy gates on the status at approve-time, so a decline recorded after the click
     is invisible: the tool acts anyway and then overwrites the rejection with `done` — doing exactly what a
     human refused, and leaving a record saying they approved it.
+
+    **AND THE LEAF MUST STILL BE THE ASK THAT WAS POSTED.** Its requester can withdraw a request and file another under
+    the same uuid and day: another book, write instead of read. The approval was of the posted one, so a leaf that differs
+    from it in any of `ASK_FIELDS` is routed and nothing is written. The act itself still reads only the live leaf, so a
+    forged copy gains nothing: it is refused. The caller therefore posts the WHOLE request as it read it (the console and
+    the autoapprover both do); a copy that leaves out a field the leaf has is refused.
+
+    WHAT THIS DOES NOT COVER: a leaf swapped AFTER this read. The act is still the approved one, but the tool's status
+    writes check the leaf's status only (`expect_status`), so they would mark the swapped-in ask as the one fulfilled.
 
     IT IS ONE FUNCTION BECAUSE IT IS ONE RULE. `connect_book` wrote this sequence first and the next two
     governed fulfilments (`retire_domain`, `issue_email_address`) needed it verbatim; three copies of a
@@ -3017,6 +3257,11 @@ def read_live_leaf(ctx: Any, *, tool: str, request: Any, request_book: Any, requ
                       f"{list(FULFILLABLE_STATUSES)} — a settled governance record is never "
                       f"re-fulfilled, and fulfilling a rejected one would grant access a human explicitly "
                       f"declined and then overwrite the decline with a success")
+    differs = _ask_differs(request, live)
+    if differs:
+        return routed(f"the request in the book no longer says what was approved ({', '.join(differs)} differ from the "
+                      f"request {tool} was given) — nothing was written; read it again and approve it if it is still "
+                      f"wanted. A caller must post the whole request as it read it")
     return stack, book, live, None
 
 
@@ -3110,8 +3355,8 @@ def connect_book(ctx: Any, *, request: dict, request_book: str, request_channel:
     grantee↔subscriber binding.
 
     THE LEAF IS RE-READ, AND THE COPY IS NOT TRUSTED. `request` names WHICH leaf (uuid + created_at) and
-    nothing more: everything acted on — kind, status, target, params — comes from `book.get_request`, read
-    here, now. A governance decision travels as a yObj through a console, a Datastore record and a Cloud
+    what was approved, which the leaf must still say (`read_live_leaf`). Everything acted on — kind, status,
+    target, params — comes from `book.get_request`, read here, now. A governance decision travels as a yObj through a console, a Datastore record and a Cloud
     Task, and by the time it arrives the leaf may have been REJECTED. Gating on the copy would gate on the
     status at approve time, so a decline recorded after that click would be invisible: the tool would seat
     the address anyway and then overwrite the rejection with `done` — granting exactly what a human
@@ -3156,8 +3401,8 @@ def connect_book(ctx: Any, *, request: dict, request_book: str, request_channel:
     the result was right.
 
     `params`:
-      - `request`             : the `connect_book` request being fulfilled. Only its `uuid` + `created_at`
-                                are used — to address the leaf, which is then RE-READ                [required]
+      - `request`             : the `connect_book` request being fulfilled, the WHOLE request as read when it was approved:
+                                the leaf is RE-READ and must still ask for the same                  [required]
       - `request_book` / `request_channel` : the request book holding the leaf                       [required]
       - `committed_at`        : ISO timestamp (default now)                                          [optional]
       - `deliver`             : `deliver(book_uuid, requester) -> bool`, the auto key-deliverer (the same
@@ -3373,9 +3618,9 @@ def grant_book(ctx: Any, *, request: dict, request_book: str, request_channel: A
     channel at the tier the kind names, seal the content key to them, and advance the leaf.
 
     ONE TOOL FOR TWO KINDS, AND THE KIND IS READ FROM THE LIVE LEAF. `grant_read` → listener (`reader`);
-    `grant_write` → actant + listener (`writer`). The posted copy names WHICH leaf and nothing more
-    (`read_live_leaf`): a copy that said `grant_read` over a leaf that says `grant_write` is fulfilled as
-    the leaf says, because the leaf is what the human approved.
+    `grant_write` → actant + listener (`writer`). The posted copy names WHICH leaf, and what
+    was approved (`read_live_leaf`): a copy that says `grant_read` over a leaf that says `grant_write` seats nobody,
+    because one of the two is not what the human approved.
 
     THE GRANTEE IS THE REQUESTER. Unlike `connect_book`, where a subscriber book names a grantee, a grant
     ask has exactly one address it can be about — the one that filed it — and `requester` is stamped by
@@ -3427,8 +3672,8 @@ def grant_book(ctx: Any, *, request: dict, request_book: str, request_channel: A
     no directory book grants without the check — it lists no agents.
 
     `params`:
-      - `request`             : the grant request being fulfilled — `uuid` + `created_at` address the leaf,
-                                which is then RE-READ                                                [required]
+      - `request`             : the grant request being fulfilled, the WHOLE request as read when it was approved: the
+                                leaf is RE-READ and must still ask for the same                      [required]
       - `deployment`          : the deployment (`directory_databook`, or `directory_model: "none"`)  [required]
       - `request_book` / `request_channel` : the request book holding the leaf                       [required]
       - `committed_at`        : ISO timestamp (default now)                                          [optional]
@@ -3933,8 +4178,8 @@ def retire_domain(ctx: Any, *, request: dict, request_book: str, request_channel
     untouched zone.
 
     `params`:
-      - `request`             : the `retire_domain` request. Only its `uuid` + `created_at` are used — to
-                                address the leaf, which is then RE-READ                            [required]
+      - `request`             : the `retire_domain` request, the WHOLE request as read when it was approved: the leaf is
+                                RE-READ and must still ask for the same                            [required]
       - `request_book` / `request_channel` : the request book holding the leaf                     [required]
       - `custodian_override`  : the custodian retiring on an owner's behalf, or retiring a legacy host whose
                                 owner was never recorded. Skips the owner check ONLY — a mainnet host is
@@ -4049,8 +4294,8 @@ def issue_email_address(ctx: Any, *, request: dict, request_book: str, request_c
     and this tool adds no parameter that would reopen one.
 
     `params`:
-      - `request`             : the `issue_email_address` request. Only its `uuid` + `created_at` are used —
-                                to address the leaf, which is then RE-READ                         [required]
+      - `request`             : the `issue_email_address` request, the WHOLE request as read when it was approved: the leaf
+                                is RE-READ and must still ask for the same                         [required]
       - `request_book` / `request_channel` : the request book holding the leaf                     [required]
       - `committed_at`        : ISO timestamp (default now)                                        [optional]
 
@@ -4134,8 +4379,6 @@ def self_publish_decline(raw: bytes) -> Optional[str]:
     profile declines the WHOLE proposal: there is no partial application. A name (`first_name`, `last_name`,
     `full_name`), `email` or `email_confirmed` is the custodian's, even when its value is unchanged (the decision:
     "name and email should not change automatically"); so are `status` and `projects`."""
-    import json  # noqa: PLC0415
-
     from content import directory_identity as di  # noqa: PLC0415
     try:
         doc = json.loads(raw)
@@ -4247,7 +4490,7 @@ def _whoami_filer(people: Any, records: list, requester: str, handle: str, *, ro
     from content import directory_machine as dm  # noqa: PLC0415
     from content import machine_seat  # noqa: PLC0415
 
-    from .seat_keys import own_row  # noqa: PLC0415
+    from .seat_keys import own_row, owned_by  # noqa: PLC0415
     own = None                                         # a machine address's own row, when it is not the root itself
 
     def refuse(reason: str, key: str) -> tuple:
@@ -4274,6 +4517,10 @@ def _whoami_filer(people: Any, records: list, requester: str, handle: str, *, ro
         if who is None or who["handle"] != handle:
             return refuse(f"{requester} is a machine address of someone other than {handle} — a person changes "
                           f"only their own identity; nothing was written", "not_yours")
+        # `person` is only the key a machine is filed under: whose it is, is its owner (as in `identity_refusal_coded`)
+        if not all(owned_by(people, m, handle) for m in live):
+            return refuse(f"{requester} is on a machine that is not {handle}'s — a person changes only their own "
+                          f"identity; nothing was written", "not_yours")
         if root_only:
             why = _root_refusal(who["identity"], recs, person)
             if why:
@@ -4796,8 +5043,9 @@ def release_channel(ctx: Any, *, channel_id: Any, committed_at: Optional[str] = 
 # ---- archive_project / activate_project: a project's lifecycle (organization build plan O10, C1) -------------
 # A project is its MANIFEST in its namespace's book (`/manifests/<project_id>.yobj`). Archiving or activating it
 # changes ONE thing: the manifest's `status`, with a history entry (when, by whom, why, which request) that the
-# room's Archived tab reads. It changes NO seat. DECISION (the operator, 2026-12-07): an archived project's ACL stays
-# as it is — nobody is removed, nobody is added, writers stay writers, new writers are not refused, and there is
+# room's Archived tab reads. It changes NO seat (but the custodian's own, for the length of the write, in
+# a namespace where it has none: `_write_on_namespace`). DECISION (the operator, 2026-12-07): an archived project's
+# ACL stays as it is — nobody is removed, nobody is added, writers stay writers, new writers are not refused, and there is
 # nothing to put back on activate. What archiving changes is the project's VISIBILITY (the room hides it by its
 # status), not who holds a seat on its books' channels. (C1 first built a seat-removing archive; it was reduced to
 # this before it was ever used on a chain.)
@@ -4900,15 +5148,29 @@ def _project_lifecycle(ctx: Any, kind: str, *, requester: Any, configurator: Any
     except Exception as exc:  # noqa: BLE001
         return routed(f"could not re-read the manifest ({type(exc).__name__})")
 
-    # 2 · THE MANIFEST: the new status and its history entry, one anchor. No seat is read or changed.
+    # THE NAMESPACE'S BOOK must be one this hand may write in.
+    try:
+        refused = _namespace_act_refusal(stack.mnembook, inv, ns_ch, _signer_address(ctx.signer))
+    except Exception as exc:  # noqa: BLE001
+        refused = f"could not read who may write in namespace ch{ns_ch} ({type(exc).__name__})"
+    if refused:
+        return routed(refused, code="namespace_not_writable")
+
+    # 2 · THE MANIFEST: the new status and its history entry, one anchor. Nobody's seat changes; the custodian is
+    # on the namespace for the length of the write when it holds no seat there.
     now = committed_at or _now_iso()
     base = {"tool": kind, "project_id": project_id, "namespace_channel": ns_ch, "from": current, "to": to,
             "directory_checked": checked}
     new = pl.transition(manifest, to, at=now, by=requester, reason=reason, request=request_uuid)
     entry = new["history"][-1]
     try:
-        written = _write_namespace_records(stack, inv, ns_ch, signer=ctx.signer, committed_at=now, manifest=new)
+        written = _write_on_namespace(
+            stack, inv, ns_ch,
+            lambda: _write_namespace_records(stack, inv, ns_ch, signer=ctx.signer, committed_at=now, manifest=new),
+            signer=ctx.signer, audit=[], committed_at=now)
     except Exception as exc:  # noqa: BLE001
+        # a seat that did not come off is said whole, whatever became of the write
+        left = f". {exc}" if isinstance(exc, NamespaceSeatLeft) else ""
         # DECIDED BY THE READ-BACK, NOT BY THE RAISE: a write that landed and then lost its socket is a write.
         stored: dict = {}
         try:
@@ -4920,17 +5182,18 @@ def _project_lifecycle(ctx: Any, kind: str, *, requester: Any, configurator: Any
             return {**base, "status": "done", "manifest": None, "anchor": None, "history_entry": entry,
                     "committed_at": now,
                     "warning": f"the manifest write raised ({type(exc).__name__}) but the manifest reads back "
-                               f"{to} with this act's history entry, so the act stands"}
+                               f"{to} with this act's history entry, so the act stands{left}"}
         if write_landed is None:
             return {**base, "status": "failed", "history_entry": entry,
                     "reason": f"the manifest write raised ({type(exc).__name__}) and it could not be read back. "
                               f"Read the manifest: if it says {to} with this history entry the act is done; if "
-                              f"not, re-run"}
+                              f"not, re-run{left}"}
         now_status = pl.manifest_status(stored)
         return {**base, "status": "failed", "history_entry": entry,
                 "reason": f"this act's manifest write did not land ({type(exc).__name__}); the manifest now reads "
                           f"{now_status}" + (" — re-run" if now_status == current else
-                                              " (another act changed it) — check its history before re-running")}
+                                              " (another act changed it) — check its history before re-running")
+                          + left}
     return {**base, "status": "done", "manifest": written.get("manifest"), "anchor": written.get("anchor"),
             "history_entry": entry, "committed_at": now}
 
@@ -4957,7 +5220,8 @@ def archive_project(ctx: Any, *, requester: str, configurator: str, project_id: 
 
     Emits `{"tool", "status": "done"|"failed"|"routed", "project_id", "namespace_channel", "from", "to",
     "directory_checked", "manifest", "anchor", "history_entry", "committed_at"}`. A gate refusal (a bad ask, a
-    no-op, an unauthorised requester, a manifest that changed during the act) is `routed` with nothing written;
+    no-op, an unauthorised requester, a manifest that changed during the act, `namespace_not_writable`: a namespace whose book this hand may not write in,
+    such as a sealed one) is `routed` with nothing written;
     a manifest write that does not land is `failed`."""
     return _project_lifecycle(ctx, "archive_project", requester=requester, configurator=configurator,
                               project_id=project_id, reason=reason, request_uuid=request_uuid,
@@ -4988,7 +5252,8 @@ def activate_project(ctx: Any, *, requester: str, configurator: str, project_id:
 # thing's REGISTRATION in the custodian's ch1 ledger: a book's `book_registration`, a namespace's
 # `namespace_registration` (`physical.archive_lifecycle`: a separate field from the registration's own `status`).
 # O10 AS AMENDED: archiving changes ONLY the lifecycle and the visibility. Every seat stays as it was (no actant or
-# listener is added or removed, and the chain's ACL is never written), nothing is deleted, and activating has
+# listener is added or removed; the custodian alone is on a namespace it has no seat on for the length of its own
+# write there, `_write_on_namespace`), nothing is deleted, and activating has
 # nothing to restore. The room hides archived ones by default behind an Archived tab (O11); the ledger reads leave
 # them out of default listings (`reads.list_books` / `list_namespaces`, `include_archived`).
 #
@@ -5199,13 +5464,29 @@ def _archive_lifecycle() -> Any:
     return archive_lifecycle
 
 
+def _seat_left(book: Any, landed: Any, what: str) -> tuple:
+    """`(landed, reason)` after a copy whose seat did not come off: decided by reading the copy back from the root the
+    chain holds (`book` may still hold a change the chain never took). The reason (None
+    when it landed) sends nobody to the sync for the seat: `seat_left` in the answer says what to do about that."""
+    try:
+        book.roll_back_to_anchored()
+        if landed():
+            return True, None
+        why = "it was not written"
+    except Exception as again:  # noqa: BLE001
+        why = f"it could not be read back ({type(again).__name__})"
+    return False, f"{what}: {why}. Take the custodian's seat off (`seat_left`), then run sync_archive_entries"
+
+
 def _mirror_archive_state(stack: Any, ledger: Any, scope: str, reg: dict, *, signer: Any,
                           committed_at: str) -> dict:
     """Both copies of `reg`'s archive state, in order: the holding namespace book's children entry, then — a
     namespace only — its own book's `/lifecycle.yobj`. Never raises."""
     out = _mirror_child_entry(stack, ledger, scope, reg, signer=signer, committed_at=committed_at)
     if scope == "namespace":
-        out.update(_mirror_own_record(stack, ledger, reg, signer=signer, committed_at=committed_at))
+        own = _mirror_own_record(stack, ledger, reg, signer=signer, committed_at=committed_at)
+        left = " ".join(x["seat_left"] for x in (out, own) if x.get("seat_left"))
+        out.update(own, **({"seat_left": left} if left else {}))
     return out
 
 
@@ -5226,13 +5507,22 @@ def _own_record_for(reg: dict) -> dict:
 def _mirror_own_record(stack: Any, ledger: Any, reg: dict, *, signer: Any, committed_at: str) -> dict:
     """Copy a namespace's archive state into its OWN book (`/lifecycle.yobj`). NEVER RAISES: `{"own_record":
     "written" | "unchanged" | "pending", …}`, a `pending` one with `own_record_reason`."""
-    from physical.namespace_book import write_own_state  # noqa: PLC0415
+    from physical import archive_lifecycle as al  # noqa: PLC0415 — pure, lazy
+    from physical.namespace_book import NAMESPACE_LIFECYCLE_PATH, read_own_state, write_own_state  # noqa: PLC0415
 
     from .reads import _ns_channel  # noqa: PLC0415 — call-time (cycle)
     cid = _ns_channel(reg.get("channel_id"))
     try:
         book, _nsreg = _namespace_book_of(stack, ledger, cid)
-        out = write_own_state(book, _own_record_for(reg), signer=signer, committed_at=committed_at)
+        out = _write_on_namespace(
+            stack, ledger, cid,
+            lambda: write_own_state(book, _own_record_for(reg), signer=signer, committed_at=committed_at),
+            signer=signer, audit=[], committed_at=committed_at)
+    except NamespaceSeatLeft as exc:
+        landed, why = _seat_left(book, lambda: al.child_agrees(read_own_state(book) or {}, reg),
+                                 f"namespace ch{cid}'s own /lifecycle.yobj")
+        return {"own_record": "written" if landed else "pending", "own_record_path": NAMESPACE_LIFECYCLE_PATH,
+                "seat_left": str(exc), **({"own_record_reason": why} if why else {})}
     except Exception as exc:  # noqa: BLE001 — the act stands; the record is repaired by sync_archive_entries
         return {"own_record": "pending",
                 "own_record_reason": f"the ledger reads as done, but namespace ch{cid}'s own /lifecycle.yobj could "
@@ -5277,6 +5567,7 @@ def _holder_of(scope: str, reg: dict) -> Optional[int]:
 def _mirror_child_entry(stack: Any, ledger: Any, scope: str, reg: dict, *, signer: Any, committed_at: str) -> dict:
     """Copy `reg`'s archive state into its children entry. NEVER RAISES: `{"children_entry": "written" |
     "unchanged" | "none" | "pending", …}`, a `pending` one with `children_entry_reason`."""
+    from physical import archive_lifecycle as al  # noqa: PLC0415 — pure, lazy
     from physical.namespace_book import child_path, list_children, write_records  # noqa: PLC0415
 
     from .reads import _ns_channel  # noqa: PLC0415 — call-time (cycle)
@@ -5293,7 +5584,17 @@ def _mirror_child_entry(stack: Any, ledger: Any, scope: str, reg: dict, *, signe
         book, _nsreg = _namespace_book_of(stack, ledger, holder)
         existing = next((c for c in list_children(book) if _ns_channel(c.get("channel_id")) == cid), None)
         entry = _child_entry_for(scope, reg, holder, existing)
-        out = write_records(book, children=[entry], signer=signer, committed_at=committed_at)
+        out = _write_on_namespace(
+            stack, ledger, holder,
+            lambda: write_records(book, children=[entry], signer=signer, committed_at=committed_at),
+            signer=signer, audit=[], committed_at=committed_at)
+    except NamespaceSeatLeft as exc:
+        landed, why = _seat_left(book, lambda: any(al.child_agrees(c, reg) for c in list_children(book)
+                                                  if _ns_channel(c.get("channel_id")) == cid),
+                                 f"ch{holder}'s children entry for ch{cid}")
+        return {"children_entry": "written" if landed else "pending", "children_namespace_channel": holder,
+                "children_path": child_path(cid), "seat_left": str(exc),
+                **({"children_entry_reason": why} if why else {})}
     except Exception as exc:  # noqa: BLE001 — the act stands; the entry is repaired by sync_archive_entries
         return {"children_entry": "pending", "children_namespace_channel": holder,
                 "children_entry_reason": f"the ledger reads as done, but ch{holder}'s children entry for ch{cid} "
@@ -5320,7 +5621,8 @@ _ARCHIVE_DOC = """
     book: a book in no namespace, a top-level namespace) | `pending` (the act is still `done`; the reason is in
     `children_entry_reason`, and `sync_archive_entries` repairs it). A NAMESPACE also reports `own_record`: its
     state written into its OWN book's `/lifecycle.yobj` after the children entry (`written` | `unchanged` |
-    `pending`, with `own_record_reason`), a top-level namespace's included. A gate refusal (a bad ask, an
+    `pending`, with `own_record_reason`), a top-level namespace's included. `seat_left`: the custodian took a seat on
+    one of those namespaces for the write and could not give it back; it says which, and what to do. A gate refusal (a bad ask, an
     unknown or inactive registration, a no-op, an unauthorised requester, a chain or directory read that failed, a
     registration that changed during the act) is `routed`, with a `code` where one applies, and nothing written; a
     registration write that does not land is `failed`."""
@@ -5422,8 +5724,9 @@ def sync_archive_entries(ctx: Any, *, dry_run: bool, deployment: Optional[dict] 
     clobbers it.
 
     IDEMPOTENT: a second run finds everything agreeing and writes nothing. Each namespace book is written with one
-    anchor; one that cannot be opened or written is reported in `failed` and the rest go on. No seat is read or
-    changed, and the ledger is never written.
+    anchor; one that cannot be opened or written is reported in `failed` and the rest go on. The custodian
+    is on a namespace it has no seat on for the length of the write there (`_write_on_namespace`), and the ledger is
+    written only to note that seat.
 
     Params: `dry_run` (required: True reports `changes` and writes nothing), `deployment` (its
     `custodian_principal_book` / `custodian_principal_channel` name the ch1 ledger when the explicit
@@ -5462,6 +5765,8 @@ def sync_archive_entries(ctx: Any, *, dry_run: bool, deployment: Optional[dict] 
     held: dict = {}
     for scope, regs in (("book", books), ("namespace", namespaces)):
         for reg in regs:
+            if scope == "book" and reg.get("role") == "namespace":
+                continue                       # its archive state is on its namespace registration, taken below
             holder = _holder_of(scope, reg)
             if holder is not None and _ns_channel(reg.get("channel_id")) is not None:
                 held.setdefault(holder, []).append((scope, {k: v for k, v in reg.items() if k != "ytype_version"}))
@@ -5533,7 +5838,10 @@ def sync_archive_entries(ctx: Any, *, dry_run: bool, deployment: Optional[dict] 
         if dry_run or not todo:
             continue
         try:
-            w = write_records(book, children=todo, signer=ctx.signer, committed_at=now)
+            w = _write_on_namespace(
+                stack, inv, holder,
+                lambda book=book, todo=todo: write_records(book, children=todo, signer=ctx.signer, committed_at=now),
+                signer=ctx.signer, audit=[], committed_at=now)
         except Exception as exc:  # noqa: BLE001
             out["failed"].append({"namespace_channel": holder, "target": "children",
                                   "reason": f"its children entries could not be written ({type(exc).__name__}: "
@@ -5576,7 +5884,11 @@ def sync_archive_entries(ctx: Any, *, dry_run: bool, deployment: Optional[dict] 
             out["skipped"].append({"namespace_channel": cid, "target": "own", "channel_id": cid, "reason": why})
             continue
         try:
-            w = write_own_state(book, _own_record_for(reg), signer=ctx.signer, committed_at=now)
+            w = _write_on_namespace(
+                stack, inv, cid,
+                lambda book=book, reg=reg: write_own_state(book, _own_record_for(reg), signer=ctx.signer,
+                                                           committed_at=now),
+                signer=ctx.signer, audit=[], committed_at=now)
         except Exception as exc:  # noqa: BLE001
             out["failed"].append({"namespace_channel": cid, "target": "own",
                                   "reason": f"its /lifecycle.yobj could not be written ({type(exc).__name__}: {exc})"})

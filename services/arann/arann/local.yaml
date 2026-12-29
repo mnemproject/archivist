@@ -499,8 +499,8 @@ spec:
 
     # ---- The custodian console (S4, docs/local-console-and-move-up-plan.md §2): mnem cloud's own console, auth,
     # custodian session and hand, over this archive. OPTIONAL: off until `arann console <dep> install` points
-    # {data}/console/current at an adopted, pinned mnem-cloud build. Secrets reach them as owner-only *_FILE paths
-    # (never values); the hand signs with the custodian key only and asks for sudo on its queue (`arann sign`).
+    # {data}/console/current at an adopted, pinned mnem-cloud build. Secrets reach them as owner-only *_FILE paths,
+    # but for the PQ words, which only the hand gets, as the processor does; the hand signs with the custodian key only and asks for sudo on its queue (`arann sign`).
     - name: console-auth
       where: local
       dependsOn: [datastore]
@@ -561,9 +561,16 @@ spec:
         MNEM_SUDO_SIGNER: "queue"
         MNEM_SUDO_ADDRESS: "{founding:sudo_addr}"
         MNEM_CUSTODIAN_MNEMONIC_FILE: "{data}/secrets/console-custodian-key"
+        # as the processor above: without them a book key made here could not be put in a post-quantum archive's escrow
+        MNEM_OPERATOR_PQ_WORDS: "{secret:custodian-pq-words}"
+        MNEM_OPERATOR_PQ_NATIVE_SINCE: "{secret:custodian-pq-native-since}"
         MNEM_TOOLBOX_TOKEN_FILE: "{data}/secrets/console-hand-token"
         MNEM_INVENTORY_BOOK_UUID: "{founding:books.custodian.inv_book_uuid}"
         MNEM_INVENTORY_CHANNEL: "{founding:books.custodian.inv_cid}"
+        # a key made here goes into the archive's keyring file before it is used, and every write takes the archive's
+        # one-writer lock (the toolbox above takes it for each write, the processor for each seat it ends)
+        MNEM_KEYRING_SAVE: "1"
+        MNEM_ONE_WRITER_LOCK: "{data}/one-writer.lock"
       ports: ["{port:8078}"]
       health:
         tcp: 127.0.0.1:{port:8078}
@@ -601,6 +608,11 @@ spec:
         SESSION_PRINCIPAL_CHANNEL: "{founding:books.custodian.inv_cid}"
         # the same file the toolbox above keeps the setting in (`set_request_books`), so a join is seated the same way here
         SESSION_OWN_REQUEST_BOOKS_FILE: "{data}/toolbox/request-books.json"
+        # only the console's own web app may call this service
+        MNEM_SESSION_TOKEN_FILE: "{data}/secrets/console-session-token"
+        # approved acts wait in a queue in this folder; none is accepted until `arann console {deployment} acts on`
+        CHAIN_TASKS_LOCAL_DIR: "{data}/console/acts"
+        SESSION_SELF_URL: "http://127.0.0.1:{port:8077}"
         MNEM_OPERATOR_MNEMONIC_FILE: "{data}/secrets/console-custodian-key"
         MNEM_TOOLBOX_URL: "http://127.0.0.1:{port:8078}"
         MNEM_TOOLBOX_TOKEN_FILE: "{data}/secrets/console-hand-token"
@@ -641,6 +653,7 @@ spec:
         TENANT_ID: "{deployment}"
         AUTH_URL: "http://127.0.0.1:{port:8076}"
         GATEWAY_URL: "http://127.0.0.1:{port:8077}"
+        MNEM_SESSION_TOKEN_FILE: "{data}/secrets/console-session-token"
         SESSION_SECRET_FILE: "{data}/secrets/console-session-secret"
         SPA_DIST: "{data}/console/current/src/services/web/frontend/dist"
         COOKIE_SECURE: "0"

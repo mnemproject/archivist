@@ -243,7 +243,7 @@ version control; in code it is simply the `signer=` you pass through the stack (
 | `discover` | which projects / books / apexes you may target | human-curated |
 | `new_project` | project + code book + data book + runtime identity | human |
 | `join_project` | membership (or your default personal project) | human |
-| `create_book` | a new book under your project (optional `namespace`) | policy or human |
+| `create_book` | a new book under your project (optional `namespace`) | policy (only with a `namespace`) or human |
 | `create_namespace` | a new namespace (target = its path; params `display`, `sealed`, `admin`) | always human |
 | `grant_read` / `grant_write` | access to an existing book | policy (auto-deliverable to a verified principal) or human |
 | `pull_request` | merge a conflicted/governed code push | always human |

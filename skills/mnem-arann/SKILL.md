@@ -80,6 +80,10 @@ values in the environment change. Plan of record: `docs/arann-local-plan.md`. Pe
   a real one, the way out is to move sudo to a new key (sudo `set_key`, signed with the old words by the
   person, to a new key or a Ledger account) and move the custodian seat, which is plan step A13's key work
   — say so, and do not attempt it improvised.
+- **A cloud archive made with one key** (`chain init --one-key`; `founding.json` has `"authority": "single"`): its
+  custodian IS its chain's sudo, as on a hosted tenant, kept in the person's Secret Manager for the toolbox alone. It
+  has no `//sudo` and no sudo books. No service on this machine is given that key, and moving such an archive is not
+  built yet. Its keys go up only after `arann backup <dep> now` holds them. Sudo acts still wait for the person's yes.
 - **Sudo and validator changes sign with the person's sudo key** (their words, or a Ledger once A13 lands)
   and always wait for their word. So does anything that writes to a chain outside a throwaway test.
 - **Show before you move.** Every change of where something runs is a plan the person reads first; act
@@ -94,6 +98,7 @@ values in the environment change. Plan of record: `docs/arann-local-plan.md`. Pe
 | `arann init <dep>` | writes `~/.mnem-archivist/<dep>/arann/arann.yaml` (the manifest: one object per service) |
 | `arann doctor <dep>` | what is missing on this machine (tools, ports, disk) and how to fix it |
 | `arann fetch <dep>` | downloads the pinned toolchain (fake-gcs, Datastore emulator, Java), each checked by SHA-256 |
+| `arann chain build <dep> [--commit SHA] --project P` | builds the chain's node and runtime from Metarium's source on a temporary VM in the person's Google Cloud project (a yes and a price first; `--plan` runs nothing); needs their terminal |
 | `arann adopt <dep> <tool> <path>` | adopts a locally built `metarium-node` / `mnem-media-server` by checksum (until signed releases, M1) |
 | `arann begin <dep>` | **the person runs it**: words → chain → up → found → recovery drill → services → Reading Room join |
 | `arann chain init` / `found` / `recovery-check <dep>` | the single steps `begin` runs that need the words — **the person's**, for when one step is run on its own |

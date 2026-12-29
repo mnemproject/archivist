@@ -103,6 +103,18 @@ def test_an_own_book_made_while_the_service_runs_is_read(w):
     assert w.uuid(w.own) in json.dumps(app.get("/healthz").json())
 
 
+def test_an_own_book_the_loop_may_not_write_to_is_left_to_a_person(w):
+    """A hosted archive's approver signs with a service key that is no writer of it."""
+    w.seat_alice()
+    w.save_keys(w.own)
+    w.ask()
+    w.st.mnembook.remove_actant(w.own, w.cust.ss58_address, signer=w.cust)
+    app = w.app()
+    report = app.post("/tick").json()
+    assert (report["seen"], report["routed"], report["errors"]) == (0, 0, [])
+    assert report["left_to_a_person"] == [w.uuid(w.own)]
+
+
 def test_a_named_ch1_the_chain_does_not_point_at_is_reported(w, monkeypatch):
     monkeypatch.setenv("AUTOAPPROVER_SEAT_REGISTRY", w.registry(w.policy))
     (error,) = w.app().post("/tick").json()["errors"]
@@ -116,3 +128,26 @@ def test_the_live_loop_can_tell_a_requester_where_a_namespace_is(w, monkeypatch)
     monkeypatch.setattr(execute, "Executor", lambda **kw: made.append(kw) or real(**kw))
     w.app()
     assert isinstance(made[0]["deliver_response"].__self__, ResponseDeliverer)
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_an_own_request_book_widens_nobodys_address_kind_reach(w, monkeypatch, readable):
+    import autoapprover.address_kind as lane
+    import custodian_toolbox.address_kind_ask as ask
+    from autoapprover.live import StackBookGranter
+    got, excluded, real = {}, [], lane.AddressKindLane
+    monkeypatch.setattr(lane, "AddressKindLane", lambda **k: got.update(k) or real(**k))
+    monkeypatch.setattr(ask, "answer_ask", lambda _ctx, **k: excluded.append(k["exclude_channels"]) or {"outcome": "answered"})
+    for k, v in {"INTAKE_URL": "http://127.0.0.1:1", "INTAKE_CUSTODIAN_TOKEN": "x", "INTAKE_DEPLOYMENT": "d",
+                 "AUTOAPPROVER_SEAT_DEPLOYMENT": json.dumps({"deployment_name": "d", "directory_databook": {
+                     "uuid": w.uuid(w.policy), "channel": w.policy}})}.items():
+        monkeypatch.setenv(k, v)
+    w.seat_alice()
+    w.app()
+    if not readable:
+        monkeypatch.setattr(StackBookGranter, "own_request_books", lambda _s: (_ for _ in ()).throw(OSError("gone")))
+    out = got["answer"](asker="a", addresses=[])
+    if readable:
+        assert out == {"outcome": "answered"} and w.own in excluded[0] and str(w.shared) in excluded[0]
+    else:
+        assert out["code"] == "unavailable" and excluded == []

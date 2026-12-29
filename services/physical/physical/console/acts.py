@@ -44,6 +44,8 @@ class Act:
     run: Callable[[], str]           # does it; returns the notice shown afterwards
     command: Optional[list[str]] = None   # the exact argv, when the act runs a program
     needs_sign_in: bool = False
+    local_ok: bool = False           # a local session (the one-time link of `arann ui`) may confirm it too
+    facts: list = field(default_factory=list)   # (label, text or list of texts): the friendly sheet's answers
     allowed: frozenset = frozenset()      # addresses that may confirm it (when needs_sign_in)
     back: str = "/chains"            # where the browser goes afterwards
     background: bool = False         # run() only launches a job; the job calls Acts.record when it ends
@@ -60,6 +62,10 @@ def _spent() -> str:
     raise ActRefused("that sheet expired")
 
 
+#: what the log says when the one-time local link confirmed an act: nobody's address
+LOCAL = "local link"
+
+
 class ActRefused(Exception):
     """An act not run; the message is safe to show."""
 
@@ -74,6 +80,8 @@ class Acts:
         self._pending: dict[str, Act] = {}
         self._expired: dict[str, Act] = {}
         self._running: set = set()          # (kind, key) of keyed acts whose run() has not returned
+        self._ran: dict[str, tuple[str, bool]] = {}      # act id -> (its back page, a friendly sheet?), once it was started
+        self.in_hand = 0                    # how many run() calls have not returned
         self._lock = threading.Lock()
 
     def _purge(self, now: float) -> None:
@@ -123,7 +131,7 @@ class Acts:
             act.run = _spent            # drop what run() captured (a secret's value) now, not at GC
         return act
 
-    def confirm(self, act_id: str, who: Optional[str]) -> tuple[Act, str]:
+    def confirm(self, act_id: str, who: Optional[str], *, local: bool = False) -> tuple[Act, str]:
         """Run the act once; (act, notice). ActRefused when it may not run, which is logged too."""
         with self._lock:
             act = self._pending.pop(act_id, None)   # spent now: a second confirm finds nothing
@@ -137,16 +145,20 @@ class Acts:
             act.run = _spent
             self._log(act, who, "refused", "the sheet expired")
             raise ActRefused("that sheet expired; open it again")
-        if act.needs_sign_in:
+        by_link = local and act.local_ok
+        if act.needs_sign_in and not by_link:
             if not who:
                 act.run = _spent            # a refused sheet is spent: drop what run() captured now
                 self._log(act, who, "refused", "not signed in")
-                raise ActRefused("sign in with mnempass first")
+                raise ActRefused("open this page with `arann ui` first" if act.local_ok else
+                                 "sign in with mnempass first")
             if who not in act.allowed:
                 act.run = _spent
                 self._log(act, who, "refused", "address not allowed")
                 raise ActRefused(act.not_allowed_message
                                  or "the signed-in identity is not one this chain lists as its own here")
+        if by_link and who not in act.allowed:
+            who = LOCAL
         act.confirmed_by = who
         self._log(act, who, "started", "")
         slot = (act.kind, act.key) if act.key else None
@@ -156,20 +168,37 @@ class Acts:
                     self._log(act, who, "refused", "already running")
                     raise ActRefused("that is being done right now: wait for it to finish")
                 self._running.add(slot)
+        with self._lock:
+            self.in_hand += 1
+            self._ran[act_id] = (act.back, bool(act.facts))
+            while len(self._ran) > MAX_EXPIRED:
+                del self._ran[next(iter(self._ran))]
         try:
             notice = act.run()
+        except ActRefused as ex:            # run() looked again and declined: its own words are the reason
+            self._log(act, who, "refused", str(ex)[:200])
+            with self._lock:
+                self._ran.pop(act_id, None)
+            raise
         except Exception as ex:  # noqa: BLE001 — the person sees that it failed, and the log says so
             self._log(act, who, "failed", type(ex).__name__)
             if act.fail_message:
                 raise ActRefused(act.fail_message) from None
             raise ActRefused(f"{act.title}: failed ({type(ex).__name__}: {str(ex)[:200]})") from ex
         finally:
+            with self._lock:
+                self.in_hand -= 1
             if slot:
                 with self._lock:
                     self._running.discard(slot)
         if not act.background:
             self._log(act, who, "done", "")
         return act, notice
+
+    def ran(self, act_id: str) -> Optional[tuple[str, bool]]:
+        """For a sheet that is spent because it was confirmed: (the page that shows it, was it a friendly sheet)."""
+        with self._lock:
+            return self._ran.get(act_id)
 
     def record(self, act: Act, who: Optional[str], outcome: str, reason: str = "") -> None:
         """A background act's own ending ("done" / "failed"), written by its job."""

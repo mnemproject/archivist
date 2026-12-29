@@ -7,10 +7,51 @@ a check that took "could not read" for "nobody has one" would hand out somebody'
 """
 from __future__ import annotations
 
+import json
+import os
 from typing import Any, Optional
 
 #: `(genesis, channel, root)` → the list. A root names one exact state of ch1, so an entry is never stale.
 _READ: dict = {}
+
+
+#: The one address besides an operator and the custodian that may be on operators' OWN request books, to READ them: a hosted
+#: archive's console signs its reads with a service key, never the custodian's. It is this hand's own
+#: setting, never a caller's word. Unset (a self-hosted archive): nobody else is let on.
+READER_ENV = "MNEM_REQUEST_BOOK_READER"
+
+
+def request_book_reader() -> tuple[Optional[str], Optional[str]]:
+    """`(address, problem)`: the address in the spelling the chain gives back (ss58 prefix 42), whatever prefix it was
+    set in. A setting that is no address is a `problem`, never "unset": a join that ignored it would make a book nobody
+    reads."""
+    said = (os.environ.get(READER_ENV) or "").strip()
+    if not said:
+        return None, None
+    try:
+        from scalecodec.utils.ss58 import ss58_decode, ss58_encode
+        key = ss58_decode(said)
+        if len(key) != 64:
+            raise ValueError("not an account")
+        return ss58_encode(key, ss58_format=42), None
+    except Exception:  # noqa: BLE001
+        return None, f"{READER_ENV} is not an address ({said[:60]!r}): nobody would read a new operator's request book"
+
+
+def request_book_before(rotated: list, operator: str) -> Optional[str]:
+    """The rotated address that had its own request book and whose place `operator` took, however many rotations ago; or
+    None. `rotated`: ch1's rotated seats. That book is never passed on, so `operator` needs one."""
+    seen, turn = {operator}, [operator]
+    while turn:
+        who = turn.pop()
+        for seat in rotated:
+            before = seat.get("operator_address")
+            if seat.get("rotated_to") == who and before not in seen:
+                if seat.get("request_book"):
+                    return before
+                seen.add(before)
+                turn.append(before)
+    return None
 
 
 def ch1_channel(stack: Any, named: Any = None, custodian: Any = None) -> int:
@@ -31,6 +72,48 @@ def ch1_channel(stack: Any, named: Any = None, custodian: Any = None) -> int:
     return pointer
 
 
+SEAT_STATES = ("active", "rotated")
+
+
+def seats_at(book: Any, root: str, states: tuple = SEAT_STATES) -> list[tuple[str, dict]]:
+    """Every operator seat of ch1 at `root`, as `PrincipalBook._all_operator_seats` lists them, reading the `/members` folder
+    alone (of it, only the folders of `states`). ch1 is the whole ledger: rebuilding all of it for a few dozen seats took
+    thousands of reads and a minute on a live archive, before every join. Each step is the content address the one above it
+    names, so it is as sure as a full load. RAISES when any of it cannot be read, or is listed without its address: only a
+    root that lists no `/members` has no seats."""
+    from content import navigate
+
+    from .app_role import MEMBERS_FOLDER
+    if not root:
+        raise LookupError("the custodian's principal book has no anchored root")
+    store, members = book._tree.store, f"/{MEMBERS_FOLDER}"
+
+    def listed(folders: list) -> list:
+        """What `folders` hold, read side by side; a gateway is asked for leave once for all of them, not once each."""
+        navigate._prefetch(store, folders)
+        return [c for some in navigate.pmap(lambda kuri: navigate.children(store, kuri), folders) for c in some]
+
+    def addressed(children: list) -> list:
+        for c in children:
+            if not c.kuri:
+                raise LookupError(f"/{c.label.strip('/')} is listed without its address")
+        return children
+
+    top = addressed([c for c in listed([root]) if c.is_folder and "/" + c.label.strip("/") == members])
+    wanted = {f"{members}/{state}" for state in states}
+    level = addressed([c for c in listed([c.kuri for c in top]) if c.is_folder and "/" + c.label.strip("/") in wanted])
+    leaves = []
+    while level:
+        below = addressed(listed([c.kuri for c in level]))
+        leaves += [(c.label, c.kuri) for c in below if not c.is_folder and c.label.endswith(".yobj")]
+        level = [c for c in below if c.is_folder]
+    leaves.sort()
+    seats = [(state, kuri) for state in states for path, kuri in leaves if path.startswith(f"{members}/{state}/")]
+    navigate._prefetch(store, [kuri for _state, kuri in seats])
+    return list(zip((state for state, _kuri in seats),
+                    navigate.pmap(lambda seat: json.loads(book.retrieve_leaf(seat[1])), seats)))
+
+
 def own_request_books(stack: Any, named: Any = None, custodian: Any = None) -> list[dict]:
     """`PrincipalBook.operator_request_books` of the custodian's ch1 (`ch1_channel`), at its ANCHORED root, over the RAW
     bootstrap stack. RAISES when ch1 cannot be told, has no anchored root, cannot be opened, or lists a book that cannot
@@ -46,8 +129,7 @@ def own_request_books(stack: Any, named: Any = None, custodian: Any = None) -> l
     if found is None:
         uuid = book_uuid(genesis, channel)
         book = stack.conversation_book(uuid, channel, key=stack.key_for(uuid))
-        book.load(root)
-        found = book.operator_request_books()
+        found = book.request_books_of(seats_at(book, root))
         torn = next((b for b in found if b["uuid"] != book_uuid(genesis, b["channel"])), None)
         if torn:
             raise LookupError(f"the request book recorded for {torn['operator_address']} names channel {torn['channel']} "
@@ -104,6 +186,7 @@ class ChainView:
     def __init__(self, stack: Any, ledger: Any, *, custodian: str, proved: dict, claimed: dict):
         self.mb, self.custodian, self._ledger = stack.mnembook, custodian, ledger
         self._ours = {custodian, getattr(getattr(stack, "escrow", None), "custodian", None)}      # who `grant` lets on too
+        self.reader, self.reader_problem = request_book_reader()
         self._channels = self.mb.channels_snapshot()
         self._proved = {int(c): what for c, what in proved.items() if c}
         self._known = {**{int(c): what for c, what in claimed.items() if c}, **self._proved}
@@ -139,7 +222,8 @@ class ChainView:
         if parent is not None and (not principal or self.governed_by_others(channel)):
             # whoever writes to the namespace governs every channel below it
             return f"channel {channel} sits under the namespace on channel {parent}"
-        others = [a for a in self.seated(channel) if a != operator and a not in self._ours]
+        others = [a for a in self.seated(channel) if a != operator and a not in self._ours
+                  and (principal or a != self.reader or a in self.writers(channel))]        # the reader reads, no more
         if others:
             return f"channel {channel} is open to {', '.join(others)}"
         return None
@@ -162,6 +246,13 @@ class ChainView:
         row = self._channels.get(channel) or {}
         return sorted({*(row.get("actants") or ()), *(row.get("listeners") or ())})
 
+    def writers(self, channel: Any) -> list[str]:
+        return sorted((self._channels.get(channel) or {}).get("actants") or ())
+
+    def unread_by_reader(self, channel: Any) -> bool:
+        """Is there a service that reads the request books, and is it not on this one? Then nobody sees what is asked there."""
+        return self.reader is not None and self.reader not in self._ours and self.reader not in ((self._channels.get(channel) or {}).get("listeners") or ())
+
     def names(self, field: str, value: Any) -> Optional[int]:
         """The channel on the chain that a seat's `request_book` / `request_channel` value names, or None."""
         from content.book_id import book_uuid
@@ -176,13 +267,14 @@ class ChainView:
         return channel not in self._proved and self.custodian in (
             self._channels[channel].get("custodian"), self.mb.channel_configurator_of(channel))
 
-    def unexplained(self, listed: set) -> list[dict]:
+    def unexplained(self, listed: set, *, writer: Optional[str] = None) -> list[dict]:
         """The custodian's channels that nothing accounts for and no seat lists: where a request book somebody forgot to
-        record would show. It is a list to LOOK at, not of request books."""
+        record would show. It is a list to LOOK at, not of request books. `writer`: only the channels this address writes
+        to; asked first, from the snapshot, because what follows reads the chain once or twice for EACH channel."""
         return [{"channel": c, "writers": sorted(row["actants"]), "principal_channel_of": sorted(self._pointers.get(c, []))}
                 for c, row in sorted(self._channels.items())
-                if c not in listed and self.explained(c) is None
+                if c not in listed and (writer is None or writer in row["actants"]) and self.explained(c) is None
                 and self.custodian in (row.get("custodian"), self.mb.channel_configurator_of(c))]
 
 
-__all__ = ["ChainView", "ch1_channel", "own_request_books"]
+__all__ = ["ChainView", "ch1_channel", "own_request_books", "request_book_before"]

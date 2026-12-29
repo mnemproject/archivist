@@ -113,6 +113,20 @@ def existing_project_books(inv: Any, project_id: str, *, purposes: tuple) -> dic
     return out
 
 
+def _keyed(stack: Any, book_uuid: str) -> bool:
+    """Has the book a content key: in the ring, the saved keyring or the escrow (`Stack.find_book_key`)? RAISES when that
+    cannot be told. A single-key ring resolves everything to its one key, which is right: the book IS readable."""
+    find = getattr(stack, "find_book_key", None)
+    if find is not None and getattr(stack, "keyring", None) is not None:
+        return find(book_uuid) is not None
+    try:
+        (stack.keyring.key_for(book_uuid) if getattr(stack, "keyring", None) is not None
+         else stack.key_for(book_uuid))
+        return True
+    except KeyError:
+        return False
+
+
 def _verify_adopted_book(stack: Any, label: str, reg: dict, *, needs_seed: bool,
                          project_id: str) -> bool:
     """Is the registered book WHOLE enough to adopt? Returns whether its content key is present
@@ -121,25 +135,18 @@ def _verify_adopted_book(stack: Any, label: str, reg: dict, *, needs_seed: bool,
     as a loud, precise failure rather than a silent success.
 
     The checks exist because a project book is registered AT BIRTH (before its mint and its seed):
-      * anchored content + NO key in the keyring → a LOST KEY. Nothing here can recover it; refuse.
+      * anchored content + NO key in the keyring, saved or in escrow → a LOST KEY. Nothing here can recover it; refuse.
       * `needs_seed` (the codebook_source expects a template/fork seed) + NO anchored root → the original
         run crashed mid-seed; adopting would deliver an EMPTY book as if it were the fork. Refuse.
       * no key + no content → the crash landed between the registration and the mint; nothing was ever
         sealed, so a fresh mint loses nothing. Return False and let the caller re-mint."""
     bk, ch = reg["book_uuid"], int(reg["channel_id"])
     root = stack.mnembook.channel_custodian_metadata(ch)
-    try:
-        # probe the RING directly (`key_for` on a per-book ring raises KeyError when unmapped; a
-        # single-key ring resolves everything to its one key, which is correct — the book IS readable).
-        (stack.keyring.key_for(bk) if getattr(stack, "keyring", None) is not None
-         else stack.key_for(bk))
-        keyed = True
-    except KeyError:
-        keyed = False
+    keyed = _keyed(stack, bk)
     if not keyed and root:
         raise ValueError(
             f"project {project_id!r}'s {label} book {bk} (ch{ch}) has anchored content but no key in the "
-            f"keyring — a lost key; adopting it would hand over an unreadable book. Recover the keyring "
+            f"keyring or the escrow — a lost key; adopting it would hand over an unreadable book. Recover the keyring "
             f"or retire the registration before re-running create_project")
     if needs_seed and not root:
         # UNBORN AND OWED A SEED — the earlier run died between the book's creation and its seed. This used
@@ -182,7 +189,8 @@ def create_project(stack: Any, *, project_id: str, owner: Optional[str], custodi
     (code / data) ADOPTS that book's coordinates instead of minting a second one; only the missing pieces
     are provisioned. So an at-least-once re-drive of the same fulfilment (a Cloud Tasks retry whose first
     run's outcome record was lost) CONVERGES on the artifacts the first run made, and a run that crashed
-    mid-recipe (project filed, a book missing) is COMPLETED by the retry rather than burning the id. The
+    mid-recipe (project filed, a book missing) is COMPLETED by the retry rather than burning the id. A book whose channel
+    was made and never registered is found by its note in the ledger (`bootstrap.making`), or the retry refuses. The
     project_id is the right dedup key because it IS the project's identity: `project_uuid` is
     uuid5-derived from it, one id names one project by design, and the calling tool derives an absent id
     deterministically (`derive_project_id`). Ownership is NOT checked here — the calling tool's gate
@@ -212,6 +220,7 @@ def create_project(stack: Any, *, project_id: str, owner: Optional[str], custodi
     nothing — re-minted books are listed in the summary's `re_minted`."""
     from physical.app_registry import PROJECT_LOCAL_TYPE, build_project, project_uuid
 
+    from . import making
     from .app_flow import resolve_fork_source
     from .app_install import _ensure_local_type
 
@@ -313,12 +322,35 @@ def create_project(stack: Any, *, project_id: str, owner: Optional[str], custodi
                 source, src = "empty", None
                 source_note = ("codebook_source fell back to 'empty': nothing named a source and this "
                                "custodian has no default bootstrap_template")
+                if adopt_code is not None:
+                    # an earlier run's own empty book: with no source it is owed no seed. Judged again as an empty
+                    # one, so it is adopted as it stands, and given a key if it never got one.
+                    code_state = _verify_adopted_book(stack, "code", adopt_code, needs_seed=False,
+                                                      project_id=project_id)
+                    if not code_state:
+                        re_minted.append("code")
+                    source_note += ("; the code book an earlier run made is empty (if that run named a source, name it "
+                                    "again to fill the book)")
         elif source == "fork":
             src = resolve_fork_source(stack, source_book_uuid=source_book_uuid,
                                       source_channel_id=source_channel_id, inventory=inv)
 
+    # 0c · A BOOK AN EARLIER TRY MADE AND NEVER REGISTERED (the window before its registration) is finished, or this refuses
+    #      (`making.MakingRefused`) here, before anything is written.
+    makings: dict = {}
+    if making.keeps_notes(inv):
+        for label, purpose, reg in (("code", "code", adopt_code), ("data", data_book_purpose, adopt_data)):
+            if reg is None:
+                makings[label] = {"making": making.look(
+                    inv, stack.mnembook, f"project:{project_id}:{label}", me=custodian, requester=owner or custodian,
+                    signer=signer, parent=namespace_channel, seats=(custodian, *writers),
+                    readers=(getattr(stack, "triage_agent", None),), once=False,
+                    done=lambda purpose=purpose: existing_project_books(inv, project_id, purposes=(purpose,))[purpose])}
+
     # K2 D3 — a stack that cannot escrow the keys this mints refuses BEFORE the project record is filed.
-    if hasattr(stack, "require_escrow"):
+    mints = adopt_code is None or adopt_data is None or re_minted or (
+        code_state == "seed-me" and not _keyed(stack, adopt_code["book_uuid"]))
+    if mints and hasattr(stack, "require_escrow"):
         stack.require_escrow("create_project")
 
     # 1 · REGISTER THE PROJECT (kind="project") — the owning entity both books are attributed to.
@@ -333,18 +365,23 @@ def create_project(stack: Any, *, project_id: str, owner: Optional[str], custodi
                          signer=signer, committed_at=committed_at)
 
     def _ns_kw(label: str) -> dict:
-        return ({"namespace_channel": namespace_channel, "role": roles[label]}
-                if namespace_channel is not None else {})
+        return {**({"namespace_channel": namespace_channel, "role": roles[label]}
+                   if namespace_channel is not None else {}), **makings.get(label, {})}
 
     # 2 · the CODE book: ADOPT the registered one, else provision per `codebook_source`. `provision_book`'s
     #     `app_id`+`purpose` register a fresh book to the project (grouped `book_registration`,
     #     purpose="code") in one uniform call.
     forked_from: Optional[dict] = None
+    minted_to_seed: list = []          # never minted again by the repair below: the seed is sealed under this key
     if adopt_code is not None and code_state == "seed-me":
-        # the crashed-mid-seed repair: the book exists, is keyed and is seated — it is missing only its
-        # contents, which is the one thing this run can supply.
+        # the crashed-mid-seed repair: the book exists and is missing its contents, which this run can supply. The
+        # earlier run may have died before its key or its seats too; the book holds nothing, so both are safe to make.
         src_book, src_ch = src
         code_ch, code_book = int(adopt_code["channel_id"]), adopt_code["book_uuid"]
+        if not _keyed(stack, code_book):
+            stack.mint_book_key(code_book)
+            minted_to_seed = ["code"]
+        stack.add_actant(code_ch, custodian, signer=signer)
         stack.provision_book(custodian, signer=signer, committed_at=committed_at,
                              into_book=(code_ch, code_book),
                              source_book_uuid=src_book, source_channel_id=src_ch)
@@ -417,7 +454,7 @@ def create_project(stack: Any, *, project_id: str, owner: Optional[str], custodi
         "data_book": {"book_uuid": data_book, "channel_id": data_ch, "purpose": data_book_purpose},
         "forked_from": forked_from,
         "adopted": adopted,
-        "re_minted": re_minted,
+        "re_minted": re_minted + minted_to_seed,
     }
 
 

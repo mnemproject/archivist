@@ -43,7 +43,7 @@ async fn main() {
         eprintln!("mnem-media-server: {why} — refusing to start");
         std::process::exit(2);
     }
-    let mirror_dir = std::env::var("MS_STREAM_MIRROR_DIR").ok();
+    let mirror_dir = std::env::var("MS_STREAM_MIRROR_DIR").ok().filter(|d| !d.is_empty()); // empty: streams off
     let mut content_roots: Vec<&str> = vec![store_root.as_str()];
     content_roots.extend(lan_root.as_deref());
     content_roots.extend(durable_root.as_deref());

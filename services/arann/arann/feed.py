@@ -15,6 +15,15 @@ The feed is a POINTER, never an authority. A release is one arann may move a ser
   3. the release tag, after the check's fetch, resolves in this checkout to the commit the pin names: the code a
      service will run comes from that tag (ops/update.py moves to tags), never from the feed.
 
+A DOWNLOADED copy (no git: `arann.zipinstall`) has no tag to check, so its third check is the signed pin itself: it must
+name the line this copy follows and the zip's own size and sha256 (`download`), which are checked before the zip is
+opened. The signature covers the Archivist's own code and mnem-core, not the third-party Python packages its setup then
+installs from PyPI (a clone's setup does the same).
+
+A signature does not say that a release is the NEWEST: whoever controls the feed can keep naming an old one. So the
+highest release that ever verified here is kept, a feed that names an older one is said to have gone back, and a release
+signed long ago is said to be old (`went_back`, `old_release`).
+
 Then `service_rows` compares, service by service, what the release would run with what each service RUNS: the
 `service_install` record (S3) when the archive's book has one, else installed.json (the machine's cache), saying which
 it used. The codebook distribution (docs/code-distribution-build-plan.md) is not read here yet: the tag is.
@@ -46,8 +55,32 @@ ENV = "MNEM_ARCHIVIST_FEED"
 MAX_BYTES = 1 << 20
 
 
+#: a feed whose newest release was signed longer ago than this may be stuck: said, never refused
+OLD_DAYS = 45
+
+
 class FeedError(RuntimeError):
     pass
+
+
+def went_back(names: str, seen: str) -> str:
+    return (f"the release feed now names {names}, but this Archivist has already seen the newer {seen}, signed. A feed should "
+            f"never go back: it may be out of date, or someone may be holding updates from you. Nothing is updated from it. "
+            f"Look at get.mnem.com, and check again later")
+
+
+def old_release(pin: Mapping, now=None) -> Optional[str]:
+    """A plain warning when the feed's newest release was signed long ago (None: it is recent, or does not say)."""
+    from datetime import datetime, timezone
+    try:
+        at = datetime.fromisoformat(str(pin.get("created_at")))
+        days = ((now or datetime.now(timezone.utc)) - at).days
+    except (ValueError, TypeError):
+        return None
+    if days <= OLD_DAYS:
+        return None
+    return (f"the newest release in the feed was signed on {at:%Y-%m-%d}, {days} days ago. The feed may be out of date: look at "
+            f"get.mnem.com for a newer one")
 
 
 def default_url(line: str = DEFAULT_LINE, base: str = DEFAULT_BASE) -> str:
@@ -70,6 +103,13 @@ def feed_url(data: Path, env: Optional[Mapping[str, str]] = None) -> str:
     return url if isinstance(url, str) and url else default_url()
 
 
+def follows(data: Path, env: Optional[Mapping[str, str]] = None) -> str:
+    """The line this deployment follows: the one its feed ADDRESS names (`…/archivist/<line>/latest.json`, the
+    person's setting), else the default. A release signed for another line is refused in a downloaded copy."""
+    m = re.search(r"/archivist/([a-z][a-z0-9-]*)/latest\.json$", feed_url(data, env))
+    return m.group(1) if m else DEFAULT_LINE
+
+
 def set_url(data: Path, url: Optional[str]) -> None:
     """Point the deployment at a feed (None: back to the default)."""
     p = settings_file(data)
@@ -88,14 +128,22 @@ def _check_scheme(url: str) -> str:
     return scheme
 
 
-def fetch(url: str, timeout: float = 20.0) -> bytes:  # pragma: no cover — exercised through file:// in tests
-    if _check_scheme(url) == "file":
-        p = Path(urlsplit(url).path)
-        if p.stat().st_size > MAX_BYTES:
-            raise FeedError(f"{url}: larger than {MAX_BYTES} bytes")
-        return p.read_bytes()
+def open_url(url: str, timeout: float = 20.0):
+    """An open https:// or file:// address, to read in a `with`. A redirect to anything but https is refused."""
     import urllib.request
-    with urllib.request.urlopen(url, timeout=timeout) as r:      # noqa: S310 — https only (checked above)
+    if _check_scheme(url) == "file":
+        return open(urllib.request.url2pathname(urlsplit(url).path), "rb")
+
+    class HttpsOnly(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if urlsplit(newurl).scheme != "https":
+                raise FeedError(f"{url} redirects to an address that is not https")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+    return urllib.request.build_opener(HttpsOnly).open(url, timeout=timeout)    # noqa: S310 — https (checked above)
+
+
+def fetch(url: str, timeout: float = 20.0) -> bytes:
+    with open_url(url, timeout=timeout) as r:
         body = r.read(MAX_BYTES + 1)
     if len(body) > MAX_BYTES:
         raise FeedError(f"{url}: larger than {MAX_BYTES} bytes")
@@ -147,7 +195,8 @@ def from_release_record(rec: Mapping, url: str, read: Callable[[str], bytes]) ->
         at = datetime.fromisoformat(rec["released_at"].replace("Z", "+00:00")).astimezone(timezone.utc)
     except ValueError:
         raise FeedError(f"released_at {rec['released_at']!r} is not a date-time") from None
-    art_url = f"{url[:-len('/latest.json')]}/{at:%Y-%m}/{at:%d}/{PIN_ASSET}"
+    files = f"{url[:-len('/latest.json')]}/{at:%Y-%m}/{at:%d}"
+    art_url = f"{files}/{PIN_ASSET}"
     try:
         data = read(art_url)
     except FileNotFoundError:          # the record is there and names it: say so (never "no feed yet")
@@ -164,7 +213,7 @@ def from_release_record(rec: Mapping, url: str, read: Callable[[str], bytes]) ->
     if not isinstance(version, str):
         raise FeedError(f"the record's {PIN_ASSET} names no version")
     return {"schema": SCHEMA, "product": str(pin.get("product", "")), "line": rec["channel"], "version": version,
-            "tag": f"v{version}", "suite_pin": env,
+            "tag": f"v{version}", "suite_pin": env, "files": files,
             "record": {"product": rec["product"], "version": rec["version"], "released_at": rec["released_at"],
                        "pin_sha256": art["sha256"]}}
 
@@ -180,7 +229,7 @@ def load(url: str, read: Callable[[str], bytes] = None) -> dict:
         raise FeedError(f"the feed record is not JSON ({e})") from None
     if isinstance(rec, dict) and rec.get("ytype") == RELEASE_YTYPE:
         return from_release_record(rec, url, read)
-    return parse(raw)
+    return {**parse(raw), "files": url.rsplit("/", 1)[0]}        # its files sit beside it
 
 
 def _tag_commit(repo: Path, tag: str) -> Optional[str]:
@@ -191,7 +240,7 @@ def _tag_commit(repo: Path, tag: str) -> Optional[str]:
     return p.stdout.strip() or None
 
 
-def verify(rec: Mapping, repo: Path = REPO_ROOT, *, pins: Optional[list] = None,
+def verify(rec: Mapping, repo: Path = REPO_ROOT, *, pins: Optional[list] = None, line: str = DEFAULT_LINE,
            tag_commit: Callable[[Path, str], Optional[str]] = _tag_commit) -> dict:
     """`{ok, signed, signature, why, pin}`: may a service be moved to this release (the module's three checks)?"""
     SP, V = ins.suite_pin(), ins.version_tool()
@@ -216,6 +265,18 @@ def verify(rec: Mapping, repo: Path = REPO_ROOT, *, pins: Optional[list] = None,
     except Exception:  # noqa: BLE001
         out["why"] = f"the feed's tag {rec['tag']!r} is not a release tag"
         return out
+    if V.zip_release(repo) is not None:
+        from . import zipinstall
+        if pin.get("line") != line:
+            out["why"] = (f"its signature is for the {pin.get('line') or 'unnamed'} line, and this copy follows the "
+                          f"{line} line")
+            return out
+        if not isinstance(pin.get("commit"), str) or not re.fullmatch(r"[0-9a-f]{40}", pin["commit"]):
+            out["why"] = "its signature names no commit"
+            return out
+        _d, why = zipinstall.download_of(pin, rec["version"])
+        out.update(ok=why is None, why=why or "")
+        return out
     have = tag_commit(repo, rec["tag"])
     if have is None:
         out["why"] = f"the release tag {rec['tag']} is not in this checkout yet (the check fetches it)"
@@ -239,10 +300,12 @@ def target_of(pin: Mapping, source: str, where: str) -> Optional[dict]:
     return w
 
 
-def service_rows(installed_body: Mapping, pin: Mapping, records: Optional[Mapping] = None) -> list:
+def service_rows(installed_body: Mapping, pin: Mapping, records: Optional[Mapping] = None,
+                 prints: Optional[Mapping] = None) -> list:
     """One row per installed service: what it runs (`running`, and from which `basis`), what the release runs
     (`target`), and whether it is `behind`. A `service_install` record and the machine's cache that disagree are
-    flagged (`disagrees`): the record is what the running service last CONFIRMED."""
+    flagged (`disagrees`): the record is what the running service last CONFIRMED. `prints`: the release's fingerprints, for an
+    archive whose services move through the list (`upgrade.on_google`): one made from the same files is not behind."""
     rows = []
     for name, e in sorted((installed_body.get("services") or {}).items()):
         if not isinstance(e, Mapping):
@@ -257,7 +320,7 @@ def service_rows(installed_body: Mapping, pin: Mapping, records: Optional[Mappin
             running = {"version": rec.get("version"), "commit": rec.get("commit"), "digest": e.get("digest")}
             basis = "service_install"
         t = target_of(pin, src, where)
-        if not t:
+        if not t or src == ins.CHAIN_NODE:              # the chain's node: its own step, never moved by a release
             behind, to = False, None
         elif "digest" in t:
             behind, to = bool(t["digest"]) and running.get("digest") != t["digest"], pin.get("version")
@@ -265,7 +328,11 @@ def service_rows(installed_body: Mapping, pin: Mapping, records: Optional[Mappin
             behind = running.get("commit") != t["commit"] and ins._older(running.get("version"), t["version"])
             to = t["version"]
         else:
-            behind, to = bool(t.get("commit")) and e.get("commit") != t.get("commit"), pin.get("version")
+            behind = bool(t.get("commit")) and (e.get("commit") != t.get("commit") or (
+                name in ins.ARCHIVIST_BUILT and ins._older(e.get("version"), pin.get("version"))))
+            to = pin.get("version")
+        if behind and where != "local" and not disagrees and ins.prints_tool().same(e, prints, name):
+            behind, to = False, e.get("version")         # nothing it is made from has changed in this release
         prev = e.get("previous") if isinstance(e.get("previous"), Mapping) else {}
         rows.append({"name": name, "where": where, "source": src, "running": running.get("version"),
                      "previous": prev.get("version") if prev.get("commit") else None,
@@ -293,7 +360,8 @@ def check(m: Manifest, *, read: Callable[[str], bytes] = fetch, call=None, repo:
     not verify says why and lists nothing to move."""
     url = feed_url(m.data, env)
     out: dict = {"url": url, "version": None, "line": None, "ok": False, "signed": False, "signature": "",
-                 "error": None, "services": [], "behind": [], "records": None}
+                 "error": None, "services": [], "behind": [], "records": None, "created_at": None, "went_back": False,
+                 "warnings": []}
     try:
         rec = load(url, read)
     except FileNotFoundError:
@@ -303,18 +371,57 @@ def check(m: Manifest, *, read: Callable[[str], bytes] = fetch, call=None, repo:
         out["error"] = str(e)[:300] or type(e).__name__
         return out
     out.update(version=rec["version"], line=rec.get("line"))
-    v = verify(rec, repo, pins=pins, tag_commit=tag_commit)
+    v = verify(rec, repo, pins=pins, tag_commit=tag_commit, line=follows(m.data, env))
+    if v["ok"]:
+        out["created_at"] = v["pin"].get("created_at")
+        out["warnings"] += [w for w in [old_release(v["pin"])] if w]
+    if v["ok"] and ins.version_tool().zip_release(repo) is not None:
+        have = kept_release(m.data, repo, pins=pins, line=follows(m.data, env))
+        if have and ins._older(rec["version"], have["version"]):       # never replaced by an older one
+            out["went_back"] = True
+            out["warnings"].insert(0, went_back(rec["version"], have["version"]))
+        else:
+            keep_release(m.data, rec)                # what a plan reads: a downloaded copy has no tags
     out.update(ok=v["ok"], signed=v["signed"], signature=v["signature"], error=v["why"] or None)
     records, why = records_for(m, call)
     out["records"] = "service_install" if records is not None else f"installed.json only ({why})"
-    rows = service_rows(ins.read(m.data), v["pin"], records)
+    from . import upgrade
+    rows = service_rows(ins.read(m.data), v["pin"], records, v["pin"].get("prints") if v["ok"] and upgrade.on_google(m) else None)
     from .launch import builds_here
-    ours = {s.name for s in m.local_services() if builds_here(m, s)}
+    # a downloaded copy holds one version's code, so its services move together (Update all)
+    is_zip = ins.version_tool().zip_release(repo) is not None
+    ours = set() if is_zip else {s.name for s in m.local_services() if builds_here(m, s)}
     for r in rows:      # S5: what `arann upgrade --service` can move on its own (the archive's own local code)
         r["movable"] = r["name"] in ours and r["where"] == "local"
+        if r["behind"] and r["where"] == "local" and r["source"].startswith("binary:") and is_zip:
+            r.update(behind=False, kept_program=True)     # a downloaded copy cannot fetch it: kept on the one it runs
     out["services"] = rows
     out["behind"] = [r["name"] for r in rows if r["behind"]] if v["ok"] else []
     return out
+
+
+def kept_file(data: Path) -> Path:
+    return Path(data) / "upgrade" / "release-record.json"
+
+
+def keep_release(data: Path, rec: Mapping) -> None:
+    p = kept_file(data)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({k: rec[k] for k in ("schema", "product", "line", "version", "tag", "suite_pin")
+                               if k in rec}, sort_keys=True) + "\n")
+    os.replace(tmp, p)
+
+
+def kept_release(data: Path, repo: Path = REPO_ROOT, *, pins: Optional[list] = None,
+                 line: Optional[str] = None) -> Optional[dict]:
+    """The highest release a check verified, verified AGAIN now: its pin, or None. The file alone proves nothing."""
+    try:
+        rec = parse(kept_file(data).read_bytes())
+        v = verify(rec, repo, pins=pins, line=line or follows(data))
+    except Exception:  # noqa: BLE001 — absent, malformed, crafted
+        return None
+    return {**v["pin"], "_signed": True, "_signature": v["signature"], "_tag": rec["tag"]} if v["ok"] else None
 
 
 def dry_run_record(envelope: Mapping, *, line: str = "nightly", product: Optional[str] = None) -> dict:

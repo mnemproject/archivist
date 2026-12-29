@@ -42,14 +42,19 @@ Safety, in order, before anything is signed:
 - the chain must report spec_name == --chain and a spec LOWER than the one asked for;
 - the sudo mnemonic is read from Secret Manager (--secret, default "custodian-key", in --project —
   default: the --tunnel project) into memory only, never printed, and must equal the chain's Sudo.Key;
-- you approve the one signature at the terminal.
+- you approve the one signature at the terminal; take your time, because the chain is dialled again after your
+  answer and the checks on it (genesis, spec_name, spec, Sudo.Key) are repeated before signing.
+It sends at most once. If the connection drops after sending, it looks at the chain instead of sending again.
 The chain itself also refuses a Wasm with a different spec_name or a spec that is not higher
 (can_set_code). After inclusion it waits for the new spec and prints the on-chain :code hash.
 """
 import argparse
+import atexit
+import contextlib
 import hashlib
 import importlib.util
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -169,48 +174,123 @@ else:
 
 tunnel = None
 rpc = a.rpc
-if a.tunnel:
+
+
+def open_tunnel():
+    """(Re)open the SSH tunnel to the tenant's mnem-node, on a fresh local port. Sets `tunnel` and `rpc`."""
+    global tunnel, rpc
+    close_tunnel()
     with socket.socket() as sk:
         sk.bind(("127.0.0.1", 0))
         port = sk.getsockname()[1]
+    # ServerAliveInterval: an idle tunnel (the wait at the prompt) is kept up, and a dead one ends by itself
     tunnel = subprocess.Popen(
         ["gcloud", "compute", "ssh", "mnem-node", f"--project={a.tunnel}", f"--zone={a.zone}", "--quiet", "--",
-         "-o", "ExitOnForwardFailure=yes", "-N", "-L", f"{port}:127.0.0.1:9944"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+         "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15",
+         "-N", "-L", f"{port}:127.0.0.1:9944"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
     for _ in range(60):
         try:
             socket.create_connection(("127.0.0.1", port), timeout=1).close()
             break
         except OSError:
             if tunnel.poll() is not None:
-                sys.exit(f"SSH tunnel to mnem-node ({a.tunnel}) failed:\n{tunnel.stderr.read().decode()[-400:]}")
+                raise ConnectionError(f"SSH tunnel to mnem-node ({a.tunnel}) failed:\n"
+                                      f"{tunnel.stderr.read().decode()[-400:]}") from None
             time.sleep(1)
     else:
-        tunnel.kill()
-        sys.exit("SSH tunnel never came up - check gcloud auth and the node")
+        raise ConnectionError("SSH tunnel never came up - check gcloud auth and the node")
     rpc = f"ws://127.0.0.1:{port}"
     print(f"tunnel mnem-node ({a.tunnel}) -> {rpc}")
 
 
-def done(msg, ok=False):
+def close_tunnel():
+    """End the tunnel AND the ssh that gcloud started under it: ending gcloud alone leaves that ssh running."""
+    global tunnel
     if tunnel:
-        tunnel.terminate()
-    if ok:
-        print(msg)
-        sys.exit(0)
-    sys.exit(msg)
+        try:
+            os.killpg(tunnel.pid, signal.SIGTERM)      # its own group (start_new_session), so nothing else is hit
+        except (ProcessLookupError, PermissionError):  # already dead (macOS answers EPERM for a dead group)
+            pass
+        tunnel = None
 
 
-s = SubstrateInterface(url=rpc, ws_options={"timeout": 120})
-before = s.get_block_runtime_version(s.get_chain_head())
-print(f"chain {rpc}: {before.get('specName')} spec {before.get('specVersion')} -> {a.spec}")
-if before.get("specName") != a.chain:
-    done(f"this chain's spec_name is {before.get('specName')!r}, not {a.chain!r} - refusing")
-if int(before.get("specVersion")) >= a.spec:
-    done("the chain is already at or above that spec - nothing to do")
+sent = settled = False
+MAY_BE_IN = ("The transaction may have gone in, or may still. Check the chain (spec, :code, the sudo account's nonce) "
+             "BEFORE running this again.")
+
+
+def warn_if_unsettled():
+    if sent and not settled:
+        print(f"\nstopped after sending, before the outcome was known. {MAY_BE_IN}", file=sys.stderr, flush=True)
+
+
+# Both run on every way out: a crash, Ctrl-C, and (as exits, below) a closed terminal or a kill. Only SIGKILL
+# gets past them. The tunnel is in its own session, so a closed terminal does not reach it by itself.
+atexit.register(warn_if_unsettled)
+atexit.register(close_tunnel)
+def leave(n, _frame):
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)      # a second one must not cut the clean-up short
+    sys.exit(128 + n)
+
+
+for _sig in (signal.SIGHUP, signal.SIGTERM):
+    signal.signal(_sig, leave)
+
+
+class Late(Exception):
+    """A deadline passed. Not an OSError, so nothing that retries on connection errors swallows it."""
+
+
+@contextlib.contextmanager
+def deadline(seconds):
+    """Late after `seconds`, whatever the block is doing. The websocket's own timeout is per read, and a
+    node that keeps sending pings restarts it for ever."""
+    def late(*_):
+        raise Late(f"no answer in {seconds} s")
+    old = signal.signal(signal.SIGALRM, late)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def dial():
+    """A fresh connection to the chain (and, with --tunnel, a fresh tunnel): never one that has sat idle."""
+    if a.tunnel:
+        open_tunnel()
+    return SubstrateInterface(url=rpc, ws_options={"timeout": 120})
+
+
+def done(msg, ok=False):
+    global settled
+    print(msg, file=sys.stdout if ok else sys.stderr, flush=True)
+    settled = True                 # `msg` said what is known, so the exit warning has nothing to add
+    close_tunnel()
+    sys.exit(0 if ok else 1)
+
+
+def check_chain(s):
+    """Refuse unless `s` is the chain to upgrade, below the asked spec. Returns its genesis hash."""
+    before = s.get_block_runtime_version(s.get_chain_head())
+    print(f"chain {rpc}: {before.get('specName')} spec {before.get('specVersion')} -> {a.spec}")
+    if before.get("specName") != a.chain:
+        done(f"this chain's spec_name is {before.get('specName')!r}, not {a.chain!r} - refusing")
+    if int(before.get("specVersion")) >= a.spec:
+        done("the chain is already at or above that spec - nothing to do")
+    return s.get_block_hash(0)
+
+
+try:
+    s = dial()
+except ConnectionError as e:
+    done(str(e))
+chain_genesis = check_chain(s)
 if not a.no_data_book_check:
     # the data book must live on THIS chain: the filed runtime is checked against the chain it upgrades
-    chain_genesis = s.get_block_hash(0)
     why = crf.same_chain(book_genesis, chain_genesis)
     if why:
         done(f"{why} - refusing")
@@ -222,31 +302,81 @@ if r.returncode != 0:
     done(f"could not read secret {a.secret!r} in {project}:\n{r.stderr.strip()}")
 sudo = Keypair.create_from_mnemonic(r.stdout.strip(), ss58_format=42)
 r = None
-chain_sudo = str(s.query("Sudo", "Key").value)
-if sudo.ss58_address != chain_sudo:
-    done(f"{a.secret} holds {sudo.ss58_address}, but the chain's sudo key is {chain_sudo} - refusing")
+
+
+def check_sudo(s):
+    chain_sudo = str(s.query("Sudo", "Key").value)
+    if sudo.ss58_address != chain_sudo:
+        done(f"{a.secret} holds {sudo.ss58_address}, but the chain's sudo key is {chain_sudo} - refusing")
+
+
+check_sudo(s)
 print(f"sudo  {sudo.ss58_address} (matches the chain's Sudo.Key)")
 
-inner = s.compose_call("System", "set_code", {"code": "0x" + code.hex()})
-call = s.compose_call("Sudo", "sudo", {"call": inner})
 ans = input(f"\n  sign Sudo.sudo(System.set_code(<{len(code):,} bytes, {got_hash[:18]}...>)) on {a.chain} -> spec {a.spec}\n"
             f"  as {sudo.ss58_address}{' (data book NOT checked)' if a.no_data_book_check else ''} ? [y/N] ")
 if ans.strip().lower() != "y":
     done("declined - nothing signed")
-xt = s.create_signed_extrinsic(call=call, keypair=sudo)
-receipt = s.submit_extrinsic(xt, wait_for_inclusion=True)
-print(f"included in {receipt.block_hash}  ok={receipt.is_success}")
-if not receipt.is_success:
-    done(f"the extrinsic failed: {receipt.error_message}")
-for e in receipt.triggered_events:
-    if e.value.get("event_id") in ("Sudid", "CodeUpdated", "ExtrinsicFailed"):
-        print(f"event {e.value.get('module_id')}.{e.value.get('event_id')} {e.value.get('attributes')}")
+
+# The connection has sat idle for as long as the question did, and the node or the tunnel may have closed it
+# (2026-12-26: a first try on a live chain died here). Dial again, and repeat the checks on what answers.
+try:
+    with deadline(180):
+        s = dial()
+        if check_chain(s) != chain_genesis:
+            done("after reconnecting, the chain's genesis is not the one checked before the question - refusing")
+        check_sudo(s)
+        inner = s.compose_call("System", "set_code", {"code": "0x" + code.hex()})
+        call = s.compose_call("Sudo", "sudo", {"call": inner})
+        xt = s.create_signed_extrinsic(call=call, keypair=sudo)
+except Exception as e:  # noqa: BLE001 - whatever it was, nothing has been sent
+    done(f"stopped before anything was sent ({type(e).__name__}: {e}) - safe to run again")
+
+failed = None
+sent = True
+try:
+    with deadline(120):
+        receipt = s.submit_extrinsic(xt, wait_for_inclusion=True)
+        print(f"included in {receipt.block_hash}  ok={receipt.is_success}")
+        if receipt.is_success is False:        # None: the library could not tell, so the chain is asked below
+            failed = receipt.error_message or "no reason given"
+        for e in receipt.triggered_events:
+            if e.value.get("event_id") in ("Sudid", "CodeUpdated", "ExtrinsicFailed"):
+                print(f"event {e.value.get('module_id')}.{e.value.get('event_id')} {e.value.get('attributes')}")
+except Exception as e:  # noqa: BLE001 - sent, or perhaps sent: the chain decides, never a second send
+    print(f"no clear answer after sending ({type(e).__name__}: {e}).\n"
+          f"Looking at the chain to see whether it went in. Nothing is sent again.")
+if failed:
+    done(f"the extrinsic failed: {failed}")
+
+read = last = 0
+give_up = time.monotonic() + 600
 for _ in range(30):
     time.sleep(6)
-    v = s.get_block_runtime_version(s.get_chain_head())
-    if int(v.get("specVersion")) >= a.spec:
-        live = s.rpc_request("state_getStorage", ["0x3a636f6465"])["result"]
-        h = "0x" + hashlib.blake2b(bytes.fromhex(live[2:]), digest_size=32).hexdigest()
-        done(f"LIVE: {v.get('specName')} spec {v.get('specVersion')}  :code blake2 {h}"
-             f"  {'== the Wasm you sent' if h == got_hash else '!= the Wasm you sent - investigate'}", ok=True)
-done("included, but the new spec is not live after 3 minutes - check the chain before anything else")
+    try:
+        with deadline(60):
+            v = s.get_block_runtime_version(s.get_chain_head())
+            read += 1
+            last = int(v.get("specVersion"))
+            if last < a.spec:
+                continue
+            live = s.rpc_request("state_getStorage", ["0x3a636f6465"])["result"]
+    except Exception as e:  # noqa: BLE001 - a dropped read: dial again and keep looking
+        if time.monotonic() > give_up:
+            break
+        print(f"reading the chain failed ({type(e).__name__}); dialling again")
+        try:
+            with deadline(90):
+                s = dial()
+        except Exception:  # noqa: BLE001 - try again on the next turn
+            pass
+        continue
+    h = "0x" + hashlib.blake2b(bytes.fromhex(live[2:]), digest_size=32).hexdigest()
+    done(f"LIVE: {v.get('specName')} spec {v.get('specVersion')}  :code blake2 {h}"
+         f"  {'== the Wasm you sent' if h == got_hash else '!= the Wasm you sent - investigate'}", ok=h == got_hash)
+if last >= a.spec:
+    done(f"spec {last} is LIVE, but its :code could not be read to compare it with the Wasm you sent - compare it "
+         f"by hand (blake2 {got_hash}). Do not run this again.")
+if read:
+    done(f"the new spec was not live at the last of {read} readings of the chain. {MAY_BE_IN}")
+done(f"the chain could not be read since sending, so the new spec may be LIVE. {MAY_BE_IN}")

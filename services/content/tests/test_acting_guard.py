@@ -85,6 +85,17 @@ def test_a_department_machine_with_no_verified_person_is_refused_not_filed_unatt
     assert not book.has_path("/n/a.yobj")
 
 
+def test_many_records_at_once_are_each_stamped_or_all_refused(book):
+    _typed(book)
+    acting.install_guard(Stub(who=None))
+    with pytest.raises(ValueError):
+        book.file_records([(_note(), "/n/a.yobj"), (_note(), "/n/b.yobj")], signer=VM1)
+    assert not book.has_path("/n/a.yobj") and not book.has_path("/n/b.yobj")
+    acting.install_guard(Stub())
+    book.file_records([(_note(), "/n/a.yobj"), (_note(), "/n/b.yobj")], signer=VM1)
+    assert [book.read_record(f"/n/{x}.yobj")["acting"] for x in "ab"] == [H_ALICE, H_ALICE]
+
+
 def test_a_record_that_already_names_someone_else_is_refused(book):
     _typed(book)
     acting.install_guard(Stub())

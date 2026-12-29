@@ -257,16 +257,25 @@ def live_push(ctx: Any) -> Callable[..., dict]:  # pragma: no cover — live cha
                                   signer=kp)
             if (kl.root_kuri or None) != (base_root or None):
                 return {"root_kuri": None, "reason": f"the book's head is {kl.root_kuri!r}, not {base_root!r}"}
-            now = datetime.now(timezone.utc).isoformat()
-            kl.file_many(DEPLOY_BRANCH, files)
-            author = {"address": getattr(kp, "ss58_address", None), "name": "custodian"}
-            kl.commit(DEPLOY_BRANCH, message, author=author, committed_at=now)
-            res = kl.push(DEPLOY_BRANCH, signer=kp, author=author, committed_at=now, on_conflict="defer",
-                          on_contention="fail")
-            if res.kind != "fast_forward":
-                return {"root_kuri": None, "reason": f"the push ended {res.kind}"}
-            return {"root_kuri": res.origin_root, "commit_kuri": res.commit_kuri}
+            return file_version(kl, files, branch=DEPLOY_BRANCH, message=message, signer=kp,
+                                now=datetime.now(timezone.utc).isoformat())
     return push
+
+
+def file_version(kl: Any, files: list, *, branch: str, message: str, signer: Any, now: str) -> dict:
+    """One commit of exactly `files` on `branch` of this fresh copy (what the last version had and this one has not is
+    gone from the head; the book's history keeps it), and the copy put on the book. NOT `KilaiLocal.push`: that one
+    merges a head that moved, and what would land is then a tree nobody built. When it moved, nothing is written."""
+    pre = f"/worktrees/{branch}/"
+    keep = {f["path"].lstrip("/") for f in files}
+    kl.unfile_many(branch, sorted(p[len(pre):] for p in kl.book.leaf_map() if p.startswith(pre) and p[len(pre):] not in keep))
+    kl.file_many(branch, files)
+    author = {"address": getattr(signer, "ss58_address", None), "name": "custodian", "authored_at": now}
+    kl.commit(branch, message, author=author, committed_at=now)
+    res = kl.push_fast_forward(signer=signer, committed_at=now, message=message)
+    if res.kind != "fast_forward":
+        return {"root_kuri": None, "reason": f"the push ended {res.kind}"}
+    return {"root_kuri": res.origin_root, "commit_kuri": res.commit_kuri}
 
 
 def _ledger_state(ctx: Any, only: Optional[str] = None) -> dict:  # pragma: no cover — live wiring

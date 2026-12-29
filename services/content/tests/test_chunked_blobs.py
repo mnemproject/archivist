@@ -372,18 +372,35 @@ def test_CHUNKS_IN_FLIGHT_ROUND_TRIP_IN_ORDER_AND_MATCH_THE_ONE_AT_A_TIME_FILE(w
     assert 1 < slow.peak <= n, f"{slow.peak} writes ran at once with in_flight={n}"
 
 
-def test_IN_FLIGHT_IS_FASTER_WHEN_EACH_WRITE_WAITS_ON_A_ROUND_TRIP(world):
-    import time
+class _FourAtOnce:
+    """A store whose chunk writes return only `together` at a time: each waits inside `put` until that many are in it.
+    The writes after the first `chunks` (the manifest) go straight through."""
+
+    def __init__(self, inner, together, chunks, patience):
+        import itertools
+        import threading
+        self.inner, self.chunks, self.patience = inner, chunks, patience
+        self.door, self.n, self.met = threading.Barrier(together), itertools.count(), []
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def put(self, data: bytes, **kw) -> str:
+        if next(self.n) < self.chunks:
+            self.met.append(self.door.wait(self.patience))      # BrokenBarrierError when the others never come
+        return self.inner.put(data, **kw)
+
+
+def test_FOUR_IN_FLIGHT_MEANS_FOUR_WRITES_WAIT_ON_THEIR_ROUND_TRIP_TOGETHER(world):
+    """What makes it fast on a slow link: 16 writes cost 4 round trips, not 16. Counted, not timed: a clock says how
+    busy the machine is. No write returns until four are waiting, so with fewer at once, at any point of the file, none
+    ever would. The patience only bounds that failure; a pass never waits for it."""
     data = os.urandom(16 * 4096)
-    one, _ = _slow_host(world, delay=0.04, jitter=False)
-    t = time.monotonic()
-    one.put_stream(io.BytesIO(data), chunk_size=4096)
-    serial = time.monotonic() - t
-    four, _ = _slow_host(world, delay=0.04, jitter=False)
-    t = time.monotonic()
-    four.put_stream(io.BytesIO(data), chunk_size=4096, in_flight=4)
-    parallel = time.monotonic() - t
-    assert parallel < serial / 2.5, f"4 in flight took {parallel:.2f}s against {serial:.2f}s one at a time"
+    store = _FourAtOnce(world.store, together=4, chunks=16, patience=60)
+    out = _Host(store, world.key).put_stream(io.BytesIO(data), chunk_size=4096, in_flight=4)
+    assert sorted(store.met) == sorted([0, 1, 2, 3] * 4), "the 16 writes did not go as four groups of four"
+    manifest = world.reader.open_manifest(out["kuri"], CH, key=world.key)
+    assert b"".join(world.reader.iter_plaintext(manifest, CH, key=world.key)) == data
 
 
 def test_A_WRITE_THAT_FAILS_IN_FLIGHT_RAISES_AND_LEAVES_NO_MANIFEST(world):

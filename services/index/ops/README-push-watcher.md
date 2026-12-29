@@ -66,3 +66,32 @@ and no `b0273ce6`/governed-only book should appear in the POSTs.
 
 `push-watcher.py --pause` / `--resume` mark the ACL paused/resumed for the chain snapshot tooling; they are
 NOT wired to SIGTERM, so a plain restart never falsely pauses the gate.
+
+## On a self-hosted archive's node (no Docker)
+
+A self-hosted archive's node (`arann-<deployment>-node-1`) has no Docker and no route to the internet, so arann packs
+the watcher with everything it needs and puts it there. The plan's items are `image-watcher` and `watcher`
+(`services/arann/arann/gcptenant.py`); the code is `nodewatcher.py` (arann's side) and `nodewatcher_install.py` (what
+runs on the node).
+
+| file here | what it is |
+|---|---|
+| `build-watcher-bundle.py` | run by Cloud Build as `arann-build`: one reproducible `<sha256>.tar.gz` in `gs://<artifacts>/watcher/` |
+| `watcher-deps.in` / `watcher-deps.lock` | every third-party library, by hash, for Python 3.11 on Linux x86_64 |
+| `watcher-launch.py` | takes the one-watcher lock, reads the runtime key, becomes `push-watcher.py` |
+| `mnem-index-push-node.service` | its unit; installed as `mnem-index-push.service` |
+
+The key goes from Secret Manager into memory and through a pipe (`MNEM_PUSH_MNEMONIC_FD`) to the watcher. It is in no
+file, argument, environment, unit or journal line. The watcher runs as `mnem-watcher`, which cannot see the chain's
+folders.
+
+An install is `arann`'s step on the node: download by exact sha256, unpack beside the running version, switch, and wait
+for `cycle ok`. If that does not come, the previous version and its settings go back. The last two good versions stay in
+`/opt/mnem-watcher`. On the node:
+
+    systemctl status mnem-index-push
+    sudo journalctl -u mnem-index-push -f | grep 'cycle '
+    readlink /opt/mnem-watcher/current /opt/mnem-watcher/good
+
+After changing `watcher-deps.in`, or `services/_wheels/mnem-core-deps.lock`, make the lock again (its first lines hold
+the command) and run `services/index/tests/test_watcher_bundle.py`.

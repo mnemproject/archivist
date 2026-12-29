@@ -30,7 +30,8 @@ Each cycle (`PUSH_INTERVAL`, default 30s):
 
 Env: INDEX_URL, MNEM_RPC (default ws://127.0.0.1:9944), MNEM_CUSTODIAN_SS58 (projection scope, repeatable
 via comma), MNEM_PUSH_MNEMONIC (runtime key, resolved from Secret Manager at boot), PUSH_INTERVAL,
-PUSH_ONCE (1 → one cycle then exit).
+PUSH_ONCE (1 → one cycle then exit). MNEM_PUSH_MNEMONIC_FD, when set, wins over MNEM_PUSH_MNEMONIC: the number
+of an open pipe the runtime key is read from, so the key is in no environment (watcher-launch.py uses it).
 
 Lifecycle one-shots (for the chain pauser — metarium-chain-operator's pause→snapshot tooling; NOT wired to
 SIGTERM, so a plain restart/deploy never falsely pauses the gate):
@@ -56,7 +57,21 @@ CUSTODIANS = [c.strip() for c in os.environ.get("MNEM_CUSTODIAN_SS58", "").split
 INTERVAL = float(os.environ.get("PUSH_INTERVAL", "30"))
 ONCE = os.environ.get("PUSH_ONCE") == "1"
 
-_KP = Keypair.create_from_mnemonic(os.environ["MNEM_PUSH_MNEMONIC"].strip(), ss58_format=42)
+
+def _signer() -> Keypair:
+    fd = os.environ.pop("MNEM_PUSH_MNEMONIC_FD", None)
+    if fd is None:
+        words = os.environ["MNEM_PUSH_MNEMONIC"]
+    else:
+        with os.fdopen(int(fd), "r", encoding="utf-8") as pipe:
+            words = pipe.read()
+    try:
+        return Keypair.create_from_mnemonic(words.strip(), ss58_format=42)
+    except Exception:  # noqa: BLE001 — never echo what was being read
+        raise SystemExit("the runtime key is not valid recovery words") from None
+
+
+_KP = _signer()
 
 
 def _mk_auth():

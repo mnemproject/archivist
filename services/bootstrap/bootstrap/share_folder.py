@@ -80,16 +80,20 @@ or a key. What this function does provide is a narrow blast radius — the adopt
 registration's provenance names THIS source book, channel and folder, so a stranger's fulfilled uuid only
 reaches a book they were already promoting the same folder of the same book to make.
 
-WHAT A RESUMED DRIVE DOES NOT RESTORE: the dead drive's PENDING DELTAS. Step 3's claim above — one commit
-whose `documents` attest both halves — holds for a promotion that runs start to finish. A drive that died
-after `unfile_records` had cascaded (which WRITES THROUGH to the lookup projection, so the vacate outlives
-the process even though it never anchored) left its `"removed"` deltas in memory; the resuming drive finds
-the folder already gone, so it has nothing to unfile and its commit `documents` name only the reference.
-The ROOT it publishes is complete either way — a root is a whole-tree snapshot, so the removals are in it
-whether or not a `documents` entry describes them — but the per-path attestation of that one promotion is
-split, and a reader reconstructing "what happened to `/docs/shared`" from `documents` alone would see the
-reference appear without the removals beside it. Recording it here rather than papering over it: the fix
-is a resumable pending log, not something this function can fake.
+NOTHING LEAVES A BEFORE IT WAS READ BACK FROM B. Step 2 takes files out of A, so just before it `_read_back`
+opens every one of them in B AS THE CHAIN HOLDS B, with the key the keyring holds for B now, and compares the
+bytes with A's. That runs for a first drive and for an adopt alike, whatever a person did in between (a key made
+by hand, a file edited in A or in B). One file that does not open, or differs, refuses the promotion: A keeps
+everything, and the refusal names B and the files.
+
+A DRIVE THAT DIES LEAVES A AS IT WAS, IN THE LOCAL COPY TOO. A write on an open book goes through to this machine's
+lookup projection at once, so a vacate made there would outlive a drive that dies before the anchor. Steps 2 and 3
+therefore run in a session of A that has no projection; the local copy takes the new root only once it is anchored.
+
+THE LOCAL COPY MUST HOLD WHAT THE CHAIN HOLDS. Step 3 publishes A's local tree as a whole, so a copy that is
+behind would take out what other writers saved since. A stale copy is replaced by the anchored one, and one that
+lacks or alters an anchored file is refused before B is made (`_refuse_other_changes`). Files only ADDED locally
+and not saved yet are carried along.
 
 WHAT ADOPTION VERIFIES, BECAUSE THE STAMP PROVES LESS THAN IT LOOKS. `register_book` runs inside
 `create_book`, i.e. at the TOP of `provision_book`, so the stamp lands before the key is minted, the seats
@@ -100,8 +104,8 @@ which RAISES on a per-book keyring that never persisted the mint — the loud ou
 subtree away behind a lost key is unrecoverable) and requires every leaf currently under the folder in A to
 be present in B before it will vacate anything. That check is what makes the half-provisioned cases fail
 loudly instead of quietly: an unseeded B has none of them, and a leaf a writer added to A BETWEEN the two
-drives is in A and not in B, so vacating would strip it from A's tree while B never held it. It is
-path-level only — it does not compare bytes, so a leaf EDITED in A between drives is not detected.
+drives is in A and not in B, so vacating would strip it from A's tree while B never held it. `_read_back` makes
+that check, and compares the bytes.
 
 PROVENANCE IS PARTIAL, and the shortfall is stated rather than smoothed over. A fork gets fresh lineage:
 B's commit sequence starts at 0 with no `previous_commit_kuri` reaching A, so B does not carry A's
@@ -135,9 +139,13 @@ shape was implemented as written rather than widened unilaterally — but adding
 """
 from __future__ import annotations
 
+import json
+import logging
 import re
 from dataclasses import dataclass
 from typing import Any, Optional
+
+_LOG = logging.getLogger("mnem.bootstrap.share_folder")
 
 
 class AlreadyPromoted(ValueError):
@@ -152,17 +160,43 @@ class AlreadyPromoted(ValueError):
         self.channel_id = channel_id
 
 
-class PromotionDiverged(ValueError):
-    """An `origin_request` adopt was refused: the book the registration names does not hold every leaf that
-    is currently under the folder in A, so vacating A would strip leaves nothing else has (see the module
-    docstring on what adoption verifies). Carries the coordinates and the missing paths so the operator can
-    reconcile — file the stragglers into B and re-drive, or promote deliberately without the request key."""
+def _reference_at(book: Any, at: str) -> dict:
+    """The `book_reference` at `at`: sealed, or in plaintext where the folder was shared with everyone."""
+    try:
+        return book.read_record(at)
+    except Exception:  # noqa: BLE001 — what a sealed reader raises on plaintext is the store's own; the first error stands
+        try:
+            ref = json.loads(book.read_public(at))
+        except Exception:  # noqa: BLE001
+            ref = None
+        if not isinstance(ref, dict):
+            raise
+        return ref
 
-    def __init__(self, message: str, *, book_uuid: str, channel_id: int, missing: tuple = ()):
+
+class PromotionDiverged(ValueError):
+    """The promotion was refused before anything left A: B does not hold, readable and unchanged, every leaf
+    under the folder in A, so vacating A would strip leaves nothing else has. Carries B's coordinates and the
+    paths, as B would hold them: `missing` (not in B), `unreadable` (B's key does not open them, or their bytes
+    are gone) and `different` (B holds other bytes)."""
+
+    def __init__(self, message: str, *, book_uuid: str, channel_id: int, missing: tuple = (),
+                 unreadable: tuple = (), different: tuple = ()):
         super().__init__(message)
         self.book_uuid = book_uuid
         self.channel_id = channel_id
         self.missing = missing
+        self.unreadable = unreadable
+        self.different = different
+
+
+class LocalCopyDiffers(ValueError):
+    """The promotion was refused before this drive made or took out anything: this machine's copy of A lacks or alters
+    files that the chain holds, and the promotion would publish that. `.paths` names them."""
+
+    def __init__(self, message: str, *, paths: tuple = ()):
+        super().__init__(message)
+        self.paths = tuple(paths)
 
 
 @dataclass(frozen=True)
@@ -175,10 +209,7 @@ class SharedFolder:
     `adopted` is True when B was NOT provisioned by this call — an `origin_request` re-drive resolved the
     book a previous drive had already founded and finished the promotion onto it. Everything else on the
     record still describes THIS drive: the source coordinates are A as observed now, not at first drive, and
-    `key` is B's key as the keyring resolves it (never re-minted — that would orphan B's sealed content).
-    On an adopt that resumed a drive which had ALREADY vacated the folder, `promoted_paths` is empty and
-    `source_folder_kuri` is `""` — there was no folder left in A to take or to address. The first drive's
-    record holds those; this one honestly reports that it took nothing."""
+    `key` is B's key as the keyring resolves it (never re-minted — that would orphan B's sealed content)."""
 
     book_uuid: str
     channel_id: int
@@ -235,10 +266,129 @@ def _parent(path: str) -> str:
     return head or "/"
 
 
+def _some(paths: Any) -> str:
+    paths = sorted(paths)
+    return f"{paths[:5]}" + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
+
+
+def _leaves(book: Any, root: str) -> dict:
+    """`path -> leaf tuple` (entry facts included) of A at `root`. Never what is inside a grafted folder: those are
+    another tree's files, under the paths they have there."""
+    from content import navigate
+    return {e[1]: e[1:] for e in navigate.tree_entries(book.archiver.store, root, facts=True) if e[0] == "leaf"} \
+        if root else {}
+
+
+def _tell_this_process(stack: Any, book: Any, act: Any, chain_root: str, saved: Optional[str]) -> None:
+    """What a save through the open book does after it lands, for one made in a session with no projection: this process
+    has seen that commit, the index (its mirrors too) moves to it with its rows stamped, and the local copy follows. The
+    share is DONE by now, so a step that fails is logged and the next is still tried: the index's next refresh and the
+    book's next reader bring the paths and the root up to date (rows it did not stamp may stay unstamped)."""
+    from content.commit_root import note_anchored
+    from content.index_refresh import refresh_tree
+
+    def index() -> None:
+        if stack.repository is not None and stack.refresh_index_on_anchor:
+            refresh_tree(act.archiver.store, stack.repository, book.book_uuid, act.root_kuri,
+                         from_root=chain_root or None, commit=saved)
+    for what, step in (("commit", lambda: note_anchored(stack.repository, book.book_uuid, act.root_kuri, saved)),
+                       ("index", index), ("local copy", lambda: book.load(act.root_kuri))):
+        try:
+            step()
+        except Exception:  # noqa: BLE001
+            _LOG.warning("share_folder: book %s is saved at %s, but its %s was not brought up to it here",
+                         book.book_uuid, act.root_kuri, what, exc_info=True)
+
+
+def _refuse_other_changes(book: Any, at: str, anchored: dict) -> None:
+    """Every file the chain holds in A must be in the local copy as it is: the whole local tree gets published."""
+    have = book.leaf_map()
+    odd = tuple(sorted(p for p, leaf in anchored.items() if have.get(p) != leaf[1]))
+    if odd:
+        raise LocalCopyDiffers(
+            f"share_folder: this machine's copy of book {book.book_uuid!r} (ch{book.channel_id}) lacks or alters "
+            f"{len(odd)} file(s) the chain holds: {_some(odd)}. Sharing {at!r} would publish that too. Nothing was taken "
+            f"out. If saves of this book are still queued here, send them first (`drain_chain_writes`, "
+            f"`checkpoint_flush`) and ask again. If none are, drop what this copy has not saved "
+            f"(`stack.open_book({book.book_uuid!r}, {book.channel_id}).base_on_anchored()`) and ask again; saving it would "
+            f"change those files for everyone.", paths=odd)
+
+
+def _read_back(stack: Any, book: Any, at: str, promoted: tuple, *, book_uuid: str, channel_id: int,
+               resumable: bool) -> bytes:
+    """THE GATE before anything leaves A: every promoted file opens in B, as the chain holds B, with the key the
+    keyring holds for B now, and has A's bytes. Returns that key. B is opened with no projection: this must not
+    answer from, or write to, a local copy."""
+    from content.archiver import Archiver
+    from content.databook import Databook
+    from content.navigate import pmap
+
+    key = stack.key_for(book_uuid)
+    b = Databook(Archiver(stack.make_store(book_uuid), stack.mnembook), channel_id=channel_id,
+                 book_uuid=book_uuid, key=key, repository=None)
+    root, first = stack.mnembook.channel_custodian_metadata(channel_id), None
+    try:
+        if root:
+            b.load(root)
+        held = b.leaf_map() if root else {}
+    except Exception as exc:  # noqa: BLE001 — B's list of files does not open: then none of them does
+        held, first = None, exc
+    source = book.leaf_map()
+
+    def original(path: str) -> bytes:
+        try:
+            return book.retrieve_leaf(source[path])
+        except Exception as exc:
+            raise ValueError(f"share_folder: {path!r} in book {book.book_uuid!r} (ch{book.channel_id}) cannot be read, so "
+                             f"its copy cannot be checked ({type(exc).__name__}: {exc}). Nothing was taken out.") from exc
+
+    def check(path: str) -> tuple:
+        inner = path[len(at):]
+        if held is None:
+            return "unreadable", inner, first
+        if inner not in held:
+            return "missing", inner, None
+        try:
+            copy = b.retrieve_leaf(held[inner])
+        except Exception as exc:  # noqa: BLE001 — whatever stops it from opening, the file stays in A
+            return "unreadable", inner, exc
+        return ("same" if copy == original(path) else "different"), inner, None
+
+    found = pmap(check, promoted, workers=4)              # each holds two copies of a file
+    bad = {kind: tuple(sorted(p for k, p, _e in found if k == kind)) for kind in ("missing", "unreadable", "different")}
+    if not any(bad.values()):
+        try:                                    # and that key is the SAVED one: this process may be the last to have it
+            stack.keep_book_key(book_uuid)
+        except Exception as exc:
+            raise PromotionDiverged(
+                f"share_folder: the key that opens book {book_uuid!r} (ch{channel_id}) here is not the saved one, and could "
+                f"not be saved ({type(exc).__name__}: {exc}). Nothing was taken out of the folder in book "
+                f"{book.book_uuid!r}. This process holds the key that opens it: put that one in the saved keyring, and "
+                f"then ask again.", book_uuid=book_uuid, channel_id=channel_id) from exc
+        return key
+    why = [f"{len(bad[kind])} {text}: {_some(bad[kind])}" for kind, text in (
+        ("missing", "not in it"), ("unreadable", "cannot be opened with the key held for it"),
+        ("different", "with other content than in the folder")) if bad[kind]]
+    first = next((e for _k, _p, e in found if e is not None), None)
+    again = f": that makes a new book from the folder as it is now, and {book_uuid!r} can be retired."
+    if not resumable:
+        advice = "Share the folder again" + again
+    elif bad["unreadable"]:
+        advice = (f"Ask again first: a read may only have failed this once. Do not make a new key for {book_uuid!r}. If its "
+                  f"key was replaced, put the right one back and ask again. If not, share the folder under a request of its own" + again)
+    else:
+        advice = "Share the folder under a request of its own" + again
+    raise PromotionDiverged(
+        f"share_folder: book {book_uuid!r} (ch{channel_id}) does not hold every file of {at!r} as it is now: "
+        f"{'; '.join(why)}" + (f" ({type(first).__name__}: {first})" if first is not None else "")
+        + f". Nothing was taken out of the folder in book {book.book_uuid!r}. {advice}",
+        book_uuid=book_uuid, channel_id=channel_id, **bad) from first
+
+
 def _adopt(stack: Any, reg: dict, *, origin_request: str, source_book_uuid: str, source_channel_id: int,
-           at: str, promoted: tuple) -> tuple:
+           at: str) -> tuple:
     """Take over the book a previous drive of `origin_request` already founded, in place of step 1. Returns
-    `(channel_id, book_uuid, key, root_kuri, fork_commit_kuri)`.
+    `(channel_id, book_uuid, fork_commit_kuri)`.
 
     `fork_commit_kuri` is the source commit head THE FIRST DRIVE recorded, read back out of the registration's
     `promotion_purpose`, and it is returned rather than re-observed because the fork happened at the FIRST
@@ -249,7 +399,7 @@ def _adopt(stack: Any, reg: dict, *, origin_request: str, source_book_uuid: str,
     drive; see its docstring. `promoted_from` is the exception because it describes the FORK, not the call.)
 
     VERIFIES rather than trusts, because the stamp lands at the TOP of `provision_book`, before the key, the
-    seats and the seed (module docstring: "WHAT ADOPTION VERIFIES"). Three gates, in cost order:
+    seats and the seed (module docstring: "WHAT ADOPTION VERIFIES"). Two gates here, in cost order:
 
       1. USABLE COORDINATES — schema-required fields, so a miss is a corrupt ledger. Refuses BOTH ways
          (no adopt, no second book): minting on a record we could not read is the exact outcome the dedup
@@ -258,11 +408,8 @@ def _adopt(stack: Any, reg: dict, *, origin_request: str, source_book_uuid: str,
          THIS source book, channel and folder. A request uuid is just a string: reused across flows, or a
          re-drive that names a different path than the first one did, it would otherwise attach a reference
          to a book that was never seeded from the folder about to be vacated.
-      3. B ACTUALLY HOLDS THE SUBTREE — every leaf currently under the folder in A must be in B, or steps
-         2-3 would strip leaves from A that nothing else holds.
 
-    Then B's key — resolved, NEVER re-minted (B's seeded leaves are already sealed under the first drive's
-    key; a fresh mint would make every one of them undecryptable)."""
+    B's key is `_adopted_key`, and that B HOLDS THE SUBTREE is `_read_back`, which every promotion passes."""
     try:
         bk, cid = str(reg["book_uuid"]), int(reg["channel_id"])
     except (KeyError, TypeError, ValueError) as exc:
@@ -289,7 +436,13 @@ def _adopt(stack: Any, reg: dict, *, origin_request: str, source_book_uuid: str,
             f"request uuid of its own for this folder",
             book_uuid=bk, channel_id=cid)
 
-    # GATE 3.5 — an EXPLICIT keyring entry for bk, not a resolved-but-possibly-wrong key. On a per-book
+    return cid, bk, got["source_commit_kuri"]
+
+
+def _adopted_key(stack: Any, bk: str, cid: int, *, origin_request: str) -> None:
+    """Refuse unless B's own key is in the keyring. Resolved, NEVER re-minted: B's seeded leaves are sealed under the
+    first drive's key, and a fresh mint would make every one of them undecryptable."""
+    # An EXPLICIT keyring entry for bk, not a resolved-but-possibly-wrong key. On a per-book
     # ring `key_for` already raises loudly when no entry exists (the ch5-8 lesson), but a single-key ring
     # (`KeyRing.single`) treats its shared default as a catch-all for ANY unmapped book — so if the first
     # drive crashed after minting+sealing B's own key but BEFORE that key's `keyring.set()` was persisted,
@@ -298,34 +451,18 @@ def _adopt(stack: Any, reg: dict, *, origin_request: str, source_book_uuid: str,
     # permanently voiding the promotion's whole re-key isolation guarantee and losing A's only readable
     # copy. Require the explicit mapping regardless of ring mode; a missing one is exactly the "died
     # between the registration and the seed" case `PromotionDiverged` already exists to name.
+    if stack.keyring is not None and hasattr(stack, "find_book_key"):
+        stack.find_book_key(bk)                # another process may have made and saved it since this one started
     if stack.keyring is not None and bk not in stack.keyring.book_uuids():
         raise PromotionDiverged(
             f"share_folder: origin_request={origin_request!r} names book {bk!r} (ch{cid}), but the keyring "
             f"has no EXPLICIT key for it — only a single-key ring's shared default would resolve, and "
             f"trusting that would risk decrypting B with the wrong key while vacating A on the strength of "
             f"it. The first drive likely died between registering the book and persisting its own minted "
-            f"key. mint+persist bk's key, or re-drive once it is (`stack.mint_book_key(bk)` then "
-            f"`save_keyring(...)`), before adopting.",
+            f"key. Nothing was taken out of the folder. Do not make a new key for {bk!r}: files already in it "
+            f"would never open again. If a saved keyring still has its key, put that back and ask again. If not, "
+            f"share the folder under a request of its own: that makes a new book, and {bk!r} can be retired.",
             book_uuid=bk, channel_id=cid)
-
-    key = stack.key_for(bk)
-    b = stack.open_book(bk, cid, key=key)
-    if not b.resume():
-        b.refresh()
-    have = {p for p, _k in b.walk()}
-    # B's paths are RE-PATHED relative to the promoted folder (`/docs/shared/a.txt` → `/a.txt`) — the
-    # subtree seed's contract (`provision_book(source_path=…)`).
-    missing = tuple(sorted(p[len(at):] for p in promoted if p[len(at):] not in have))
-    if missing:
-        raise PromotionDiverged(
-            f"share_folder: origin_request={origin_request!r} names book {bk!r} (ch{cid}), but "
-            f"{len(missing)} leaf/leaves under {at!r} in A are NOT in it: {list(missing[:5])}"
-            f"{'…' if len(missing) > 5 else ''}. Adopting would vacate them from A while nothing else "
-            f"holds them. Either the first drive died between the registration and the seed (the "
-            f"registration is filed FIRST, so it proves nothing about the content), or a writer added to "
-            f"the folder in A between drives. File the missing leaves into {bk!r} and re-drive.",
-            book_uuid=bk, channel_id=cid, missing=missing)
-    return cid, bk, key, b.root_kuri, got["source_commit_kuri"]
 
 
 def share_folder(stack: Any, book_uuid: str, channel_id: int, folder_path: str, *,
@@ -356,16 +493,19 @@ def share_folder(stack: Any, book_uuid: str, channel_id: int, folder_path: str, 
     holding the subtree (which the adopt checks) already proves `provision_book` got past its seat steps —
     and a re-drive naming DIFFERENT seats is a different request wearing the same uuid, not a resume.
 
-    Raises `AlreadyPromoted` at a path that already holds a reference, `PromotionDiverged` when an
-    `origin_request` names a book that does not hold A's current subtree, `BookReferenceError` on an
-    `acl_kind` outside the vocabulary, and `ValueError` when the path is not a folder (a leaf, absent, or
-    beneath a leaf) — all checked BEFORE anything is provisioned or vacated. The `acl_kind` wall in
+    Raises `AlreadyPromoted` at a path that already holds a reference, `LocalCopyDiffers` when this machine's copy
+    of A lacks or alters what the chain holds, `BookReferenceError` on an `acl_kind` outside the vocabulary, and
+    `ValueError` when the path is not a folder (a leaf, absent, or beneath a leaf) — all checked BEFORE anything is
+    provisioned or vacated — and `PromotionDiverged`, before anything is vacated, when B does not hold A's current
+    subtree, readable and unchanged. The `acl_kind` wall in
     particular is at the very TOP, above `open_book`: see the comment there for the orphan-book-plus-
     corrupted-source failure that validating it late produced.
     """
     from content.book_reference import (ACL_KINDS, BookReferenceError, build_promoted_from,
                                         file_book_reference, is_reference_ytype)
+    from content.archiver import Archiver
     from content.cascade import normalize_path
+    from content.databook import Databook
     from physical.app_registry import find_registration_by_origin_request
 
     at = normalize_path(folder_path)
@@ -398,24 +538,36 @@ def share_folder(stack: Any, book_uuid: str, channel_id: int, folder_path: str, 
     book = stack.open_book(book_uuid, channel_id)
     # Freshen in the house order (`Databook._ensure_current`, `Stack._book`): the local projection FIRST
     # — it includes commits filed locally but not yet anchored, and cutting B from the chain root instead
-    # would silently drop them from A's new root — then the chain for a fresh process. The CAS base is a
-    # SEPARATE read below: the projection may legitimately run ahead of the chain, and only the chain
-    # root is a valid `update_custodian_metadata` base.
-    if not book.resume():
-        book.refresh()
+    # would silently drop them from A's new root — then the chain, for a fresh process and for a projection
+    # that is BEHIND it. The CAS base is a separate read, since the projection may legitimately run ahead of the
+    # chain. It comes FIRST: a writer who lands in between makes the pinned save fail, where the other order would
+    # publish over them.
+    chain_root = stack.mnembook.channel_custodian_metadata(channel_id) or ""
+    book._ensure_current()
     source_root = book.root_kuri
     if not source_root:
         raise ValueError(f"share_folder: book {book_uuid!r} has no root (nothing committed) — no folder "
                          f"to promote")
-    chain_root = stack.mnembook.channel_custodian_metadata(channel_id) or ""
+    anchored = _leaves(book, chain_root)
 
-    # ALREADY-PROMOTED first, and deliberately BEFORE the is-it-a-folder check: after a promotion the
+    reg = None
+    if origin_request:
+        inv = inventory if inventory is not None else getattr(stack, "inventory", None)
+        if inv is None:
+            raise ValueError("share_folder: origin_request needs an inventory to resolve it against — pass "
+                             "`inventory=`, or use a stack that has one")
+        reg = find_registration_by_origin_request(inv, project_id, origin_request)
+
+    # Before "already promoted" too: a reference that only this machine's copy holds promoted nothing.
+    _refuse_other_changes(book, at, anchored)
+
+    # ALREADY-PROMOTED next, and deliberately BEFORE the is-it-a-folder check: after a promotion the
     # path holds a LEAF, so the folder check is the one that would fire, and it would report a
     # path-shape complaint for what is really "you already did this, here is what you got".
     if book.has_path(at):
         existing = next((c for c in book.list(_parent(at)) if c.label == at), None)
         if existing is not None and is_reference_ytype(existing.ytype):
-            ref = book.read_record(at)
+            ref = _reference_at(book, at)
             raise AlreadyPromoted(
                 f"share_folder: {at!r} in book {book_uuid!r} already holds a book_reference to "
                 f"{ref.get('book_uuid')!r} (ch{ref.get('channel_id')}) — the folder was already "
@@ -425,14 +577,18 @@ def share_folder(stack: Any, book_uuid: str, channel_id: int, folder_path: str, 
         raise ValueError(f"share_folder: {at!r} in book {book_uuid!r} holds a FILE leaf, not a folder — "
                          f"only a folder can be promoted to a book")
 
-    promoted = tuple(sorted(p for p, _k in book.walk() if p.startswith(at + "/")))
+    promoted = tuple(sorted(p for p in book.leaf_map() if p.startswith(at + "/")))
+    grafts = sorted(p for p in book._tree.mounts if p.startswith(at + "/"))
+    if grafts:
+        raise ValueError(f"share_folder: {at!r} in book {book_uuid!r} holds folders linked in from elsewhere "
+                         f"({_some(grafts)}), which cannot be copied into a book of its own. Nothing was made")
     source_commit_kuri = stack.mnembook.channel_commit_head(channel_id)
 
     # 1 · FOUND B — the existing provisioning primitive, seed narrowed to this subtree. Re-keyed (every
     # provision mints its OWN key), registered to the project at birth, and stamped with the provenance
     # coordinates. Runs FIRST: A is not touched until there is a real book to point at.
     #
-    # ...UNLESS a previous drive of this same `origin_request` already founded it. The resolution sits HERE
+    # ...UNLESS a previous drive of this same `origin_request` already founded it. That is decided HERE
     # — after the path checks, before any provisioning — and the two boundaries are both deliberate:
     #
     #   · BEFORE `provision_book`, obviously: adopting after minting would defeat the point.
@@ -440,41 +596,25 @@ def share_folder(stack: Any, book_uuid: str, channel_id: int, folder_path: str, 
     #     reference in A, and adopting there would carry us into step 2 to file a second leaf at an occupied
     #     path — a duplicate label `cascade_delta` refuses — reporting a corrupt-tree complaint for "you
     #     already did this". `AlreadyPromoted` names the same book the adopt would have, so nothing is lost.
-    reg = None
-    if origin_request:
-        inv = inventory if inventory is not None else getattr(stack, "inventory", None)
-        if inv is None:
-            raise ValueError("share_folder: origin_request needs an inventory to resolve it against — pass "
-                             "`inventory=`, or use a stack that has one")
-        reg = find_registration_by_origin_request(inv, project_id, origin_request)
-
-    # The is-it-a-folder wall applies to a FRESH promotion only. An adopt is resuming a drive that may
-    # already have vacated the folder locally: `unfile_records` cascades and WRITES THROUGH to the lookup
-    # projection, so a drive that died between the vacate and the anchor leaves A's projection holding a
-    # folder-less path that the chain root still knows nothing about. Refusing "no folder at …" there would
-    # make that state permanently unresumable — the folder gone from A's projection, the reference never
-    # filed, and B stranded. With a matching registration in hand the promotion is PROVEN (source book,
-    # channel and folder all checked in `_adopt`), so an empty subtree means "already vacated": step 2
-    # unfiles nothing and files the reference the dead drive owed.
-    if not promoted and reg is None:
+    if not promoted:
         raise ValueError(f"share_folder: no folder at {at!r} in book {book_uuid!r} (a folder in this "
                          f"model exists only where leaves are under it)")
-    source_folder_kuri = book.resolve(at) if promoted else ""
+    source_folder_kuri = book.resolve(at)
 
     from physical.system_namespaces import UNNAMED
 
     if reg is not None:
-        new_channel, new_book, key, new_root, fork_commit_kuri = _adopt(
+        new_channel, new_book, fork_commit_kuri = _adopt(
             stack, reg, origin_request=origin_request, source_book_uuid=book_uuid,
-            source_channel_id=channel_id, at=at, promoted=promoted)
+            source_channel_id=channel_id, at=at)
+        _adopted_key(stack, new_book, new_channel, origin_request=origin_request)
     else:
-        new_channel, new_book, key = stack.provision_book(
+        new_channel, new_book, _key = stack.provision_book(
             configurator, signer=signer, committed_at=committed_at, writers=writers, readers=readers,
             source_book_uuid=book_uuid, source_channel_id=channel_id, source_path=at,
             app_id=project_id, inventory=inventory, origin_request=origin_request,
             purpose=promotion_purpose(book_uuid, channel_id, at, source_root, source_commit_kuri),
             namespace=namespace or UNNAMED)
-        new_root = stack.root_kuri(new_book)
         fork_commit_kuri = source_commit_kuri
 
     # 2 · VACATE + REFERENCE, both onto the SAME open book so one anchor attests both. Order matters:
@@ -496,9 +636,18 @@ def share_folder(stack: Any, book_uuid: str, channel_id: int, folder_path: str, 
     # exactly the orphan-B-plus-vacated-A window the top-of-function wall exists to close.
     promoted_from = build_promoted_from(book_uuid=book_uuid, channel_id=channel_id, folder_path=at,
                                        commit_kuri=fork_commit_kuri)
-    book.unfile_records(promoted)
+    key = _read_back(stack, book, at, promoted, book_uuid=new_book, channel_id=new_channel,
+                     resumable=bool(origin_request))
+    new_root = stack.mnembook.channel_custodian_metadata(new_channel)
+    # In a session with no projection, from the very root that was checked. `_inexact`: its changelog is read off the two
+    # trees at the save, so it also names what this copy had added and not saved.
+    act = Databook(Archiver(stack.make_store(book_uuid), stack.mnembook), channel_id=channel_id, book_uuid=book_uuid,
+                   key=book.key, repository=None)
+    act.load(source_root)
+    act._ensured = act._inexact = True
+    act.unfile_records(promoted)
     ref_kuri, ref_path = file_book_reference(
-        book, at, book_uuid=new_book, channel_id=new_channel,
+        act, at, book_uuid=new_book, channel_id=new_channel,
         display_name=display_name or at.rsplit("/", 1)[-1], acl_kind=acl_kind, signer=signer,
         promoted_from=promoted_from)
 
@@ -506,7 +655,8 @@ def share_folder(stack: Any, book_uuid: str, channel_id: int, folder_path: str, 
     # default would re-apply this promotion on whatever A holds by then, though it was decided from A as
     # it was. A promotion holds A open across a whole provisioning flow (many
     # chain round trips), so a racer is not hypothetical: pin the base and let the CAS fail loudly.
-    book.anchor(signer=signer, committed_at=committed_at, from_root=chain_root)
+    saved = act.anchor(signer=signer, committed_at=committed_at, from_root=chain_root)
+    _tell_this_process(stack, book, act, chain_root, saved)
 
     return SharedFolder(
         book_uuid=new_book, channel_id=new_channel, key=key,
@@ -516,5 +666,5 @@ def share_folder(stack: Any, book_uuid: str, channel_id: int, folder_path: str, 
         source_commit_kuri=source_commit_kuri, promoted_paths=promoted, adopted=reg is not None)
 
 
-__all__ = ["AlreadyPromoted", "PromotionDiverged", "SharedFolder", "parse_promotion_purpose",
+__all__ = ["AlreadyPromoted", "LocalCopyDiffers", "PromotionDiverged", "SharedFolder", "parse_promotion_purpose",
            "promotion_purpose", "share_folder"]

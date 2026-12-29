@@ -57,6 +57,9 @@ def adopt_record(*, data: Path, deployment: str, old: dict, genesis: str, rpc_ws
     has on this chain (`uuid5(genesis:channel)`), so a stale or edited record cannot point the services at
     other books."""
     from content.book_id import book_uuid
+    if old.get("authority", "split") != "split":
+        raise NewSideError("this archive's custodian is also its chain's sudo (a cloud archive made with one key); "
+                           "moving one is not built yet. Its record was not taken over")
     if old.get("genesis") != genesis:
         raise NewSideError(f"the founding record is of chain {old.get('genesis')}, not this chain ({genesis})")
     places = fnd.Places(Path(data))
@@ -115,10 +118,10 @@ def check_words(record: dict, phrase: str, *, chain_sudo: str) -> tuple[str, obj
     """(the custodian's child phrase, its keypair) when the words are this archive's; refused otherwise."""
     from substrateinterface import Keypair
 
-    from .keys import derive
+    from .keys import authority_of, derive
     if not chain_sudo:
         raise NewSideError("the chain's sudo is not known; read it from the chain before checking the words")
-    sudo = derive(phrase).sudo_address
+    sudo = derive(phrase, authority=authority_of(record)).sudo_address
     if sudo != record.get("sudo_addr"):
         raise NewSideError("those words are not this archive's: their sudo is not its sudo")
     if sudo != chain_sudo:

@@ -151,6 +151,9 @@ class NamespaceBook:
             self.pending.append(path)
         return "kuri", path
 
+    def file_records(self, records, *, signer):
+        return [self.file_record(y, p, signer=signer, ytype=y["ytype"])[1] for y, p in records]
+
     def list_records(self, folder, *, where=None):
         return [dict(r) for p, r in sorted(self.records.items()) if p.startswith(f"/{folder}/")]
 
@@ -443,6 +446,7 @@ def test_with_only_custody_coords_the_namespace_is_looked_up_in_the_ledger_not_t
     ledger_book = stack.inventory
     import custodian_toolbox.tools.reads as reads
     monkeypatch.setattr(reads, "_ledger", lambda c, kind, **kw: (stack, ledger_book, None, {"source": "estate"}))
+    chain.writers = {ledger_book.channel_id: {CUST}}                 # the custodian writes its own ledger
     out = _book(ctx, custody_book_uuid="bk-custody", custody_channel=3)
     assert out["namespace_channel"] == NS_CH and chain.parent[out["book"]["channel_id"]] == NS_CH
 
@@ -796,6 +800,20 @@ def test_a_note_that_cannot_be_closed_is_said(monkeypatch):
     stack.inventory.file_temporary_seats = only_open
     out = _book(ctx, sealed_namespace_ok=True)
     assert "could not be closed" in out["sealed_seat"] and chain.writers[NS_CH] == {ALICE}
+
+
+def test_a_note_that_cannot_be_closed_is_said_where_nothing_is_sealed():
+    ctx, stack, chain = _strict_ctx()
+    real = stack.inventory.file_temporary_seats
+
+    def only_open(recs, **k):
+        if recs[0]["status"] == "closed":
+            raise RuntimeError("declined")
+        return real(recs, **k)
+    stack.inventory.file_temporary_seats = only_open
+    out = _book(ctx)
+    assert "could not be closed" in out["reason"] and "the next write in it" in out["reason"]
+    assert "sealed" not in out["reason"] and chain.writers[NS_CH] == {ALICE}
 
 
 def test_a_namespace_under_a_sealed_one_is_sealed_too(monkeypatch):

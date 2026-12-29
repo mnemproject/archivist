@@ -865,6 +865,9 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
       - `tier`        : "reader" (default) | "writer" — Packet-2 wording + the ch1 operator_seat tier
       - `plancks`     : funding amount (default `DEFAULT_FUND_PLANCKS`)
       - `existing`    : `{channel_id, book_uuid}` to ADOPT (idempotent re-run) instead of re-provisioning
+      - `stop_after_book` : true = end right after step 3 and answer `{status: "book_made", book, audit, …}` with NO
+                        `join_response`: the joiner is not seated yet. The caller records `book` and calls again
+                        with it as `existing`, which does the rest in a call (and a time limit) of its own.
 
     `apply_invite(**kw) -> {applied, keyring}` (optional) applies a PRE-APPROVED invite's grants at step 6e
     (docs/preapproved-invites-plan.md); the tool adapter wires `invites.apply_invite_grants`. Without it a
@@ -879,7 +882,8 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
 
     verify = verify or _live_sr25519_verify
     sleep = sleep or time.sleep
-    tier = params.get("tier", "reader")
+    from .seat_records import seat_tier  # noqa: PLC0415
+    tier = seat_tier(params)
     packet = params["packet"]
     joiner = packet["address"]
     enc_key = packet["enc_key"]
@@ -1073,7 +1077,8 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
         channel_id, book_uuid = existing["channel_id"], existing["book_uuid"]
         refuse_escrow_home(stack, book_uuid, where="join_accept")
         if params.get(orb.PRINCIPAL) is None:
-            key = stack.key_for(book_uuid)
+            finish = getattr(stack, "finish_book_key", None)   # the join that made it may have stopped before its key,
+            key = finish(book_uuid, int(channel_id)) if finish is not None else stack.key_for(book_uuid)   # or run elsewhere
         else:                                   # named by a person: the join that made it may have stopped anywhere
             if on_provisioned is not None:
                 on_provisioned({"channel_id": int(channel_id), "book_uuid": str(book_uuid)})
@@ -1081,14 +1086,34 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
         _record("provision", skipped=True, kuri=book_uuid)
     else:
         from physical.system_namespaces import UNNAMED  # noqa: PLC0415 — pure, lazy
-        channel_id, book_uuid, key = stack.provision_book(
-            custodian, signer=signer, committed_at=now,
-            writers=(joiner,), readers=(joiner,), purpose=f"principal book for {joiner}",
-            namespace=principal_namespace or UNNAMED, ledger=system_ledger(stack, ch1_book, ch1_channel))
+        try:
+            channel_id, book_uuid, key = stack.provision_book(
+                custodian, signer=signer, committed_at=now,
+                writers=(joiner,), readers=(joiner,), purpose=f"principal book for {joiner}",
+                namespace=principal_namespace or UNNAMED, ledger=system_ledger(stack, ch1_book, ch1_channel))
+        except Exception as exc:                # the book is there and its key is not: recorded, so a re-run resumes on it
+            known = getattr(exc, "provisioned", None)
+            if on_provisioned is not None and known:
+                on_provisioned(dict(known))
+            if known and params.get("stop_after_book") is True:       # the next call makes its key (`finish_book_key`)
+                return {"audit": audit, "status": "book_made", "preview_digest": plan["digest"],
+                        "book": {"channel_id": int(known["channel_id"]), "book_uuid": str(known["book_uuid"])},
+                        "seat_trace": trace.summary()}
+            if isinstance(exc, (ValueError, TypeError)):
+                # over HTTP these two mean "refused, nothing was written", and here a channel may exist
+                raise RuntimeError(f"making the principal book stopped part way ({type(exc).__name__}: {exc})") from exc
+            raise
         placement = _placement_of(stack, book_uuid)
         _record("provision", skipped=False, kuri=book_uuid)
         if on_provisioned is not None:
             on_provisioned({"channel_id": int(channel_id), "book_uuid": str(book_uuid)})
+
+    # A caller over HTTP learns the coordinates only from an answer, and a whole seat can outlast its wait: the book
+    # was then made and its number lost, so the next try made a second one. Nothing after this line has run.
+    if params.get("stop_after_book") is True:
+        made = {"audit": audit, "status": "book_made", "preview_digest": plan["digest"],
+                "book": {"channel_id": int(channel_id), "book_uuid": str(book_uuid)}, "seat_trace": trace.summary()}
+        return {**made, "namespace": placement} if placement is not None else made
 
     def _seat() -> dict:
         """The joiner's `operator_seat`, filed at 6b (at 3a for a joiner with their own request book)."""

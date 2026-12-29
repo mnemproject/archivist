@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .keys import ChainKeys, ValidatorSeeds, dev_accounts, keystore_entries
+from .keys import SPLIT, ChainKeys, ValidatorSeeds, dev_accounts, keystore_entries
 
 UNIT = 10**12                       # MAI has 12 decimals
 GENESIS_ISSUANCE = 100 * UNIT       # matches the runtime's own presets: 100 MAI, all to sudo
@@ -134,8 +134,10 @@ def _run(run: Run, argv: list[str], what: str) -> subprocess.CompletedProcess:
     return r
 
 
-def init(*, node: Path, root: Path, deployment: str, seeds: ValidatorSeeds, keys: ChainKeys,
-         run: Run = subprocess.run, dev: Optional[set[str]] = None) -> Paths:
+def init(*, node: Optional[Path], root: Path, deployment: str, seeds: ValidatorSeeds, keys: ChainKeys,
+         run: Run = subprocess.run, dev: Optional[set[str]] = None, remote=None) -> Paths:
+    """`remote` (nodebuild.Remote) answers for a machine with no node of its own: a finished build's dev spec, the
+    raw spec made on a VM from the PUBLIC plain one, and a p2p key made here. The seeds never leave this function."""
     final = Paths(root)
     if final.raw.exists() or final.plain.exists():
         raise ChainError(f"{root} already holds a chain spec; arann never regenerates one (the genesis "
@@ -148,16 +150,22 @@ def init(*, node: Path, root: Path, deployment: str, seeds: ValidatorSeeds, keys
     try:
         os.chmod(stage, 0o700)
         p = Paths(stage)
-        r = _run(run, [str(node), "build-spec", "--chain", "dev", "--disable-default-bootnode"], "build-spec")
+        made = remote.dev_spec() if remote else _run(
+            run, [str(node), "build-spec", "--chain", "dev", "--disable-default-bootnode"], "build-spec").stdout
         try:
-            template = json.loads(r.stdout)
+            template = json.loads(made)
         except ValueError:
             raise ChainError("build-spec printed something that is not JSON") from None
         spec = patch_spec(template, deployment=deployment, keys=keys, dev=dev)
         p.plain.write_text(json.dumps(spec, indent=2) + "\n")
-        r = _run(run, [str(node), "build-spec", "--chain", str(p.plain), "--raw", "--disable-default-bootnode"],
-                 "build-spec --raw")
-        p.raw.write_text(r.stdout)
+        if remote:
+            plain = p.plain.read_text()
+            if any(x.hex() in plain for x in (seeds.aura, seeds.grandpa)):     # it is about to leave this machine
+                raise ChainError("the chain's public spec holds a validator seed; nothing was sent")
+            p.raw.write_text(remote.raw_spec(plain, keys))
+        else:
+            p.raw.write_text(_run(run, [str(node), "build-spec", "--chain", str(p.plain), "--raw",
+                                        "--disable-default-bootnode"], "build-spec --raw").stdout)
         ks = p.keystore(chain_id)
         ks.mkdir(parents=True)
         os.chmod(ks, 0o700)
@@ -165,14 +173,23 @@ def init(*, node: Path, root: Path, deployment: str, seeds: ValidatorSeeds, keys
             fd = os.open(ks / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w") as f:
                 f.write(content)
-        _run(run, [str(node), "key", "generate-node-key", "--base-path", str(stage), "--chain", str(p.raw)],
-             "generate-node-key")
+        if remote:
+            from .nodebuild import CHAIN_RECORD, write_node_key
+            write_node_key(p.node_key(chain_id))
+            (stage / CHAIN_RECORD).write_text(json.dumps(remote.record(), indent=2, sort_keys=True) + "\n")
+        else:
+            _run(run, [str(node), "key", "generate-node-key", "--base-path", str(stage), "--chain", str(p.raw)],
+                 "generate-node-key")
         if not p.node_key(chain_id).exists():
             raise ChainError("generate-node-key wrote no key where the node will look for it")
         os.chmod(p.node_key(chain_id), 0o600)
-        p.public.write_text(json.dumps({"name": deployment, "sudo": keys.sudo_address,
-                                        "validator": keys.validator_address, "aura": keys.aura_public,
-                                        "grandpa": keys.grandpa_public}, indent=2) + "\n")
+        public = {"name": deployment, "sudo": keys.sudo_address, "validator": keys.validator_address,
+                  "aura": keys.aura_public, "grandpa": keys.grandpa_public}
+        if keys.authority != SPLIT:              # a split chain's record stays byte for byte what it was
+            public["authority"] = keys.authority
+        if keys.runtime_address:                 # the index is deployed before the founding, and must know it
+            public["runtime"] = keys.runtime_address
+        p.public.write_text(json.dumps(public, indent=2) + "\n")
         if root.exists():
             root.rmdir()                 # empty (checked above)
         os.rename(stage, root)
@@ -233,6 +250,20 @@ def public_record(paths: Paths) -> dict:
         return json.loads(paths.public.read_text())
     except (OSError, ValueError):
         return {}
+
+
+def add_runtime_address(paths: Paths, keys: ChainKeys) -> bool:
+    """Write the runtime key's ADDRESS into the public record of a one-key chain made before it was kept there. False:
+    it is there already. The keys must be this chain's; nothing else in the record changes."""
+    rec = public_record(paths)
+    if rec.get("authority") != keys.authority or not keys.runtime_address or rec.get("sudo") != keys.sudo_address:
+        raise ChainError("those words are not this archive's, or it was not made with one key. Nothing was written")
+    if rec.get("runtime") == keys.runtime_address:
+        return False
+    tmp = paths.public.with_name(paths.public.name + ".tmp")
+    tmp.write_text(json.dumps({**rec, "runtime": keys.runtime_address}, indent=2) + "\n")
+    os.replace(tmp, paths.public)
+    return True
 
 
 def is_ours(paths: Paths, got: Info) -> bool:

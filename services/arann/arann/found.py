@@ -17,6 +17,12 @@ archives have 12). Nothing on the machine holds it.
     refuses a root that is not 24 words, so the seed carries 256 bits (design PD6a, the arann exception).
     Only its FIRST seed is root-derived: after a PD1 rotation the root no longer gives the current one, and every
     tool that re-derives from the root (repair, the move, the recovery check) refuses rather than use a retired seed.
+  - ONE KEY (`keys.SINGLE`, a cloud archive made with `chain init --one-key`): the custodian above is also the
+    chain's sudo, as on a hosted tenant, so there is no `//sudo` and there are no sudo books. A third child phrase,
+    the RUNTIME key (role `session-runtime`), is what the session, processor and watcher sign with; it holds two
+    seats and nothing more. Both are derived from the root, which is still written nowhere. For such an archive the
+    vault's copy of the custodian IS sudo, so no service on this machine is ever given it (`launch.custodian_mnemonic`);
+    it goes only to the person's own Secret Manager, for the toolbox (`custody.py`).
   The root alone recovers everything: re-derive the child phrases, and the custodian's PQ words open every
   book key through the K2 escrow (`recovery_check`).
 
@@ -50,10 +56,11 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
-from .keys import _normal, _scale_str, mini_secret
+from .keys import SINGLE, SPLIT, _normal, _scale_str, authority_of, mini_secret
 
 MAI = 10**12
 CUSTODIAN_FUND = 10 * MAI            # what sudo moves to the custodian at founding (fees for its work)
+RUNTIME_FUND = 10 * MAI              # the runtime key's fees, a tenant's own stipend
 CHILD_TAG = b"arann/child-phrase/v2"           # v2 (D9): 24 words from the full digest; v1 was 12
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BACKUP_NOTE = "re-derivable from the root words, which are on paper only (arann child phrase v2)"
@@ -136,6 +143,9 @@ class Places:
     @property
     def keys_dir(self) -> Path:
         return self.data / "keys"
+
+    def runtime_key(self, deployment: str) -> Path:
+        return self.keys_dir / f"{deployment}-session-runtime-words.txt"
 
     def keyring(self, deployment: str) -> Path:
         # a locatable name (content.artifact_naming refuses generic ones like "keyring.json")
@@ -244,14 +254,15 @@ def preflight_vault(operator_vault: Optional[str]) -> str:
 
 def found(*, deployment: str, data: Path, rpc_ws: str, genesis: str, phrase: str, say: Say = print,
           operator_vault: Optional[str] = None, chain_client: Any = None, tick_url: str = "",
-          placed_store: Optional[tuple[str, str]] = None) -> dict:
+          placed_store: Optional[tuple[str, str]] = None, authority: str = SPLIT) -> dict:
     """Found the archive and write the vaults. Refuses to run twice, and refuses to retry a founding that
     started on chain without finishing. `placed_store` = (bucket, project) when the deployment's object store
     is placed on GCP (A7.6): the founding writes there instead of the local emulator, and never creates a
-    bucket."""
+    bucket. `authority` is the chain's own (its public record): `single` founds with the custodian as sudo, and only
+    on a placed store."""
     from substrateinterface import Keypair
 
-    from bootstrap.founding import found_deployment
+    from bootstrap.founding import found_deployment, found_single_authority
     from bootstrap.plan import default_config
     from bootstrap.stack import build_stack
     from content.cloud_store import GcsObjectStoreClient
@@ -265,6 +276,10 @@ def found(*, deployment: str, data: Path, rpc_ws: str, genesis: str, phrase: str
     if places.started.exists():
         raise FoundError(f"a founding of {deployment} started on chain {genesis[:18]}… and did not finish. "
                          f"It cannot be resumed (provisioning is once-only). {_start_over(deployment, placed_store)}")
+    if authority not in (SPLIT, SINGLE):
+        raise FoundError(f"unknown chain authority {authority!r}")
+    if authority == SINGLE and not placed_store:
+        raise FoundError("one key for custodian and sudo is only for an archive on Google Cloud; nothing was founded")
     if placed_store:
         require_placed_store(*placed_store)
     else:
@@ -272,9 +287,9 @@ def found(*, deployment: str, data: Path, rpc_ws: str, genesis: str, phrase: str
     root = _normal(phrase)
     pq_phrase(root)             # a born-native founding needs a 24-word root: refused before the vault or the chain
     vault_root = preflight_vault(operator_vault)
-    sudo_kp = Keypair.create_from_uri(root + "//sudo", ss58_format=42)
     cust_words = child_phrase(root, "custodian")
     cust_kp = Keypair.create_from_mnemonic(cust_words, ss58_format=42)
+    sudo_kp = cust_kp if authority == SINGLE else Keypair.create_from_uri(root + "//sudo", ss58_format=42)
     pq_words = pq_phrase(root)
     pq_since = _now()           # the born-native marker: this founding mints the custodian's PQ seed
     # the escrow's home grant goes v2 to the PQ seed's hybrid key (refuses a PQ seed that is the account's own)
@@ -315,14 +330,19 @@ def found(*, deployment: str, data: Path, rpc_ws: str, genesis: str, phrase: str
             raise FoundError(f"the {who} {addr} already has a principal book on this chain, but no founding "
                              f"is recorded here. {_start_over(deployment, placed_store)}")
 
+    runtime_addr = write_runtime_key(places, deployment, root) if authority == SINGLE else None
     committed_at = _now()
     places.started.write_text(json.dumps({"deployment": deployment, "genesis": genesis, "at": committed_at,
                                           "sudo": sudo_kp.ss58_address,
                                           "custodian": cust_kp.ss58_address}, indent=2) + "\n")
     say(f"  founding: sudo {sudo_kp.ss58_address}, custodian {cust_kp.ss58_address}")
-    f = found_deployment(stack, sudo=sudo_kp.ss58_address, custodian=cust_kp.ss58_address,
-                         sudo_signer=sudo_kp, custodian_signer=cust_kp, committed_at=committed_at,
-                         sudo_fund=0, custodian_fund=CUSTODIAN_FUND)
+    if authority == SINGLE:
+        f = found_single_authority(stack, custodian=cust_kp.ss58_address, signer=cust_kp, committed_at=committed_at,
+                                   chain_books=True)
+    else:
+        f = found_deployment(stack, sudo=sudo_kp.ss58_address, custodian=cust_kp.ss58_address,
+                             sudo_signer=sudo_kp, custodian_signer=cust_kp, committed_at=committed_at,
+                             sudo_fund=0, custodian_fund=CUSTODIAN_FUND)
     # RECORD FIRST: from here the chain is founded, whatever fails next
     record = {
         "deployment": deployment, "genesis": genesis, "rpc": rpc_ws, "store": f"gs://{bucket}",
@@ -330,7 +350,7 @@ def found(*, deployment: str, data: Path, rpc_ws: str, genesis: str, phrase: str
         "custodian_addr": cust_kp.ss58_address,
         "pq_native_since": pq_since,
         "books": {who: {k: f[who][k] for k in ("inv_cid", "inv_book_uuid", "req_cid", "req_book_uuid")}
-                  for who in ("sudo", "custodian")},
+                  for who in ("sudo", "custodian") if who in f},
         # NS6: /system and /directory, made first on a namespace chain (the custodian's books sit in /system)
         "namespaces": f.get("namespaces") or [],
         "keyring": str(keyring_path),
@@ -339,6 +359,12 @@ def found(*, deployment: str, data: Path, rpc_ws: str, genesis: str, phrase: str
         "escrow_pending": list(getattr(stack, "escrow_pending", []) or []),
         "placeholder": placeholder,
     }
+    if authority == SINGLE:
+        from mnem_core.pq_seed import derive_pq_identity
+        # `directory` None: still to be made (`finish_directory`). An archive founded before has no such field
+        record.update(authority=SINGLE, chain_books=f.get("chain_books") or {}, runtime_addr=runtime_addr, runtime_seated=False,
+                      directory=None,
+                      custodian_pq_public=derive_pq_identity(pq_words).x25519_public.hex())
     places.save(record)
     places.started.unlink(missing_ok=True)
     del sudo_kp
@@ -349,7 +375,194 @@ def found(*, deployment: str, data: Path, rpc_ws: str, genesis: str, phrase: str
     drop_placeholder(record["keyring_locations"] or [str(keyring_path)], placeholder)
     finish_vault(places, record, cust_words=cust_words, cust_kp=cust_kp, vault_root=vault_root,
                  tick_url=tick_url, pq_words=pq_words)
+    if authority == SINGLE:
+        try:
+            _seat_runtime(places, stack.mnembook, cust_kp)
+        except Exception as e:  # noqa: BLE001 — the archive is founded and recorded; this step alone is done again
+            raise FoundError(f"your archive is founded and recorded, but its runtime key is not seated yet "
+                             f"({type(e).__name__}). Continue with: arann begin {deployment} --existing") from None
+        finish_directory(data=data, phrase=root, rpc_ws=rpc_ws, client=chain_client)
+        say("  people directory: made")
     return places.record()
+
+
+def needs_runtime(record: Optional[dict]) -> bool:
+    """A one-key archive whose runtime key founding did not get to seat."""
+    return bool(record) and record.get("authority") == SINGLE and record.get("runtime_seated") is not True
+
+
+def one_key(data: Path) -> bool:
+    """Was this archive made with one key for the cloud? Its chain's public record says so before it is founded."""
+    from . import chain
+    return SINGLE in (authority_of(chain.public_record(chain.Paths(Path(data) / "chain"))),
+                      authority_of(Places(Path(data)).record()))
+
+
+def runtime_address(data: Path) -> Optional[str]:
+    """The address of the key a one-key archive's watcher signs its reports with, from the chain's public record or the
+    founding. None for any other archive. RAISES when a one-key archive does not say it, or says two."""
+    from . import chain
+    if not one_key(data):
+        return None
+    said = {a for a in (chain.public_record(chain.Paths(Path(data) / "chain")).get("runtime"),
+                        (Places(Path(data)).record() or {}).get("runtime_addr")) if a}
+    if len(said) > 1:
+        raise FoundError("this archive's chain record and its founding name two different runtime keys, so which one the "
+                         "index should trust is not known. Nothing was deployed")
+    if not said:
+        raise FoundError("this archive's record does not say which key its access watcher signs with, and an index that "
+                         "does not know it refuses every report. Nothing was deployed. Add it with: arann chain init "
+                         "<archive> --one-key (it asks for your recovery words; no key changes)")
+    return said.pop()
+
+
+def _seat_runtime(places: Places, client: Any, cust_kp: Any) -> dict:
+    from bootstrap.founding import seat_runtime
+    record = places.record()
+    b = record["books"]["custodian"]
+    did = seat_runtime(client, record["runtime_addr"], channels=(int(b["inv_cid"]), int(b["req_cid"])),
+                       signer=cust_kp, fund_amount=RUNTIME_FUND)
+    record = places.record()
+    record["runtime_seated"] = True
+    places.save(record)
+    return did
+
+
+def finish_runtime(*, data: Path, phrase: str, rpc_ws: str, client: Any = None) -> dict:
+    """Seat the runtime key of a founded one-key archive (idempotent). The words must be this archive's."""
+    from substrateinterface import Keypair
+    places = Places(data)
+    record = places.record()
+    if not record or record.get("authority") != SINGLE:
+        raise FoundError("only an archive made with one key has a runtime key to seat")
+    cust_kp = Keypair.create_from_mnemonic(child_phrase(phrase, "custodian"), ss58_format=42)
+    if cust_kp.ss58_address != record.get("custodian_addr"):
+        raise FoundError("those words are not this archive's (their custodian differs from the founded one)")
+    if write_runtime_key(places, record["deployment"], _normal(phrase)) != record.get("runtime_addr"):
+        raise FoundError("those words give another runtime key than the one recorded; nothing was signed")
+    if client is None:
+        from mnembook.client import connect
+        client = connect(rpc_ws, auto_sign=True)
+    return _seat_runtime(places, client, cust_kp)
+
+
+def needs_directory(record: Optional[dict]) -> bool:
+    """A one-key archive whose founding did not get to make its people directory. False for one founded before arann made
+    any (no `directory` in its record): it works as it always did, and its invites carry no name."""
+    return bool(record) and record.get("authority") == SINGLE and "directory" in record and not record["directory"]
+
+
+def finish_directory(*, data: Path, phrase: str, rpc_ws: str, client: Any = None) -> dict:
+    """Make the archive's PEOPLE DIRECTORY, the founding's last step: a data book of its own in the /directory namespace,
+    where an invite that carries a name or access is kept. It is not that namespace's own book, which the founding lists
+    under `namespaces`. Made before the keyring goes to the person's Secret Manager, so that copy opens it.
+
+    SAFE TO RUN AGAIN after a stop at any point: the channel count is written down first, so a try finds the book an earlier
+    one made and finishes it, and never makes a second. Returns {book_uuid, channel_id}."""
+    places = Places(data)
+    record = places.record()
+    if not needs_directory(record):
+        return (record or {}).get("directory") or {}
+    try:
+        return _make_directory(places, record, _normal(phrase), rpc_ws, client)
+    except Exception as e:  # noqa: BLE001 — the archive is founded and recorded; this step alone is done again
+        why = str(e) if isinstance(e, FoundError) else type(e).__name__
+        raise FoundError(f"your archive is founded and recorded, but its people directory is not finished ({why}). "
+                         f"Continue with: arann begin {record['deployment']} --existing") from None
+
+
+def _make_directory(places: Places, record: dict, root: str, rpc_ws: str, client: Any) -> dict:
+    from substrateinterface import Keypair
+
+    from content.book_id import book_uuid
+    from custodian_toolbox.context import ToolContext
+    from custodian_toolbox.registry import dispatch
+    cust = Keypair.create_from_mnemonic(child_phrase(root, "custodian"), ss58_format=42)
+    if cust.ss58_address != record.get("custodian_addr"):
+        raise FoundError("those words are not this archive's: their custodian differs from the founded one")
+    stack = _founded_stack(record, root, cust, rpc_ws, client)
+    chain, b, mine = stack.mnembook, record["books"]["custodian"], cust.ss58_address
+    if type(record.get("directory_since")) is not int:
+        record["directory_since"] = int(chain.total_channels())
+        places.save(record)
+    ns = next((int(n["channel_id"]) for n in record.get("namespaces") or [] if n["path"] == "/directory"), None)
+    made = [c for c in range(record["directory_since"] + 1, int(chain.total_channels()) + 1)
+            if chain.channel_configurator(c) == mine and set(chain.channel_actants(c)) <= {mine}
+            and not chain.channel_custodian_metadata(c)
+            and (ns is None or (chain.channel_parent(c) in (None, ns) and not chain.is_namespace(c)))]
+    if len(made) > 1:
+        raise FoundError(f"channels {', '.join(map(str, made))} are all empty and yours, so which one is the directory is "
+                         "not known; nothing was made")
+    existing = None
+    if made:                                     # an earlier try's: what it did not get to is done now
+        existing = {"uuid": book_uuid(chain.genesis_hash(), made[0]), "channel": made[0]}
+        if not chain.book_uuid_of(made[0]):
+            chain.set_book_uuid(made[0], existing["uuid"], signer=cust)
+        stack.add_actant(made[0], mine, signer=cust)
+    out = dispatch("directory_create", ToolContext(signer=cust, stack=stack), {"custodian": mine, "existing": existing, "deployment": {
+        "deployment_name": record["deployment"], "genesis": record["genesis"],
+        "custodian_principal_book": b["inv_book_uuid"], "custodian_principal_channel": b["inv_cid"],
+        "custodian_request_book": b["req_book_uuid"], "custodian_request_channel": b["req_cid"]}})
+    if out.get("status") not in ("done", "exists"):
+        raise FoundError(str(out.get("reason") or out.get("status")))
+    did = {"book_uuid": out["directory"]["uuid"], "channel_id": int(out["directory"]["channel"])}
+    ledger = stack.conversation_book(b["inv_book_uuid"], b["inv_cid"])
+    ledger.base_on_anchored()
+    stack.register_encryption_key(did["book_uuid"], inventory=ledger, signer=cust, committed_at=_now())
+    _keep_new_keys(record)
+    record["pending_key_backups"] = [*(record.get("pending_key_backups") or []), {
+        "authority": "custodian", "book_uuid": did["book_uuid"], "credential_name": f"enckey-{did['book_uuid']}"}]
+    record["directory"] = did                    # last: from here on it is finished
+    record.pop("directory_since")
+    places.save(record)
+    return did
+
+
+def _founded_stack(record: dict, root: str, cust_kp: Any, rpc_ws: str, client: Any) -> Any:
+    """A founded one-key archive's stack over its own keyring files, signing as its custodian."""
+    import dataclasses
+
+    from bootstrap.plan import default_config
+    from bootstrap.stack import build_stack
+    from content.cloud_store import GcsObjectStoreClient
+    from content.custodian_escrow import custodian_escrow_config
+    from content.keyring import KeyRing
+    from content.operator_vault import identity_dirname
+    if client is None:
+        from mnembook.client import dial_substrate
+        client = dial_substrate(rpc_ws)
+    b, dep = record["books"]["custodian"], record["deployment"]
+    cfg = dataclasses.replace(default_config("cloud", chain_url=rpc_ws, cloud_store_ref=record["store"], chain_name=dep),
+                              index_db_path=None, inventory_book_uuid=b["inv_book_uuid"], inventory_channel_id=b["inv_cid"])
+    return build_stack(cfg, chain_client=client, keyring=KeyRing.load(record["keyring"]), keyring_paths=[record["keyring"]],
+                       vault_id=("custodian", dep, identity_dirname("custodian", cust_kp.ss58_address)),
+                       object_store_client=GcsObjectStoreClient(record["store"].removeprefix("gs://").split("/", 1)[0]),
+                       escrow=custodian_escrow_config(cust_kp, pq_seed=first_pq_seed(record, root),
+                                                      pq_native_since=record["pq_native_since"]), auto_sign=True)
+
+
+def _keep_new_keys(record: dict) -> None:
+    """Copy keys made after the vault seat was written into that seat too: what goes to Google must be in both."""
+    from content import operator_vault as ov
+    at = (record["operator_vault"], record["deployment"], record["vault_identity"])
+    ov.write_keyring(*at, merge_keyrings(ov.read_keyring(*at), json.loads(Path(record["keyring"]).read_text())))
+
+
+def write_runtime_key(places: Places, deployment: str, root: str) -> str:
+    """The session's low-privilege key (a child phrase of its own), written owner-only beside the keyring; returns its
+    address. Written before the chain is touched, so a founded archive never lacks it. Safe to run again."""
+    from substrateinterface import Keypair
+    words = child_phrase(root, "session-runtime")
+    path = places.runtime_key(deployment)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(words)
+    os.replace(tmp, path)
+    return Keypair.create_from_mnemonic(words, ss58_format=42).ss58_address
 
 
 def drop_placeholder(paths: list, placeholder: str) -> None:
@@ -394,6 +607,8 @@ def finish_vault(places: Places, record: dict, *, cust_words: str, cust_kp: Any,
 def seat_complete(data: Path) -> bool:
     """The founding's vault step finished: seat recorded (both fields) and the watchlist written."""
     record = Places(data).record() or {}
+    if record.get("authority") == SINGLE and not Places(data).runtime_key(record["deployment"]).is_file():
+        return False                     # its lost key file is written again from the words (`repair_vault`)
     return bool(record.get("vault_identity") and record.get("operator_vault")
                 and (Path(data) / "watchlist.json").exists())
 
@@ -573,6 +788,8 @@ def repair_vault(*, data: Path, phrase: str, operator_vault: Optional[str] = Non
     if cust_kp.ss58_address != record.get("custodian_addr"):
         raise FoundError("those words are not this archive's (their custodian differs from the founded one)")
     pq_words = first_pq_seed(record, phrase) if record.get("pq_native_since") else None
+    if record.get("authority") == SINGLE:
+        write_runtime_key(places, record["deployment"], _normal(phrase))
     if record.get("placeholder"):
         drop_placeholder(record.get("keyring_locations") or [record["keyring"]], record["placeholder"])
     root = preflight_vault(operator_vault or record.get("operator_vault"))
@@ -652,6 +869,38 @@ def record_recovery(data: Path, report: dict) -> None:
         places.save(rec)
 
 
+def _set_vault_keyrings_aside(keys_dir: Path) -> list[str]:
+    """The KEY vault's copy of the keyring this founding wrote (`vault_id` in `found`): left where it is, the next
+    founding refuses over a different key for the same book. Moved aside, never deleted, and only a file that holds one
+    of this founding's own keys: another archive of the same name keeps its own."""
+    from content.keyring import KeyRing
+    from content.vault import vault_path
+    done = []
+
+    def load(p: Path) -> Any:
+        try:
+            return KeyRing.load(str(p))
+        except Exception as exc:  # noqa: BLE001 — the reset goes on; the next founding refuses if it is one of ours
+            done.append(f"{p} could not be read ({type(exc).__name__}) and was left where it is")
+            return None
+    for ours in sorted(keys_dir.glob("*-custodian-keyring.json")):
+        deployment = ours.name.removesuffix("-custodian-keyring.json")
+        mine = load(ours)
+        if mine is None:
+            continue
+        home = Path(vault_path(who="custodian", deployment=deployment, purpose="keyring"))
+        for p in sorted(home.parent.glob(f"*/{home.name}")):
+            theirs = load(p)
+            if theirs is None:
+                continue
+            shared = set(mine.book_uuids()) & set(theirs.book_uuids())
+            if any(mine.key_for(b) == theirs.key_for(b) for b in shared):
+                aside = p.with_name(f"{p.stem}.before-reset-{int(time.time())}.json")
+                p.rename(aside)
+                done.append(f"{p} -> {aside}")
+    return done
+
+
 def reset_founding(data: Path, chain_root: Path, chain_id: str) -> list[str]:
     """Start the chain over (for a founding that cannot finish). The chain SPEC and keys are kept — the
     spec is the person's, and the same spec gives the same genesis — but the chain's database, the
@@ -685,6 +934,7 @@ def reset_founding(data: Path, chain_root: Path, chain_id: str) -> list[str]:
         aside = media.with_name(f"media-store.before-reset-{int(time.time())}")
         media.rename(aside)
         done.append(f"{media} -> {aside}")
+    done += _set_vault_keyrings_aside(places.keys_dir)
     if places.keys_dir.exists() and any(places.keys_dir.iterdir()):
         aside = places.keys_dir.with_name(f"keys.before-reset-{int(time.time())}")
         places.keys_dir.rename(aside)

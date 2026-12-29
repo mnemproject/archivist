@@ -20,7 +20,32 @@ as a Merkle folder tree whose root — the **`root_kuri`** — is anchored on a 
 is self-verifying, a whole book is verifiable by one hash, indexes are rebuildable caches, and reads
 by non-listeners reveal existence, not content.
 
-## Run your own mnem
+## Your own archive in Google Cloud
+
+This is the way to start. A page on your computer sets up a whole archive in a Google Cloud project of your own: the chain,
+the storage and media, the way in for people, the relay, and the custodian console. It shows what each part does, what is
+installed, what it costs, and when an update is ready.
+
+```bash
+ops/setup.sh                       # one venv per service (it picks Python 3.11 to 3.14)
+arann/arann ui                     # opens the page: http://127.0.0.1:8000
+```
+
+An AI such as Claude Code can take you through it: open this folder in it and say "set up my own archive". You keep the
+recovery words, the sign-ins and every yes to spending. Expect about US$90 a month at Google for a small archive; the page
+shows the estimate for yours before anything is made. The setup ends with the [Reading Room](https://get.mnem.com) on your
+computer and your first file in your archive.
+
+**Not tried on a real archive yet** (each is covered by tests, so go carefully the first time, with a fresh backup):
+
+- upgrading a running chain;
+- pausing and resuming the whole archive;
+- copying the archive to a hard drive from the page;
+- updating a service you deployed yourself, or putting back its earlier version.
+
+A service you deploy cannot save into a book by itself yet; that comes in a later release. Azure and AWS are not supported yet.
+
+## Run your own mnem on your own computer
 
 Your own archive on your own computer: a Metarium chain made from your 24 words, the sealed archive, the
 index, the media gateway and the custodian's pipeline, with the cloud pieces emulated locally. No account

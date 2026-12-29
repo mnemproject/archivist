@@ -1,5 +1,7 @@
 """RB4d: the custodian of a self-hosted archive can check and mend the operators' own request books, and answer for a
 channel no record explains, with the preview that showed it."""
+import inspect
+
 import pytest
 
 from arann import toolbox as tb
@@ -106,6 +108,32 @@ def test_check_and_repair_name_this_archives_own_books(tmp_path):
     assert repair == "repair_request_book"
     assert two == {"operator_address": "5Op", "request_book": None, "request_channel": None, "apply": True,
                    "plan_digest": "p1", "deployment": a.dep}
+
+
+def test_giving_a_book_names_this_archives_own_books_and_key_delivery(tmp_path, monkeypatch):
+    a, calls = _archive(tmp_path)
+    made = []
+    monkeypatch.setattr(tb, "_key_deliverer", lambda ctx, adm: made.append(adm) or type("D", (), {"try_deliver": "deliver"})())
+    a.tools()["give_request_book"](None, {"operator_address": "5Op", "not_request_books": [7], "apply": True, "plan_digest": "p1",
+                                          "deployment": {"x": 1}, "deliver": "theirs", "other": 1})
+    assert calls == [("give_request_book", {"operator_address": "5Op", "not_request_books": [7], "apply": True,
+                                            "plan_digest": "p1", "deployment": a.dep, "deliver": "deliver"})]
+    assert made == [a] and "give_request_book" not in tb.READ_TOOLS | tb.NO_CONTEXT
+
+
+def test_a_channel_nobody_needs_is_only_ever_retired_by_the_tool_that_looks_first(tmp_path):
+    from custodian_toolbox.registry import TOOLS
+    a, calls = _archive(tmp_path)
+    run = a.tools()["register_existing_book"]
+    run(None, {"channel_id": 11, "project_id": "theirs", "inventory_channel": 999, "note": "stopped", "status": "retired",
+               "apply": True, "plan_digest": "p1", "deployment": {"x": 1}})
+    [(name, sent)] = calls
+    assert name == "retire_leftover_channel"
+    assert sent == {"channel_id": 11, "note": "stopped", "apply": True, "plan_digest": "p1", "deployment": a.dep}
+    inspect.signature(TOOLS[name]).bind(object(), **sent)                    # the tool takes every one of them
+    with pytest.raises(ValueError, match="nothing was changed"):
+        run(None, {"channel_id": 11, "status": "active"})
+    assert len(calls) == 1 and "register_existing_book" not in tb.READ_TOOLS | tb.NO_CONTEXT
 
 
 def test_a_check_waits_for_no_write_and_a_repair_does():

@@ -27,19 +27,24 @@ The checks:
 With `console=ConsoleNames(...)` (self-host, S2e: the console half shares this project, per the one-project decision) the
 `isolated` check also accepts the console's own pieces (its Cloud Run session, the buckets Google makes for App Engine and Cloud
 Run builds), and these are checked as well: the App Engine services (only default, index, auth, console), the console's
-secrets (each exists and has a value), who may read each secret (exactly the expected accounts, never anyone else), and that the
-session is private (only the console's account may invoke it). The names mirror ops/selfhost/deploy.py in mnem-cloud.
+secrets (each exists and has a value), who may read each secret (exactly the expected accounts, never anyone else), that the
+session is private (only the accounts of the console, the approvals queue
+and the seat end-date job may invoke it), and the queue the console's Approve
+goes through. The names mirror ops/selfhost/deploy.py in mnem-cloud. With
+`own_services` too (a one-key archive), who may read each secret comes from the services plan's table, `gcptenant.READERS`.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import subprocess
 import re
+import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
 from .doctor import Check
-from .gcprender import APIS, GcpSettings, names
+from .gcprender import APIS, INDEX_QUEUE, INDEX_STORES_ROLE, TASKS_API, GcpSettings, names
 
 Run = Callable[[list], "tuple[int, str]"]
 
@@ -52,6 +57,15 @@ class ConsoleNames:
     auth_sa: str = "selfhost-auth"
     web_sa: str = "selfhost-web"
     session_sa: str = "selfhost-session"
+    tasks_sa: str = "selfhost-tasks"          # what the approvals queue calls the session as; it holds nothing else
+    acts_queue: str = "chain-actions"
+    sweep_sa: str = "selfhost-sweep"          # what the job that ends seats on their end date calls the session as
+    sweep_job: str = "selfhost-seat-terms"
+    toolbox_sa: str = "selfhost-toolbox"
+    people_sa: str = "selfhost-people"               # what people's own services run as: it holds nothing
+    people_build_sa: str = "selfhost-people-build"   # what they are built as
+    people_repo: str = "people-services"
+    people_role: str = "peopleServicesDeployer"      # what the toolbox deploys them with
     secret_session: str = "auth-session-secret"
     secret_pepper: str = "auth-active-pepper"
     secret_runtime_key: str = "session-runtime-key"
@@ -76,14 +90,38 @@ def gcloud(argv: list) -> tuple[int, str]:        # pragma: no cover - the real 
     return p.returncode, (p.stdout if p.returncode == 0 else p.stdout + p.stderr)
 
 
+#: this computer's connection dropped: it says nothing about the project
+OFFLINE = re.compile(r"network connectivity issues|nodename nor servname|Name or service not known|Temporary failure in name|"
+                     r"Network is unreachable|Connection (reset|aborted|refused)|Max retries exceeded", re.I)
+
+
 def _json(run: Run, argv: list) -> tuple[Optional[object], str]:
     rc, out = run(argv)
+    for _ in range(2):                                    # a read, so asking again is safe
+        if rc == 0 or not OFFLINE.search(out):
+            break
+        time.sleep(3)
+        rc, out = run(argv)
     if rc != 0:
-        return None, out.strip().splitlines()[-1] if out.strip() else f"exit {rc}"
+        lines = out.strip().splitlines()
+        return None, next((x.strip() for x in lines if OFFLINE.search(x)), lines[-1]) if lines else f"exit {rc}"
     try:
         return json.loads(out or "null"), ""
     except ValueError:
         return None, "gcloud answered something that is not JSON"
+
+
+def covering(budgets: list, project: str, number: str) -> list[str]:
+    """The budgets that raise an alert for the WHOLE of this project."""
+    mine = []
+    for b in budgets:
+        f = b.get("budgetFilter") or {}
+        projects = f.get("projects") or []
+        narrowed = any(f.get(k) for k in ("services", "labels", "subaccounts", "resourceAncestors", "customPeriod"))
+        covers = not projects or f"projects/{number}" in projects or f"projects/{project}" in projects
+        if covers and not narrowed and b.get("thresholdRules"):
+            mine.append(b.get("displayName") or b.get("name", "?"))
+    return mine
 
 
 def _listing(run: Run, argv: list, project: str, number: str) -> tuple[Optional[list[str]], str]:
@@ -148,8 +186,162 @@ def _grants(policy: object) -> list:
     return out
 
 
-def console_checks(s: GcpSettings, c: ConsoleNames, run: Run, project_policy: Optional[dict] = None) -> list[Check]:
-    """Read-only checks of the console half (see the module note). A check that could not measure fails."""
+def _expected(c: ConsoleNames, services: bool) -> "tuple[dict, dict]":
+    """({secret: who may read it}, {secret: who may also add a version}). An archive with the services plan is judged by
+    that plan's own table (`gcptenant.READERS`), so its secrets have one list of readers, not two."""
+    if not (services and c.session):
+        return c.readers(), {}
+    from . import gcptenant
+    return {**dataclasses.replace(c, session=None).readers(), **gcptenant.READERS, **gcptenant.KIT_READERS}, gcptenant.ADDERS
+
+
+def _viewers(secret: str) -> tuple:
+    from . import gcptenant
+    return gcptenant.VIEWERS.get(secret, ())
+
+
+def node_bucket_check(deployment: str, bucket: str, account: str, run: Run, P: tuple) -> Check:
+    """The chain node reads this bucket, and may add files under blocks/ranges/ and nowhere else: its own program and the
+    chainspec are in it too. Not having the second yet is an older archive's, and stops nothing."""
+    from .chainexport import grant
+    title = "the chain node may only add history"
+    pol, err = _json(run, ["gcloud", "storage", "buckets", "get-iam-policy", f"gs://{bucket}", "--format=json", *P])
+    if not isinstance(pol, dict):
+        return Check(title, False, f"could not read who may use {bucket} ({err})")
+    may, more = grant(pol, bucket, account)
+    if more:
+        return Check(title, False, f"more than arann gives is allowed on {bucket}: {'; '.join(more)}. Remove it in the console")
+    return Check(title, may, "it may add files under blocks/ranges/ only" if may else
+                 f"it cannot save the chain's history for your disks yet. Run apply once: arann apply {deployment} --only "
+                 "chain-node", required=False)
+
+
+def _policy_gaps(run: Run, argv: list, want: set) -> "tuple[Optional[list], list]":
+    """(the wanted (role, member) grants that are not there, what else is granted) of one IAM policy. None: unreadable."""
+    pol, _err = _json(run, [*argv, "--format=json"])
+    if not isinstance(pol, dict):
+        return None, []
+    grants = _grants(pol)
+    have = {(role, m) for role, m, cond in grants if not cond}
+    return sorted(want - have), sorted({f"{m} ({role}{', conditional' if cond else ''})" for role, m, cond in grants
+                                        if cond or (role, m) not in want})
+
+
+def approve_route(s: GcpSettings, c: ConsoleNames, run: Run, number: str) -> "tuple[list[str], list[str]]":
+    """(what the console's Approve still lacks, what is granted that should not be), in words. The same queue and grants
+    the cloud kit's `upgrade` insists on (`approve_route_gaps`); what cannot be read counts as missing, as it does there."""
+    P = ["--project", s.project]
+    sa = lambda short: f"serviceAccount:{short}@{s.project}.iam.gserviceaccount.com"        # noqa: E731
+    at = [c.acts_queue, "--location", s.region, *P]
+    rc, out = run(["gcloud", "tasks", "queues", "describe", *at, "--format=value(name)"])
+    if rc != 0 or not (out or "").strip():
+        return [f"the queue {c.acts_queue}"], []
+    session, account = sa(c.session_sa), sa(c.tasks_sa)
+    lacks, extra = [], []
+    for what, argv, want in (
+            ("the session's right to add to the queue", ["gcloud", "tasks", "queues", "get-iam-policy", *at],
+             {("roles/cloudtasks.enqueuer", session)}),
+            (f"the rights on the account {c.tasks_sa}",
+             ["gcloud", "iam", "service-accounts", "get-iam-policy", account.split(":", 1)[1], *P],
+             {("roles/iam.serviceAccountUser", session),
+              ("roles/iam.serviceAccountTokenCreator",
+               f"serviceAccount:service-{number}@gcp-sa-cloudtasks.iam.gserviceaccount.com")})):
+        gone, more = _policy_gaps(run, argv, want)
+        lacks += [what] if gone is None or gone else []
+        extra += more
+    pol, _err = _json(run, ["gcloud", "run", "services", "get-iam-policy", str(c.session), "--region", s.region, *P,
+                            "--format=json"])
+    for who in (c.tasks_sa, c.sweep_sa):
+        if ("roles/run.invoker", sa(who), False) not in _grants(pol):
+            lacks.append(f"the right of {who} to call the session")
+    rc, out = run(["gcloud", "scheduler", "jobs", "describe", c.sweep_job, "--location", s.region, *P, "--format=value(state)"])
+    if rc != 0 or (out or "").strip() != "ENABLED":
+        lacks.append(f"the job {c.sweep_job}, running, which ends seats on their end date")
+    return lacks, extra
+
+
+def people_bucket(s: GcpSettings) -> str:
+    return f"{s.project}-people-builds"
+
+
+def deploy_route(s: GcpSettings, c: ConsoleNames, run: Run) -> "tuple[list[str], list[str]]":
+    """(what deploying people's own services still lacks, what is granted that should not be), in words: the same grants the
+    cloud kit's `people_steps` makes. What cannot be read counts as missing."""
+    P = ["--project", s.project]
+    sa = lambda short: f"serviceAccount:{short}@{s.project}.iam.gserviceaccount.com"        # noqa: E731
+    hand, build = sa(c.toolbox_sa), sa(c.people_build_sa)
+    theirs = (sa(c.people_sa) + " ", build + " ")          # both run what people wrote, so neither may hold a thing beyond this
+    lost, extra = [], []
+    for argv, want in (
+            (["gcloud", "run", "services", "get-iam-policy", c.toolbox_sa, "--region", s.region, *P],
+             {("roles/run.invoker", sa(c.session_sa))}),
+            *((["gcloud", "iam", "service-accounts", "get-iam-policy", sa(x).split(":", 1)[1], *P],
+               {("roles/iam.serviceAccountUser", hand)}) for x in (c.people_sa, c.people_build_sa)),
+            (["gcloud", "artifacts", "repositories", "get-iam-policy", c.people_repo, "--location", s.region, *P],
+             {("roles/artifactregistry.reader", hand), ("roles/artifactregistry.writer", build)})):
+        gone, more = _policy_gaps(run, argv, want)
+        lost += [argv] if gone is None or gone else []
+        extra += more
+    # a bucket and the project carry grants of their own (Google's, the owner's), so only what is wanted is asked of them
+    for argv, want in (
+            (["gcloud", "storage", "buckets", "get-iam-policy", f"gs://{people_bucket(s)}", *P],
+             {("roles/storage.objectAdmin", hand), ("roles/storage.legacyBucketReader", hand), ("roles/storage.legacyObjectReader", build)}),
+            (["gcloud", "projects", "get-iam-policy", s.project],
+             {("roles/logging.logWriter", build), ("roles/cloudbuild.builds.editor", hand),
+              ("roles/serviceusage.serviceUsageConsumer", hand), (f"projects/{s.project}/roles/{c.people_role}", hand)})):
+        gone, more = _policy_gaps(run, argv, want)
+        lost += [argv] if gone is None or gone else []
+        extra += [x for x in more if x.startswith(theirs)]
+    return (["the right to deploy people's own services"] if lost else []), extra
+
+
+def _narrow(s: GcpSettings, c: ConsoleNames, run: Run) -> bool:
+    """Is the role the toolbox deploys people's services with still what the kit made: one that calls no service, opens no
+    shell in one, deletes none and opens none to others? Someone can add to a role, so it is read. Unreadable is no."""
+    desc, _err = _json(run, ["gcloud", "iam", "roles", "describe", c.people_role, "--project", s.project, "--format=json"])
+    may = desc.get("includedPermissions") if isinstance(desc, dict) else None
+    return isinstance(may, list) and bool(may) and all(
+        re.fullmatch(r"run\.[a-zA-Z]+\.(get|list|getIamPolicy)|run\.services\.(create|update)", str(x)) for x in may)
+
+
+def index_may_store(deployment: str, s: GcpSettings, run: Run) -> Optional[bool]:
+    """May the index store files in the content bucket? An upload link does what its account may do. None: unreadable."""
+    n = names(deployment, s)
+    gone, _more = _policy_gaps(run, ["gcloud", "storage", "buckets", "get-iam-policy", f"gs://{n['content']}", "--project",
+                                     s.project], {(INDEX_STORES_ROLE, f"serviceAccount:{n['sa']('index')}")})
+    return None if gone is None else not gone
+
+
+def index_stores_check(deployment: str, s: GcpSettings, run: Run) -> Check:
+    """Not having it is an older archive's: a warning, since the apply this doctor runs before is what makes it."""
+    may = index_may_store(deployment, s, run)
+    return Check("people can add files", may is True, "the index may store what it hands out upload links for" if may else
+                 "could not read who may store files" if may is None else
+                 "the index may not store files yet, so every upload is refused: installing or updating Storage and index "
+                 "allows it", required=False)
+
+
+def index_queue_check(deployment: str, s: GcpSettings, run: Run) -> Check:
+    """The queue a one-key archive's index works through. Missing is a warning: the apply this doctor runs before is what
+    makes it."""
+    who = f"serviceAccount:{names(deployment, s)['sa']('index')}"
+    at = [INDEX_QUEUE, "--location", s.region, "--project", s.project]
+    later = "installing or updating Storage and index makes it; until then the index takes no report of who may read what"
+    rc, out = run(["gcloud", "tasks", "queues", "describe", *at, "--format=value(name)"])
+    if rc != 0 or not (out or "").strip():
+        return Check("index queue", False, f"there is no queue {INDEX_QUEUE} yet: {later}", required=False)
+    gone, extra = _policy_gaps(run, ["gcloud", "tasks", "queues", "get-iam-policy", *at], {("roles/cloudtasks.enqueuer", who)})
+    if extra:
+        return Check("index queue", False, f"also granted on {INDEX_QUEUE}: {', '.join(extra)}; remove it")
+    if gone is None or gone:
+        return Check("index queue", False, f"the index may not add to {INDEX_QUEUE} yet: {later}", required=False)
+    return Check("index queue", True, f"{INDEX_QUEUE} is there, and only the index may add to it")
+
+
+def console_checks(s: GcpSettings, c: ConsoleNames, run: Run, project_policy: Optional[dict] = None, *,
+                   services: bool = False, number: str = "") -> list[Check]:
+    """Read-only checks of the console half (see the module note). A check that could not measure fails. `services`: this
+    archive also has the services plan (`gcptenant`)."""
     P = ["--project", s.project]
     out: list[Check] = []
     sa = lambda short: f"serviceAccount:{short}@{s.project}.iam.gserviceaccount.com"        # noqa: E731
@@ -174,7 +366,8 @@ def console_checks(s: GcpSettings, c: ConsoleNames, run: Run, project_policy: Op
         out.append(Check(f"account {name}", rc == 0, "exists" if rc == 0 else
                          "missing: ops/selfhost/deploy.py makes it (its own account, never the default one)"))
 
-    for secret, readers in c.readers().items():
+    expected, adders = _expected(c, services)
+    for secret, readers in expected.items():
         rc, vers = run(["gcloud", "secrets", "versions", "list", secret, *P, "--filter=state=ENABLED", "--limit=1",
                         "--format=value(name)"])
         has_value = rc == 0 and bool(vers.strip())
@@ -184,12 +377,15 @@ def console_checks(s: GcpSettings, c: ConsoleNames, run: Run, project_policy: Op
         if not isinstance(pol, dict):
             out.append(Check(f"readers of {secret}", False, f"could not read who may read it ({err})"))
             continue
-        want = {sa(r) for r in readers}
+        want, may_add = {sa(r) for r in readers}, {sa(r) for r in adders.get(secret, ())}
+        may_view = {sa(r) for r in _viewers(secret)} if adders else set()
         grants = _grants(pol)
         have = {m for role, m, cond in grants if role == "roles/secretmanager.secretAccessor" and not cond}
         # anything else on this secret is too much: another reader, a stronger or custom role, or a conditional grant
         extra = sorted({f"{m} ({role}{', conditional' if cond else ''})" for role, m, cond in grants
-                        if not (role == "roles/secretmanager.secretAccessor" and not cond and m in want)})
+                        if cond or not (role == "roles/secretmanager.secretAccessor" and m in want
+                                        or role == "roles/secretmanager.secretVersionAdder" and m in may_add
+                                        or role == "roles/secretmanager.viewer" and m in may_view)})
         absent = sorted(want - have)
         out.append(Check(f"readers of {secret}", not extra and not absent,
                          f"only {', '.join(readers)} can read it" if not extra and not absent else
@@ -202,27 +398,50 @@ def console_checks(s: GcpSettings, c: ConsoleNames, run: Run, project_policy: Op
             out.append(Check("session is private", False, f"could not read who may call the session ({err or 'not deployed yet'})"))
         else:
             grants = _grants(pol)
-            web = sa(c.web_sa)
+            web, may = sa(c.web_sa), {sa(c.web_sa), sa(c.tasks_sa), sa(c.sweep_sa)}
             ok_grant = any(role == "roles/run.invoker" and m == web and not cond for role, m, cond in grants)
             extra = sorted({f"{m} ({role}{', conditional' if cond else ''})" for role, m, cond in grants
-                            if not (role == "roles/run.invoker" and m == web and not cond)})
+                            if not (role == "roles/run.invoker" and m in may and not cond)})
             public = sorted({m for _r, m, _c in grants if m in PUBLIC})
             # a project-level run role lets its holder call EVERY Cloud Run service, this one included
             wide = sorted({f"{m} ({role})" for role, m, _c in _grants(project_policy)
                            if role.startswith("roles/run.") or role.startswith("projects/")
-                           if not m.startswith("serviceAgent:") and "gcp-sa-" not in m})
+                           if not m.startswith("serviceAgent:") and "gcp-sa-" not in m
+                           and not (services and not _c and m == sa(c.toolbox_sa)
+                                    and role == f"projects/{s.project}/roles/{c.people_role}" and _narrow(s, c, run))})
             ok = ok_grant and not extra and not public and not wide
-            out.append(Check("session is private", ok, f"only {c.web_sa} may call it" if ok else
+            out.append(Check("session is private", ok, f"only {c.web_sa}, the approvals queue ({c.tasks_sa}) and "
+                             f"the seat end-date job ({c.sweep_sa}) may call it"
+                             if ok else
                              (f"PUBLIC: {', '.join(public)}. " if public else "") +
                              (f"also granted on it: {', '.join(extra)}. " if extra else "") +
                              (f"granted on the whole project (reaches this service too): {', '.join(wide)}. " if wide else "") +
                              ("" if ok_grant else "the console cannot call it yet")))
+        lacks, extra = approve_route(s, c, run, number)
+        out.append(Check("approvals queue", not lacks and not extra,
+                         "what you approve goes through a queue only the session may add to" if not lacks and not extra else
+                         (f"also granted: {', '.join(extra)}; remove it. " if extra else "") +
+                         (f"the console cannot do all it should (approve, or end a seat on its date), because this is missing or cannot "
+                          f"be read: {'; '.join(lacks)}. Run apply once, which makes it (Try again on Toolbox and session in the "
+                          f"checklist does that)"
+                          if lacks else ""), required=bool(extra)))
+        if services:
+            lacks, extra = deploy_route(s, c, run)
+            out.append(Check("people's services", not lacks and not extra,
+                             "they are built and run as accounts that hold nothing of the archive" if not lacks and not extra else
+                             (f"also granted: {', '.join(extra)}; remove it. " if extra else "") +
+                             (f"the console cannot deploy them, because {lacks[0]} is missing or cannot be read. Try again on Toolbox "
+                              f"and session in the checklist makes it" if lacks else ""), required=bool(extra)))
     return out
 
 
 def checks(deployment: str, s: GcpSettings, run: Run = gcloud, *, removing: frozenset = frozenset(),
-           console: Optional[ConsoleNames] = None) -> list[Check]:
-    """`removing`: default accounts ("compute", "appspot") whose Editor an apply in progress is about to take
+           console: Optional[ConsoleNames] = None, own_services: tuple = (), index_queue: bool = False,
+           own_app: bool = False) -> list[Check]:
+    """`own_services`: the Cloud Run services this archive has beside `media` (a one-key archive: `gcptenant`).
+    `index_queue`: its index works through a queue (a one-key archive).
+    `own_app`: this archive made the project's App Engine application, so the buckets Google makes with it are its own.
+    `removing`: default accounts ("compute", "appspot") whose Editor an apply in progress is about to take
     off with a later item; their grant is reported, not failed, so the apply can reach that item."""
     P = ["--project", s.project]
     out: list[Check] = []
@@ -255,17 +474,7 @@ def checks(deployment: str, s: GcpSettings, run: Run = gcloud, *, removing: froz
         # project, where the API is usually off (found in the first live run, A7.6)
         budgets, err = _json(run, ["gcloud", "billing", "budgets", "list", f"--billing-account={account}",
                                    f"--billing-project={s.project}", "--format=json"])
-        mine = []
-        if isinstance(budgets, list):
-            for b in budgets:
-                f = b.get("budgetFilter") or {}
-                projects = f.get("projects") or []
-                narrowed = any(f.get(k) for k in ("services", "labels", "subaccounts", "resourceAncestors",
-                                                  "customPeriod"))
-                alerts = bool(b.get("thresholdRules"))
-                covers = not projects or f"projects/{number}" in projects or f"projects/{s.project}" in projects
-                if covers and not narrowed and alerts:
-                    mine.append(b.get("displayName") or b.get("name", "?"))
+        mine = covering(budgets, s.project, number) if isinstance(budgets, list) else []
         if mine or budgets is None:
             out.append(Check("budget", bool(mine), f"covered by: {', '.join(mine)}" if mine else
                              f"could not read budgets ({err})" + (
@@ -290,8 +499,16 @@ def checks(deployment: str, s: GcpSettings, run: Run = gcloud, *, removing: froz
     google_buckets = ((f"staging.{s.project}.appspot.com", f"{s.project}.appspot.com", f"artifacts.{s.project}.appspot.com",
                        f"us.artifacts.{s.project}.appspot.com", f"eu.artifacts.{s.project}.appspot.com",
                        f"asia.artifacts.{s.project}.appspot.com",
-                       f"{s.project}_cloudbuild", f"run-sources-{s.project}-{s.region}") if console else ())
-    own_vm = re.compile(rf"^{re.escape(n['node'].rsplit('-', 1)[0])}-\d+$")      # arann-<dep>-node-<n>
+                       f"{s.project}_cloudbuild", f"run-sources-{s.project}-{s.region}",
+                       *((people_bucket(s),) if own_services else ()))
+                      if console or own_services else
+                      (f"staging.{s.project}.appspot.com", f"{s.project}.appspot.com") if own_app else ())
+    # arann-<dep>-node-<n>, and the temporary VMs of arann/nodebuild.py: arann-<dep>-build-<commit>-<n>, -raw-<spec>-<n>
+    # and -try-<spec>-<n>, a chain upgrade's trial
+    own_vm = re.compile(rf"^arann-{re.escape(deployment)}-(node|(build|raw|try)-[0-9a-f]{{8}})-\d+$")
+    own_run = [[o, s.region] for o in ("media", *own_services)] + ([[console.session, s.region]] if console and console.session else [])
+    # people's own services, which the console deploys: known by the account they run as, which holds nothing of the archive
+    people = f"{(console or ConsoleNames()).people_sa}@{s.project}.iam.gserviceaccount.com"
     foreign: list[str] = []
     unknown: list[str] = []
     for what, argv, mine in (
@@ -302,9 +519,9 @@ def checks(deployment: str, s: GcpSettings, run: Run = gcloud, *, removing: froz
             ("functions", ["gcloud", "functions", "list", "--format=value(name)", *P], lambda x: False),
             # every region: no --region, and the region is printed so `media` elsewhere is not taken for ours
             ("Cloud Run services", ["gcloud", "run", "services", "list",
-                                    "--format=value(metadata.name,metadata.labels.\"cloud.googleapis.com/location\")",
-                                    *P], lambda x: x.split() == ["media", s.region]
-                                    or bool(console and console.session and x.split() == [console.session, s.region]))):
+                                    "--format=value(metadata.name,metadata.labels.\"cloud.googleapis.com/location\","
+                                    "spec.template.spec.serviceAccountName)", *P],
+             lambda x: x.split()[:2] in own_run or bool(own_services) and x.split()[1:] == [s.region, people])):
         found, err = _listing(run, argv, s.project, number)
         if found is None:
             unknown.append(f"{what} ({err})")
@@ -383,9 +600,16 @@ def checks(deployment: str, s: GcpSettings, run: Run = gcloud, *, removing: froz
             out.append(Check(f"bucket {b}", good, "private: public access prevention enforced, uniform access"
                              if good else f"not private enough (public access prevention {pap or 'unset'}, "
                                           f"uniform access {'on' if ubla else 'off'})"))
+            if b == n["artifacts"]:
+                out.append(node_bucket_check(deployment, b, n["sa"]("node"), run, P))
+            if b == n["content"]:
+                out.append(index_stores_check(deployment, s, run))
 
+    if index_queue:
+        out.append(index_queue_check(deployment, s, run))
     if console is not None:
-        out += console_checks(s, console, run, policy if isinstance(policy, dict) else None)
+        out += console_checks(s, console, run, policy if isinstance(policy, dict) else None,
+                              services=bool(own_services), number=number)
 
     # the parts that stay on this machine reach GCP with your application-default login (A7.5): checked by
     # its exit code only; the token gcloud prints is never kept or shown
@@ -398,7 +622,9 @@ def checks(deployment: str, s: GcpSettings, run: Run = gcloud, *, removing: froz
     rc, enabled = run(["gcloud", "services", "list", "--enabled", "--format=value(config.name)", *P])
     if rc == 0:
         have = {l.strip() for l in enabled.splitlines() if l.strip()}
-        missing = [a for a in APIS if a not in have]
+        from .gcptenant import APIS as SERVICES
+        wanted = dict.fromkeys([*APIS, *(SERVICES if own_services else ()), *((TASKS_API,) if index_queue or (console and console.session) else ())])
+        missing = [a for a in wanted if a not in have]
         out.append(Check("APIs", not missing, "all on" if not missing else
                          f"arann apply turns on: {', '.join(missing)}", required=False))
     else:

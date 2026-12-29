@@ -67,9 +67,10 @@ Env:
                                 makes every space look new and asking again makes a second book. (Rotate
                                 MNEMBYTE_LINK_SECRET freely — spaces do not depend on it.)
   MNEMBYTE_SPACES_NAMESPACE     the namespace path every space's book is placed in (`/mnembyte`; NS7, Q-A9),
-                                filed as create_book's params.namespace. Optional for now: unset, spaces file
-                                with no namespace and the drive logs a warning at boot — NS1b makes the namespace
-                                REQUIRED, so set it before NS1b deploys. The standing rule auto-approves a space
+                                filed as create_book's params.namespace. Unset, spaces file with no namespace,
+                                no standing rule makes one (each waits for the custodian by hand), and the drive
+                                logs a warning at boot; NS1b makes it REQUIRED. The custodian's autoapprover must
+                                also know this drive's seat (its MNEM_DRIVE_SEAT). The standing rule approves a space
                                 only when this is the MNEMBYTE_SPACES_PROJECT project's OWN namespace (D13); any
                                 other and every space waits for the custodian by hand.
   MNEMBYTE_SCAN_URL             the tenant's threat scanner (services/mnemscan, ingress internal; the drive's
@@ -960,7 +961,8 @@ def spaces_config_from_env(env: Any = None, *, seats: Any = (), front: Any = Non
         raise SystemExit("MNEMBYTE_SPACES_SEAT must be one of this drive's own seats")
     namespace = (env.get(SPACES_NAMESPACE_ENV) or "").strip() or None
     if namespace is None:
-        log.warning("mnembyte: %s is unset — spaces file create_book with NO namespace, which NS1b will refuse; "
+        log.warning("mnembyte: %s is unset — spaces file create_book with NO namespace, so no standing rule makes one "
+                    "(each waits for the custodian) and NS1b will refuse them; "
                     "set it to the namespace of %s", SPACES_NAMESPACE_ENV, got["MNEMBYTE_SPACES_PROJECT"])
     else:
         from physical.app_registry import validate_namespace_path

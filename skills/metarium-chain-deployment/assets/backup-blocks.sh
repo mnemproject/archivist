@@ -66,8 +66,11 @@ else
 fi
 
 md(){ curl -sf -H "Metadata-Flavor: Google" "${METADATA_URL}/$1"; }
-TOKEN="$(md service-accounts/default/token | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')"
-[ -n "$TOKEN" ] || { echo "no SA token"; exit 1; }
+new_token(){
+  TOKEN="$(md service-accounts/default/token | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')"
+  [ -n "$TOKEN" ] || { echo "no SA token"; exit 1; }
+}
+new_token
 bearer(){ printf 'header = "Authorization: Bearer %s"\n' "$TOKEN"; }   # for `curl -K -`: never in argv
 
 rpc(){ # rpc <method> [<json params>] -> the JSON-encoded result
@@ -180,6 +183,7 @@ if m.get("to_hash") != h:
     OUT="${WORK}/${NAME}.bin"
     echo "$(date -u) exporting finalized blocks $FROM..$TO"
     export_blocks "$OUT" "$FROM" "$TO"
+    new_token                      # a long first export can outlive the token read at the start
     SUM=$(sha256_of "$OUT"); BYTES=$(wc -c < "$OUT" | tr -d ' ')
     printf '%s  %s.bin\n' "$SUM" "$NAME" > "${WORK}/${NAME}.sha256"
     python3 - "$GENESIS" "$FROM" "$TO" "$TO_HASH" "$SUM" "$BYTES" "$TS" > "${WORK}/${NAME}.json" <<'EOF'

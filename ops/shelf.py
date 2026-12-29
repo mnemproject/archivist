@@ -335,24 +335,20 @@ def _gcs_sizes():
     return sizes
 
 
-def cmd_tap(a) -> int:
-    plan, index = _plan(a.mount, a.rpc, remirror=a.remirror, keyring=a.keyring)
+def run_tap(mount, *, rpc=None, remirror=False, keyring=None, file_manifests=True, manifests_note=None, next_volume=None,
+            agree=lambda: True):
+    """Plan a tap of the volume at `mount`, run it when `agree()` says so, and stage its records. Returns
+    `tapper.run_and_stage`'s summary with the finalized height it was planned at, or None when nothing was tapped
+    (`cmd_tap` for a terminal, `arann copies` for an archive arann looks after)."""
+    plan, index = _plan(mount, rpc, remirror=remirror, keyring=keyring)
     print(plan.describe())
-    if not plan.channels and plan.blocks is None:
-        return 0
-    if not a.yes:
-        try:
-            answer = input("Tap now? [y/N] ").strip().lower()
-        except EOFError:
-            answer = ""
-        if answer != "y":
-            print("nothing was done")
-            return 0
+    if (not plan.channels and plan.blocks is None) or not agree():
+        return None
     from physical import tap_progress as tpg  # noqa: PLC0415
-    marker, chain = sh.recognise(a.mount)
+    marker, chain = sh.recognise(mount)
     tid = t.tap_id(*t.parse_series_id(plan.series_id), plan.tap_seq)
     prog = tpg.ProgressWriter(
-        tid, series_id=plan.series_id, mount=os.path.abspath(a.mount), volume_id=marker["volume_id"],
+        tid, series_id=plan.series_id, mount=os.path.abspath(mount), volume_id=marker["volume_id"],
         chain=chain.name, plan=_plan_summary(plan))
     print(f"live view: {sys.executable} {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tap-tui.py')}")
     prog.phase("survey")
@@ -364,9 +360,27 @@ def cmd_tap(a) -> int:
     applied = tr.lower_priority()
     prog.log("priority: " + (", ".join(applied) if applied else "unchanged"))
     guard = tr.MemoryGuard(on_pause=lambda m: (prog.log(m), prog.flush(force=True)))
-    out = tp.run_and_stage(plan, index=index, volume=tp.te.Volume(a.mount),
-                           next_volume=_next_volume_prompt(plan.series_id), progress=prog, throttle=guard,
-                           file_manifests=a.file_manifests, manifests_note=a.manifests_note)
+    out = tp.run_and_stage(plan, index=index, volume=tp.te.Volume(mount),
+                           next_volume=next_volume or _next_volume_prompt(plan.series_id), progress=prog, throttle=guard,
+                           file_manifests=file_manifests, manifests_note=manifests_note)
+    return {**out, "finalized": plan.finalized[0]}
+
+
+def _agree_at_terminal() -> bool:
+    try:
+        answer = input("Tap now? [y/N] ").strip().lower()
+    except EOFError:
+        answer = ""
+    if answer != "y":
+        print("nothing was done")
+    return answer == "y"
+
+
+def cmd_tap(a) -> int:
+    out = run_tap(a.mount, rpc=a.rpc, remirror=a.remirror, keyring=a.keyring, file_manifests=a.file_manifests,
+                  manifests_note=a.manifests_note, agree=(lambda: True) if a.yes else _agree_at_terminal)
+    if out is None:
+        return 0
     print(f"\n{out['tap_id']}: {out['status']} — {out['written']} blobs, {out['written_bytes']} bytes written")
     for p in out["staged"]:
         print(f"  staged {p}")

@@ -66,6 +66,71 @@ def test_an_actant_of_the_namespace_channel_is_placed():
     assert _made_in_team(_book(ctx), chain)
 
 
+@pytest.mark.parametrize("standing", ["active", "revoked"])
+def test_a_standing_rules_book_with_no_namespace_is_routed_before_anything_is_written(standing):
+    """Nothing about the requester is read without a namespace: a project member whose access was revoked would get a
+    book. The custodian's own approval (no flag) still makes one."""
+    ctx, stack, chain = _setup()
+    kw = dict(namespace=None, requester_directory=lambda _r: (standing, [{"ytype": "/ytypes/actant/", "address": ALICE}]))
+    out = _book(ctx, **kw)
+    assert out["status"] == "routed" and "names none" in out["reason"] and "no book was made" in out["reason"]
+    assert _nothing_written(stack, chain)
+    assert _book(ctx, **kw, own_namespace_only=False)["status"] in ("in_progress", "delivered")
+
+
+@pytest.mark.parametrize("first_ns", [TEAM, None], ids=["in-a-namespace", "in-none"])
+def test_a_rule_running_a_request_again_gives_no_key_to_a_person_revoked_since(first_ns):
+    """The first run made the book and stopped before its key went out; the person's access was revoked; the rule runs
+    the same request again. It hands over nothing. The custodian's own approval still finishes it."""
+    ctx, _stack, chain = _setup()
+    _seat(chain, TEAM_CH, ALICE)
+    first = _book(ctx, namespace=first_ns, own_namespace_only=False)
+    given, before, wrote = [], list(_stack.calls), list(chain.writes)
+    kw = dict(deliver=lambda bk, who: given.append((bk, who)) or True)
+    revoked = lambda _r: ("revoked", [{"ytype": "/ytypes/actant/", "address": ALICE}])  # noqa: E731
+    out = _book(ctx, requester_directory=revoked, **kw)
+    assert out["status"] == "routed" and "hands over no key" in out["reason"] and given == [], out
+    assert _stack.calls == before and chain.writes == wrote                     # refused before anything is written
+    assert first["book"]["book_uuid"] not in out["reason"]                     # named to the custodian only
+    if first_ns:                                                               # still active: the rule finishes it
+        out = _book(ctx, **kw)
+        assert out["status"] == "delivered" and out["adopted"] is True and out["book"] == first["book"]
+    out = _book(ctx, namespace=first_ns, own_namespace_only=False, requester_directory=revoked, **kw)
+    assert out["adopted"] is True and out["book"] == first["book"] and given[-1] == (first["book"]["book_uuid"], ALICE)
+
+
+def test_a_rule_running_a_request_again_gives_no_key_to_someone_no_longer_in_the_project():
+    """Placed by the project bridge (the project's own namespace, no seat there). The project is someone else's by the
+    re-run: a new request is routed as not a member's, and so is this one. Nothing at all is written first."""
+    ctx, stack, chain = _setup(project_ns=TEAM_CH)
+    first = _book(ctx)
+    assert _made_in_team(first, chain)
+    ledger = stack.inventory
+    given, kw = [], {}
+    kw["deliver"] = lambda bk, who: given.append((bk, who)) or True
+    project = next(p for p in ledger.list_projects() if p["project_id"] == "films")
+    project["owner"] = "5Someone"
+    assert next(p for p in ledger.list_projects() if p["project_id"] == "films")["owner"] == "5Someone"
+    before, wrote = list(stack.calls), list(chain.writes)
+    out = _book(ctx, **kw)
+    assert out["status"] == "routed" and "not a member" in out["reason"] and given == [], out
+    assert stack.calls == before and chain.writes == wrote
+    project["owner"] = ALICE
+    out = _book(ctx, **kw)
+    assert out["status"] == "delivered" and out["adopted"] is True and out["book"] == first["book"]
+
+
+def test_a_stranger_running_a_request_again_cannot_tell_it_was_fulfilled():
+    """Whose request it was is settled before the rule's own check, so its sentence never reaches anyone else."""
+    ctx, _stack, chain = _setup()
+    _seat(chain, TEAM_CH, ALICE)
+    _book(ctx)
+    revoked = lambda _r: ("revoked", [{"ytype": "/ytypes/actant/", "address": "5Mallory"}])  # noqa: E731
+    known, unknown = (_book(ctx, who="5Mallory", request_uuid=u, requester_directory=revoked)
+                      for u in ("req-1", "req-never"))
+    assert known["status"] == unknown["status"] == "routed" and known["reason"] == unknown["reason"]
+
+
 def test_a_listener_of_the_namespace_channel_is_routed():
     ctx, stack, chain = _setup()
     chain.channel_listeners = lambda ch: [ALICE] if ch == TEAM_CH else []

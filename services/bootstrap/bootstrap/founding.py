@@ -112,6 +112,101 @@ def _record_namespace(inv: Any, ns: dict, *, display: str, signer: Any, committe
         display=display), signer=signer, committed_at=committed_at)
 
 
+def _check_founding_stack(stack: Any, what: str) -> None:
+    """The two guards every founding runs before any extrinsic (the reasons are in `found_deployment`)."""
+    if getattr(stack, "triage_agent", None) is not None:
+        raise ValueError(
+            f"{what}: stack.triage_agent must be None during founding — it would grant the analysis "
+            "agent READ on the sudo/custodian governance books. Mint + set the triage agent AFTER "
+            "founding (it reads content/conversation books, never the authority books).")
+    if not getattr(stack, "keyring_paths", None):
+        raise ValueError(
+            f"{what}: stack.keyring_paths is empty — the keys this founding mints would live "
+            "in memory only and be lost on exit. Build the stack with build_stack(..., keyring_paths="
+            "[<workspace keyring>, <off-system backup>], vault_id=(<who>, <deployment>)) so mint_book_key "
+            "auto-persists each mint, then record the returned keyring_locations in the founding record "
+            "(founding.json).")
+
+
+#: The chain's own two books (`chain_books=True`): {what: (name in /system, purpose)}.
+CHAIN_BOOKS = {"code": ("chain-code", "the source this chain's node and runtime are built from"),
+               "data": ("chain-data", "this chain's manifest, its runtimes and the record of every upgrade")}
+
+
+def found_single_authority(stack: Any, *, custodian: str, signer: Any, committed_at: str,
+                           chain_books: bool = False) -> dict:
+    """Found a deployment whose custodian IS its chain's sudo: the shape a hosted tenant has (one key, in the cloud
+    toolbox's Secret Manager). There is no separate sudo tier, so no sudo books: the custodian's two are the only
+    authority books, with /system and /directory made first where the chain has namespaces:
+
+      ch1 /system   ch2 /directory   ch3 custodian inventory   ch4 custodian REQUEST book     (runtime 108 and later)
+      ch1 custodian inventory   ch2 custodian REQUEST book, both PENDING /system              (no namespaces)
+
+    The low-privilege runtime key is seated by `seat_runtime`, AFTER the caller has saved this founding's record: a
+    founding is provision-ONCE, so nothing that can be done again belongs in here.
+
+    `chain_books` (a chain with namespaces only) also makes the chain's own CODE and DATA books in /system, so that an
+    upgrade has somewhere to file its source, runtime and record before it is signed, and their keys are escrowed,
+    backed up and kept with the founding's others. Returned as `chain_books`: {"code"|"data": {channel_id, book_uuid}}.
+
+    Returns `found_deployment`'s shape without the sudo entries. The same guards apply."""
+    from physical.system_namespaces import SYSTEM_NAMESPACE
+
+    _check_founding_stack(stack, "found_single_authority")
+    if stack.mnembook.principal_channel_of(custodian):
+        raise ValueError(f"found_single_authority: {custodian!r} already has an inventory channel; founding runs once")
+    namespaces: list = []
+    if _supports_namespaces(stack):
+        stack.provision_agent(custodian, sudo_signer=signer)
+        namespaces = [dict(_make_namespace(stack, path, custodian=custodian, signer=signer), display=display)
+                      for path, display in FOUNDING_NAMESPACES]
+    system_ch = namespaces[0]["channel_id"] if namespaces else None
+    r = stack.provision_principal(
+        custodian, governs=True, role="custodian", committed_at=committed_at, sudo_signer=signer, addr_signer=signer,
+        fund_amount=0, namespace=SYSTEM_NAMESPACE, namespace_channel=system_ch,
+        ledger=None if system_ch is not None else _NoLedgerYet())
+    inv = stack.conversation_book(r["inv_book_uuid"], r["inv_cid"])
+    for ns in namespaces:
+        _record_namespace(inv, ns, display=ns["display"], signer=signer, committed_at=committed_at)
+    own: dict = {}
+    for what, (name, purpose) in (CHAIN_BOOKS.items() if chain_books and system_ch is not None else ()):
+        cid, book, _key = stack.provision_book(custodian, signer=signer, committed_at=committed_at, purpose=purpose,
+                                               namespace=SYSTEM_NAMESPACE, namespace_channel=system_ch)
+        stack.register_book(book, cid, None, signer=signer, committed_at=committed_at, purpose=purpose, inventory=inv,
+                            namespace_channel=system_ch, name=name)
+        own[what] = {"channel_id": cid, "book_uuid": book}
+    pending = []
+    for book_uuid in (r["inv_book_uuid"], r["req_book_uuid"], *(ns["book_uuid"] for ns in namespaces),
+                      *(b["book_uuid"] for b in own.values())):
+        stack.register_encryption_key(book_uuid, inventory=inv, signer=signer, committed_at=committed_at)
+        pending.append({"authority": "custodian", "book_uuid": book_uuid, "credential_name": f"enckey-{book_uuid}"})
+    return {"custodian": r, "custodian_inventory": inv, "chain_books": own,
+            "namespaces": [{k: ns[k] for k in ("path", "channel_id", "book_uuid")} for ns in namespaces],
+            "placement": {"custodian": r.get("placement")},
+            "pending_key_backups": pending, "keyring_locations": list(stack.keyring_paths)}
+
+
+def seat_runtime(client: Any, runtime: str, *, channels: tuple, signer: Any, fund_amount: int = 0) -> dict:
+    """Make the low-privilege address the session, request processor and watcher sign with usable, and seat it as an
+    ACTANT on `channels` (the two authority books), exactly as a tenant's is: never in the custodian set, so it can
+    make no channel, and never a signer of sudo. Idempotent: each step is skipped when it holds. The scribe set comes
+    before a seat (the pallet's known-nodes gate); the fund pays the fees of its own writes."""
+    if runtime == getattr(signer, "ss58_address", signer):
+        raise ValueError("seat_runtime: the runtime key must not be the custodian's own")
+    did: dict = {"scribe": False, "funded": False, "seated": []}
+    if not client.is_node_in_scribe_set(runtime):
+        client.force_add_scribe(runtime, signer=signer)
+        did["scribe"] = True
+    if fund_amount and client.free_balance(runtime) < fund_amount:
+        client.transfer(runtime, fund_amount, signer=signer)
+        did["funded"] = True
+    for cid in channels:
+        if runtime not in client.channel_actants(cid):
+            client.add_actant(cid, runtime, signer=signer)
+            did["seated"].append(cid)
+    return did
+
+
 def found_deployment(stack: Any, *, sudo: str, custodian: str, sudo_signer: Any, custodian_signer: Any,
                      committed_at: str, sudo_fund: int = 0, custodian_fund: int = 0) -> dict:
     """Found a two-level deployment on `stack`'s chain. Provisions both authorities (2× `provision_principal`),
@@ -143,11 +238,6 @@ def found_deployment(stack: Any, *, sudo: str, custodian: str, sudo_signer: Any,
     listener seat on every book it creates, so a pre-set triage agent would silently get READ on the SUDO and
     CUSTODIAN governance books (keys registry + governance requests — not operator content). The triage agent
     is minted AFTER founding (operator skill Workflow 1 step 6) and only ever reads content/conversation books."""
-    if getattr(stack, "triage_agent", None) is not None:
-        raise ValueError(
-            "found_deployment: stack.triage_agent must be None during founding — it would grant the analysis "
-            "agent READ on the sudo/custodian governance books. Mint + set the triage agent AFTER "
-            "founding (it reads content/conversation books, never the authority books).")
     # KEY-PERSISTENCE GUARD (P1, docs/session-identity-and-agent-ecosystem.md G3): founding mints four (six with
     # namespaces) per-book keys, and a stack without `keyring_paths` holds them IN MEMORY ONLY — the exact shape of the
     # mummai founding incident (keys hand-saved to a generic Desktop file, location recorded nowhere). Refuse
@@ -155,13 +245,7 @@ def found_deployment(stack: Any, *, sudo: str, custodian: str, sudo_signer: Any,
     # `vault_id=(who, deployment)` — build_stack appends the vault path) so every mint auto-persists.
     # Path NAMES are validated by build_stack itself (require_locatable_name, fail-fast) — a stack that
     # reaches this guard cannot be carrying a generic-named path that would die mid-founding.
-    if not getattr(stack, "keyring_paths", None):
-        raise ValueError(
-            "found_deployment: stack.keyring_paths is empty — the keys this founding mints would live "
-            "in memory only and be lost on exit. Build the stack with build_stack(..., keyring_paths="
-            "[<workspace keyring>, <off-system backup>], vault_id=(<who>, <deployment>)) so mint_book_key "
-            "auto-persists each mint, then record the returned keyring_locations in the founding record "
-            "(founding.json).")
+    _check_founding_stack(stack, "found_deployment")
     from physical.system_namespaces import ROOT, SYSTEM_NAMESPACE
 
     # sudo's books sit at the ROOT by design: sudo is above every namespace the custodian holds

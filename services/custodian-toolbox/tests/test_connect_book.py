@@ -273,19 +273,24 @@ def test_a_status_that_is_NEITHER_terminal_nor_fulfillable_is_refused(monkeypatc
 
 
 def test_the_LIVE_leaf_governs_the_act_not_the_posted_copy(monkeypatch):
-    """Not just the status: the target, the grantee and the access level are all read from the live leaf.
-    A copy that has drifted — or been edited anywhere along the console → Datastore → Cloud Task path —
-    cannot redirect the grant."""
+    """Not just the status: the target, the grantee and the access level are all the live leaf's. A copy that has
+    drifted — or been edited anywhere along the console → Datastore → Cloud Task path — cannot redirect the
+    grant: it is not the ask in the book, so nobody is seated (until 2026-12-27 the leaf's own ask was carried out)."""
     posted = _request()
     posted["target"] = "some-other-book"
     posted["params"] = {**posted["params"], "grantee": "5Attacker", "access": "read_write"}
-    out, chain, _book = _run(monkeypatch, request=posted, live=_request())
+    out, chain, book = _run(monkeypatch, request=posted, live=_request())
+    assert out["status"] == "routed" and "(target, params differ" in out["reason"]
+    assert not chain.called("add_listener") and not chain.called("add_actant") and book.statuses == []
 
-    assert out["status"] == "done"
-    assert out["channel_id"] == CHAN_B                       # the LIVE target's channel
-    seated = [c for c in chain.calls if c[0] in ("add_listener", "add_actant")]
-    assert [c[2] for c in seated] == [GRANTEE], "the posted grantee must not be seated"
-    assert not chain.called("add_actant"), "the posted access level must not widen the grant"
+
+def test_a_connect_withdrawn_and_filed_again_for_more_access_is_not_carried_out(monkeypatch):
+    """The same target, other params: read was approved, the leaf now asks for write."""
+    live = _request()
+    live["params"] = {**live["params"], "access": "read_write"}
+    out, chain, book = _run(monkeypatch, request=_request(), live=live)
+    assert out["status"] == "routed" and "(params differ" in out["reason"]
+    assert not chain.called("add_listener") and not chain.called("add_actant") and book.statuses == []
 
 
 def test_a_leaf_that_is_not_there_is_refused(monkeypatch):

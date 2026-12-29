@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import pytest
 
+from custodian_toolbox.own_request_book import _raw
+from custodian_toolbox.own_request_book import refuse_rotated as REAL_REFUSE_ROTATED
+from custodian_toolbox.own_request_book import usual_spelling as REAL_USUAL_SPELLING
 from physical.request_books import own_request_books as REAL_OWN_REQUEST_BOOKS
 
 
@@ -28,3 +31,22 @@ def _stand_in_archives_have_no_own_request_books(monkeypatch):
     from physical import request_books
     monkeypatch.setattr(request_books, "own_request_books", lambda stack, *a, **k: (
         REAL_OWN_REQUEST_BOOKS(stack, *a, **k) if stack is None or type(stack).__module__.startswith("bootstrap.") else []))
+
+
+@pytest.fixture(autouse=True)
+def _stand_in_archives_have_no_replaced_addresses(monkeypatch):
+    """The same for the check every join makes that its address was not rotated away: a stand-in has no seats to read, a real
+    Stack is always read, and the tests of the refusal use one."""
+    from custodian_toolbox import own_request_book
+    monkeypatch.setattr(own_request_book, "refuse_rotated", lambda stack, *a, **k: (
+        REAL_REFUSE_ROTATED(stack, *a, **k)
+        if stack is None or type(_raw(stack)).__module__.startswith("bootstrap.") else None))
+
+
+@pytest.fixture(autouse=True)
+def _made_up_names_stand_for_addresses(monkeypatch):
+    """"5Joiner" and the like join in these tests. No spelling of a real key is that short (32 bytes take 43 characters and
+    more), so every one of those meets the real rule."""
+    from custodian_toolbox import own_request_book
+    monkeypatch.setattr(own_request_book, "usual_spelling", lambda a: (
+        REAL_USUAL_SPELLING(a) or (isinstance(a, str) and a.isalnum() and len(a) < 40)))

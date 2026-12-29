@@ -262,15 +262,15 @@ def write_keystore(root: Path, *, phrase: str, node: int, validators: list[str])
       - for words that are not this chain's (their sudo is not its sudo);
       - when the keystore already holds any other key (it would be another node's).
     Running it again with the same words and node is a no-op."""
-    from .keys import derive, validator_seeds
+    from .keys import authority_of, derive, validator_seeds
     rec = _require_joined(root)
     if not isinstance(node, int) or isinstance(node, bool) or node < 2:
         raise ChainError("a node that joins a chain is validator node 2 or higher; node 1's keys are the "
                          "chain's first validator's")
-    keys = derive(phrase, node=node)
-    seeds = validator_seeds(phrase, node=node)
     pub = Paths(Path(root)).public
     public = json.loads(pub.read_text())
+    keys = derive(phrase, node=node, authority=authority_of(public))
+    seeds = validator_seeds(phrase, node=node)
     if public.get("sudo") != keys.sudo_address:
         raise ChainError("these words are not this chain's: their sudo is not the chain's sudo")
     if keys.validator_address in set(validators) and rec.get("validator_node") != node:

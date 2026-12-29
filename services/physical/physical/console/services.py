@@ -26,6 +26,7 @@ job, one per deployment; the page shows the job and re-reads the status.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -34,8 +35,9 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
-from typing import Callable, Optional
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional
 
 #: arann's own name rule (services/arann/arann/manifest.py `_NAME` / valid_deployment)
 DEPLOYMENT = re.compile(r"^[a-z][a-z0-9-]{0,40}$")
@@ -122,10 +124,12 @@ class Job:
     verb: str                    # "up" | "down"
     argv: list[str]
     started: float
-    state: str = "running"       # running | done | partial | failed
+    state: str = "running"       # running | done | partial | turn | failed
     exit: Optional[int] = None
     output: str = ""
     ended: Optional[float] = None
+    subject: str = ""            # the service it is about, or "all" (the checklist's jobs)
+    log: str = ""                # a file its output goes to while it runs ("" = kept in memory, shown at the end)
     timeout: float = 0.0         # seconds; 0 = JOB_TIMEOUT; NO_TIMEOUT = never killed
 
 
@@ -133,6 +137,107 @@ class Job:
 #: step it runs has its own time limit, and arann's upgrade lock refuses a second one while it runs
 NO_TIMEOUT = -1.0
 UPGRADE_TIMEOUT = NO_TIMEOUT
+
+
+#: someone looking holds the lock for a moment: a start asks again for this long before it says "busy"
+LOCK_TRIES, LOCK_WAIT = 10, 0.05
+
+
+def _take_lock(path: str) -> int:
+    """An open file holding an exclusive lock on `path`, or ServicesError when someone holds it. The command it is
+    passed to inherits it, so it stays held until that ends, even when this server is gone."""
+    import fcntl
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    for left in range(LOCK_TRIES, 0, -1):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if left > 1:
+                time.sleep(LOCK_WAIT)
+    os.close(fd)
+    raise ServicesError("that deployment is already being worked on; wait for it to finish")
+
+
+def _is_locked(path: str) -> bool:
+    """Is a job holding it? Looked at with a shared lock, so any number of pages can look at once."""
+    import fcntl
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def log_tail(path: str, keep: int = 0) -> str:
+    """The end of a job's log, or "" when there is none."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - (keep or KEEP)))
+            return f.read(keep or KEEP).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+# ── a job's output, for a signed-in session ────────────────────────────────────────────────────────────
+
+_KEYSCAN = Path(__file__).resolve().parents[3] / "arann" / "arann" / "keyscan.py"
+SCAN = 64 * 1024                 # checked back this far, so recovery words cut in half by the shown tail are still seen
+_KEY_LINE = re.compile(r"""(?i)(?<!set-)(?<!update-)(?:secret|seed|mnemonic|password|passwd|passphrase|token|
+                           credential)s?["']?\s*[:=]\s*["']?[^\s"']{6,}
+                           # any key, but not where a secret is only named, as `SESSION_KEY=session-key:3` does
+                           |keys?["']?\s*[:=]\s*["']?(?![\w-]+:(?:\d+|latest)\b)[^\s"']{6,}
+                           |(?:password|passphrase)\b[^:=\n]{1,40}[:=]\s*\S{6,}
+                           |(?:recovery|seed|secret)[ _-]+(?:words?|phrase)\b[^:=\n]{0,20}[:=]\s*\S
+                           |--(?:password|token|secret|seed|key)\s+\S+|\bBearer\s+\S{12,}|\bya29\.\S+
+                           |\bAIza[\w-]{20,}""", re.X)
+_PRIVATE = re.compile(r"BEGIN [A-Z ]*PRIVATE KEY")
+
+
+def _keyscan() -> Any:
+    """arann's own key check (services/arann/arann/keyscan.py), loaded as a file: the arann package needs more."""
+    name = "_mnem_console_keyscan"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, _KEYSCAN)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {_KEYSCAN}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            del sys.modules[name]
+            raise
+    return sys.modules[name]
+
+
+def shown_log(path: str) -> str:
+    """The end of a job's log without anything that looks like a key."""
+    return without_keys(log_tail(path, SCAN), where=f" It is in {path}")[-KEEP:]
+
+
+def without_keys(text: str, *, where: str = "") -> str:
+    """What a command printed, without anything that looks like a key. No command should print one: this is for the day
+    one does. When it cannot be checked, it is not shown."""
+    if not text:
+        return ""
+    try:
+        found = bool(_PRIVATE.search(text)) or _keyscan().has_phrase(text)
+    except Exception:  # noqa: BLE001 — a check that cannot run has not passed
+        return f"This could not be checked for keys, so it is not shown here.{where}"
+    if found:
+        return f"This looks like it holds a key, so it is not shown here.{where}"
+    lines = ["(a line that looks like it holds a key is not shown)" if _KEY_LINE.search(x) else x
+             for x in text.split("\n")]
+    return "\n".join(lines)
+
 
 
 def _s(v, n: int = 200) -> str:
@@ -158,6 +263,14 @@ def _clean_feed(raw: object) -> Optional[dict]:
             "records": _s(raw.get("records"), 200), "services": rows,
             "behind": [b for b in (raw.get("behind") if isinstance(raw.get("behind"), list) else [])
                        if isinstance(b, str) and SERVICE.match(b)]}
+
+
+def _clean_chain_upgrade(raw: object) -> Optional[dict]:
+    """The release's newer Metarium, reported as its own item: both commits, or nothing."""
+    if not isinstance(raw, dict) or not all(re.fullmatch(r"[0-9a-f]{40}", _s(raw.get(k), 40)) for k in ("from", "to")):
+        return None
+    return {"title": "chain upgrade available", "from": raw["from"], "to": raw["to"], "release": _s(raw.get("release"), 20),
+            "known_older": raw.get("known_older") is True, "note": _s(raw.get("note"), 300)}
 
 
 def clean_update_check(raw: object) -> Optional[dict]:
@@ -190,6 +303,7 @@ def clean_update_check(raw: object) -> Optional[dict]:
         "notes": strs(raw.get("notes"), 300),
         "auto": "nightly" if raw.get("auto") == "nightly" else "off",
         "feed": _clean_feed(raw.get("feed")),
+        "chain_upgrade": _clean_chain_upgrade(raw.get("chain_upgrade")),
         "last_auto": None if la is None else {"outcome": _s(la.get("outcome"), 20), "to": _s(la.get("to"), 20),
                                               "at": _s(la.get("at"), 40), "error": _s(la.get("error"), 300)},
     }
@@ -581,12 +695,17 @@ class Arann:
         except (OSError, ValueError):
             return None
         if uc is not None:                 # the auto mode as it is NOW, not as the last check saw it
-            try:
-                with open(os.path.join(d, "auto-update.json"), encoding="utf-8") as f:
-                    uc["auto"] = "nightly" if json.loads(f.read(4096)).get("mode") == "nightly" else "off"
-            except (OSError, ValueError, AttributeError):
-                uc["auto"] = "off"
+            uc["auto"] = self.auto_mode(deployment)
         return uc
+
+    def auto_mode(self, deployment: str) -> str:
+        """Do updates install by themselves ("nightly" or "off")? A file read."""
+        self.check(deployment)
+        try:
+            with open(os.path.join(self.home, deployment, "arann", "upgrade", "auto-update.json"), encoding="utf-8") as f:
+                return "nightly" if json.loads(f.read(4096)).get("mode") == "nightly" else "off"
+        except (OSError, ValueError, AttributeError):
+            return "off"
 
     def upgrade_argv(self, deployment: str, action: str, *, expect_plan: Optional[str] = None) -> list[str]:
         """`arann upgrade <dep> --check | --apply --yes --expect-plan <id> | --rollback --yes`. The sheet shows it
@@ -682,8 +801,16 @@ class Arann:
         if not isinstance(sheet, dict) or not isinstance(fp, str) or not self._FP.fullmatch(fp):
             raise ServicesError(f"arann {verb} --plan printed a record without its sheet or fingerprint")
         strs = lambda v: [str(x)[:600] for x in v][:40] if isinstance(v, list) else []  # noqa: E731
-        return {"lines": strs(sheet.get("lines")), "todo": strs(sheet.get("todo")), "fingerprint": fp,
-                "project": str(raw.get("project") or "")[:40]}
+        usd = lambda v: float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 1e6 else None  # noqa: E731
+        todo = strs(sheet.get("todo"))
+        n = raw.get("validators")
+        return {"lines": strs(sheet.get("lines")), "todo": todo, "fingerprint": fp,
+                "project": str(raw.get("project") or "")[:40], "saves_usd": usd(raw.get("saves_usd")),
+                "keeps_usd": usd(raw.get("keeps_usd")),
+                "validators": n if isinstance(n, int) and not isinstance(n, bool) and 0 < n < 10_000 else None,
+                "kinds": sorted({p["kind"] for p in raw.get("parts") or [] if isinstance(p, dict)
+                                 and isinstance(p.get("kind"), str) and str(p.get("name")) in todo})
+                if isinstance(raw.get("parts"), list) else []}
 
     def gcp_argv(self, deployment: str, verb: str, fingerprint: str) -> list[str]:
         self.check(deployment)
@@ -702,38 +829,76 @@ class Arann:
             return self._jobs.get(deployment)
 
     def start_job(self, deployment: str, verb: str, argv: list[str],
-                  on_end: Callable[[Job, str], None] = lambda j, outcome: None, *, timeout: float = 0.0) -> Job:
-        """Run `argv` in a thread. Refused while this deployment already has a job running."""
+                  on_end: Callable[[Job, str], None] = lambda j, outcome: None, *, timeout: float = 0.0,
+                  subject: str = "", log: str = "") -> Job:
+        """Run `argv` in a thread. Refused while this deployment already has a job running.
+
+        With `log`, the output goes to that file instead of a pipe, so the work carries on when this server stops,
+        and the job holds a lock beside it that a restarted server sees (`busy`)."""
+        lock = _take_lock(log + ".lock") if log else None
         with self._lock:
             j = self._jobs.get(deployment)
             if j and j.state == "running":
+                if lock is not None:
+                    os.close(lock)
                 raise ServicesError(f"{deployment} is already busy ({j.verb}); wait for it to finish")
-            j = Job(deployment, verb, list(argv), self.clock(), timeout=timeout)
+            j = Job(deployment, verb, list(argv), self.clock(), timeout=timeout, subject=subject,
+                    log=log)
             self._jobs[deployment] = j
         try:
-            threading.Thread(target=self._work, args=(j, on_end), daemon=True,
+            threading.Thread(target=self._work, args=(j, on_end, lock), daemon=True,
                              name=f"arann-{verb}-{deployment}").start()
         except RuntimeError as e:                 # no thread: the job never ran, so it must not stay "running"
             with self._lock:
                 j.state, j.output, j.ended = "failed", f"could not start a thread ({e})", self.clock()
+            if lock is not None:
+                os.close(lock)
             raise ServicesError(f"{deployment}: the job could not start ({e})") from None
         return j
 
-    def _work(self, j: Job, on_end: Callable[[Job, str], None]) -> None:
+    def busy(self, deployment: str, log: str = "") -> bool:
+        """Is something running for it: a job of this server, or one an earlier server started (its lock is held)?"""
+        j = self.job(deployment)
+        if j and j.state == "running":
+            return True
+        return bool(log) and _is_locked(log + ".lock")
+
+    def working(self) -> bool:
+        """Does this server have a job running, for any deployment?"""
+        with self._lock:
+            return any(j.state == "running" for j in self._jobs.values())
+
+    def _run_logged(self, j: Job, limit: Optional[float], lock: Optional[int]) -> tuple[str, Optional[int]]:
+        fd = os.open(j.log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("$ arann " + " ".join(j.argv[1:]) + "\n")
+            f.flush()
+            # its own session and its own hold on the lock: it carries on, and stays known, when this server stops
+            code = self.run(j.argv, env=self.env, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
+                            timeout=limit, start_new_session=True,
+                            pass_fds=() if lock is None else (lock,)).returncode
+        return log_tail(j.log), code
+
+    def _work(self, j: Job, on_end: Callable[[Job, str], None], lock: Optional[int] = None) -> None:
         try:
             # its own session: Ctrl-C on the console must not reach an `arann up` halfway through starting
             limit = None if j.timeout < 0 else (j.timeout or JOB_TIMEOUT)
-            r = self.run(j.argv, env=self.env, capture_output=True, text=True, timeout=limit,
-                         start_new_session=True)
-            out, code = (r.stdout or "") + (r.stderr or ""), r.returncode
+            if j.log:
+                out, code = self._run_logged(j, limit, lock)
+            else:
+                r = self.run(j.argv, env=self.env, capture_output=True, text=True, timeout=limit,
+                             start_new_session=True)
+                out, code = (r.stdout or "") + (r.stderr or ""), r.returncode
         except subprocess.TimeoutExpired:
             out, code = f"arann {j.verb} did not finish within {int((j.timeout or JOB_TIMEOUT) // 60)} minutes", None
         except Exception as e:  # noqa: BLE001 — a job that cannot run is a failed job, never a dead thread
             out, code = f"arann could not be run ({type(e).__name__})", None
-        j.output, j.exit, j.ended = out[-KEEP:], code, self.clock()
+        # a logged job's output stays in its file: the pages that print `output` need no session (shown_log does)
+        j.output, j.exit, j.ended = "" if j.log else out[-KEEP:], code, self.clock()
         # `arann up` exits 0 when only some services came up ("<dep> is partly up (…); waiting: …", printed by
         # arann/cli.py cmd_up, which carries a comment pointing back here): not "done"
-        outcome = "failed" if code != 0 else ("partial" if "partly up" in out else "done")
+        # exit 3 of a checklist job is not a failure: it stopped where the person has something to do
+        outcome = "turn" if j.subject and code == 3 else "failed" if code != 0 else ("partial" if "partly up" in out else "done")
         # the act log's closing line FIRST, then the state the page shows: a page that says "done" never
         # sits beside a log that does not yet
         try:
@@ -741,6 +906,8 @@ class Arann:
         except Exception as e:  # noqa: BLE001 — a log that cannot be written must not leave the job "running"
             j.output = (j.output + f"\n(the act log could not be written: {type(e).__name__})")[-KEEP:]
             print(f"console: act log not written for {j.deployment} {j.verb}: {type(e).__name__}", file=sys.stderr)
+        if lock is not None:
+            os.close(lock)
         with self._lock:
             j.state = outcome
             self._status.pop(j.deployment, None)          # the next page reads fresh status

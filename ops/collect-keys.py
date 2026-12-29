@@ -117,8 +117,8 @@ def _misdirect_hint(out: dict) -> None:
           f"retry with --index {endpoint}", file=sys.stderr)
 
 
-def _get_json(url: str) -> tuple[int, dict]:
-    req = urllib.request.Request(url, method="GET")
+def _get_json(url: str, headers: "dict | None" = None) -> tuple[int, dict]:
+    req = urllib.request.Request(url, headers=headers or {}, method="GET")
     try:
         with urllib.request.urlopen(req) as r:  # noqa: S310 — operator-provided index URL
             return r.status, json.loads(r.read())
@@ -137,18 +137,22 @@ def _default_media(index_url: str) -> str:
     return index_url.replace("//index.", "//media.", 1) if "//index." in index_url else index_url
 
 
-def _list_folder(index_url: str, book_uuid: str, folder: str) -> list:
-    """Every direct child of `folder` in `book_uuid`, via the index's PUBLIC folder listing
-    (`GET /books/{book}/list`), following `next_cursor` so a paginated folder returns in full. Path→kuri
-    resolution is already an unauthenticated read surface, so this leaks nothing new. Returns [] on error."""
+def _list_folder(index_url: str, book_uuid: str, folder: str, sign=None) -> list:
+    """Every direct child of `folder` in `book_uuid` (`GET /books/{book}/list`), following `next_cursor` so a
+    paginated folder returns in full. `sign()` gives the headers of one signed listing: an index may ask for
+    them. Returns [] on error, and says when the index refused, which is not the same as nothing delivered."""
     out_all: list = []
     cursor = None
     while True:
         q = {"folder": folder}
         if cursor:
             q["cursor"] = cursor
-        status, out = _get_json(f"{index_url.rstrip('/')}/books/{book_uuid}/list?{urllib.parse.urlencode(q)}")
+        status, out = _get_json(f"{index_url.rstrip('/')}/books/{book_uuid}/list?{urllib.parse.urlencode(q)}",
+                                sign() if sign is not None else None)
         if status != 200:
+            if status in (401, 403):
+                print(f"the index refused the listing of {folder} ({status}): is this seat a reader of "
+                      f"{book_uuid}?", file=sys.stderr)
             return out_all
         out_all.extend(out.get("entries", []))
         cursor = out.get("next_cursor")
@@ -156,7 +160,7 @@ def _list_folder(index_url: str, book_uuid: str, folder: str) -> list:
             return out_all
 
 
-def _find_grants_leaves(index_url: str, book_uuid: str, granted_book: str) -> "list[tuple[str, str]]":
+def _find_grants_leaves(index_url: str, book_uuid: str, granted_book: str, sign=None) -> "list[tuple[str, str]]":
     """EVERY grants leaf for `granted_book` in the principal book `book_uuid`, as `[(path, kuri), …]` in
     `content.keygrants.select_grants_paths` MERGE ORDER. The leaf is role-labelled + project-grouped (B10):
     `/keyring/<role>/<aa>/<bb>/<project_uuid>/<granted_book>.yobj` — the guest does NOT know the role or
@@ -174,7 +178,7 @@ def _find_grants_leaves(index_url: str, book_uuid: str, granted_book: str) -> "l
     frontier = ["/keyring"]
     while frontier:
         folder = frontier.pop()
-        for entry in _list_folder(index_url, book_uuid, folder):
+        for entry in _list_folder(index_url, book_uuid, folder, sign):
             path = entry.get("path")
             if not path:
                 continue
@@ -305,8 +309,10 @@ def main(argv=None) -> int:
               "chain key (the unsigned `/authorize` path is host-boundary-only). Provide the mnemonic.",
               file=sys.stderr)
         return 2
+    from content import reqauth
     from substrateinterface import Keypair
-    my_addr = Keypair.create_from_mnemonic(mnemonic, ss58_format=42).ss58_address
+    my_kp = Keypair.create_from_mnemonic(mnemonic, ss58_format=42)
+    my_addr = my_kp.ss58_address
 
     # 1 · resolve MY principal book (where the grants leaf was filed)
     principal_book = args.principal_book
@@ -325,10 +331,12 @@ def main(argv=None) -> int:
             return 1
         principal_book = _book_uuid(mb.genesis_hash(), pc)
 
-    # 2 · resolve EVERY grants leaf's path + kuri (public listing — the signed endpoint is kuri-based). The
+    # 2 · resolve EVERY grants leaf's path + kuri (signed listings — the read endpoint is kuri-based). The
     #     leaf is role-labelled + project-grouped (B10) and both layouts are live write targets, so we walk
     #     the /keyring subtree and take them all, in merge order — never one.
-    leaves = _find_grants_leaves(args.index, principal_book, args.book)
+    delegate = reqauth.signer_delegate(my_kp)
+    leaves = _find_grants_leaves(args.index, principal_book, args.book, lambda: reqauth.list_request_headers(
+        my_addr, delegate, principal_book, route="list", now=int(time.time()), nonce=os.urandom(8).hex()))
     if not leaves:
         print(f"no grants leaf for {args.book} under /keyring in {principal_book} — has the custodian "
               f"delivered your key yet?", file=sys.stderr)

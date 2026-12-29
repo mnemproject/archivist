@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import time
 from typing import Any, Callable, Dict, List, Optional, Protocol
 
 from fastapi import FastAPI, HTTPException, Request
@@ -32,10 +34,12 @@ from pydantic import BaseModel
 from content.store import ContentError
 
 from .app import DelegationModel, TokenModel
+from .repository import ADOPT_WAITING, projection_status
 
 logger = logging.getLogger(__name__)
 
 EVENT_ROUTE = "/projection-event"
+PROJECTION_STATUS_ROUTE = "/projection/status"   # are the reported changes filed? (always 200; `ok` is the answer)
 ADOPT_ROUTE = "/_tasks/adopt"
 REPROJECT_ROUTE = "/_tasks/reproject"
 ACL_ROUTE = "/acl/projection"
@@ -130,16 +134,23 @@ class CloudTasksEnqueuer:
     App-Engine app (same project), which sets the `X-AppEngine-QueueName`/`-TaskName` headers — and App
     Engine STRIPS those headers from any EXTERNAL request, so checking `X-AppEngine-QueueName` (see
     `_require_task`) is a spoof-proof gate with no OIDC/invoker-SA needed. The index app + the queue must
-    live in the same App-Engine project (the tenant's `<tenant-project>`)."""
+    live in the same App-Engine project (the tenant's `<tenant-project>`).
+
+    The task names the App Engine SERVICE that queues it (`GAE_SERVICE`, which App Engine sets). Without it the task goes to
+    the project's `default` service: the index itself on a hosted tenant, but a placeholder that answers 200 to anything on a
+    self-hosted one, where every report was then taken and none was read."""
 
     def __init__(self, *, project: str, location: str, queue: str, client: Any = None) -> None:
         from google.cloud import tasks_v2  # lazy: keep the dep optional
         self._tasks = tasks_v2
         self._client = client or tasks_v2.CloudTasksClient()
         self._parent = self._client.queue_path(project, location, queue)
+        service = (os.environ.get("GAE_SERVICE") or "").strip()
+        self._routing = {"app_engine_routing": {"service": service}} if service else {}
 
     def enqueue(self, route: str, payload: dict) -> None:
         task = {"app_engine_http_request": {
+            **self._routing,
             "http_method": self._tasks.HttpMethod.POST,
             "relative_uri": route,
             "headers": {"Content-Type": "application/json"},
@@ -210,6 +221,19 @@ def add_cascade_routes(
             except Exception:  # noqa: BLE001 — an alarm sink failure must not mask the work
                 pass
 
+    def _filed(book_uuid: str, root: str) -> None:
+        """The change to `root` is dealt with, and so is every one reported before it: a later root holds what they brought. One
+        reported after it still waits. Each row is cleared by its own kind, so overlapping tasks undo nothing of each other."""
+        rows = [r for r in repository.integrity_alarms(book_uuid) if r["kind"].startswith(ADOPT_WAITING)]
+        mine = next((r for r in rows if r["root_kuri"] == root), None)
+        for r in rows:
+            if mine and r["last_retry"] <= mine["last_retry"]:
+                repository.clear_integrity_alarms(book_uuid, r["kind"])
+
+    @app.get(PROJECTION_STATUS_ROUTE)
+    def projection_status_route() -> dict:
+        return projection_status(repository, time.time())
+
     @app.post(EVENT_ROUTE)
     def projection_event(req: ProjectionEventRequest) -> dict:
         token = RequestToken(**req.token.model_dump())
@@ -224,6 +248,9 @@ def add_cascade_routes(
             task = {"book_uuid": change.book_uuid, "to_root": change.to_root}
             if change.commit_kuri:
                 task["commit_kuri"] = change.commit_kuri
+            repository.raise_integrity_alarm(book_uuid=change.book_uuid, channel_id=change.channel_id,
+                                             root_kuri=change.to_root, missing_kuri="",
+                                             kind=ADOPT_WAITING + change.to_root, at=time.time())
             enqueuer.enqueue(ADOPT_ROUTE, task)
             enqueued += 1
         return {"status": "accepted", "enqueued": enqueued}
@@ -338,6 +365,7 @@ def add_cascade_routes(
         store = store_factory(req.book_uuid)
         base = repository.root_kuri(req.book_uuid)
         if base == req.to_root:
+            _filed(req.book_uuid, req.to_root)
             return {"status": "current", "book_uuid": req.book_uuid}
         try:
             # One step per landed commit between the base and `to_root` when the event named the commit
@@ -372,6 +400,7 @@ def add_cascade_routes(
                 logger.warning("adopt %s→%s: root absent from store — unserved, acking task (no retry)",
                                req.book_uuid, req.to_root)
                 _emit_alarm(f"adopt {req.book_uuid}→{req.to_root}: root absent from store; unserved")
+                _filed(req.book_uuid, req.to_root)
                 return {"status": "unserved", "book_uuid": req.book_uuid}
             logger.warning("adopt %s→%s: target tree unreadable, left at %s",
                            req.book_uuid, req.to_root, base, exc_info=True)
@@ -389,6 +418,7 @@ def add_cascade_routes(
         # Assumes one writer per book per window (the resident
         # push-watcher is serial); Cloud Tasks' at-least-once + this idempotence make interleaving benign.
         repository.set_root(req.book_uuid, req.to_root)
+        _filed(req.book_uuid, req.to_root)
         return {"status": "adopted", "book_uuid": req.book_uuid, "changes": n}
 
     @app.post(REPROJECT_ROUTE)
@@ -410,6 +440,7 @@ def add_cascade_routes(
                                      removals=rows["removals"], **_facts_kwargs(rows, None, full=True))
             _write_feed(req.book_uuid, feed)
             repository.set_root(req.book_uuid, req.root_kuri)     # root LAST
+            _filed(req.book_uuid, req.root_kuri)
             return {"status": "reprojected", "book_uuid": req.book_uuid, "paths": len(rows["upserts"])}
         try:
             paths = full_projection(store, req.root_kuri)
@@ -421,6 +452,7 @@ def add_cascade_routes(
         repository.refresh_paths(req.book_uuid, root_kuri=None, upserts=paths, removals=[])  # root held
         _write_feed(req.book_uuid, feed)                      # the feed is re-derived too
         repository.set_root(req.book_uuid, req.root_kuri)     # root LAST
+        _filed(req.book_uuid, req.root_kuri)
         return {"status": "reprojected", "book_uuid": req.book_uuid, "paths": len(paths)}
 
     @app.post(ACL_ROUTE)

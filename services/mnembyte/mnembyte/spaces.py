@@ -114,7 +114,8 @@ class SpacesConfig:
     project_id: str
     id_secret: bytes = b""      # keys the space ids; its OWN secret, never rotated (rotating it orphans every space)
     # NS7 (Q-A9): the namespace every space's book is placed in (`/mnembyte`), named by the tenant's config
-    # (`MNEMBYTE_SPACES_NAMESPACE`). None files as before, with no namespace — refused once NS1b requires one.
+    # (`MNEMBYTE_SPACES_NAMESPACE`). None files with no namespace: no standing rule makes
+    # such a space (the custodian does, by hand), and NS1b will refuse it.
     namespace: Optional[str] = None
 
 
@@ -213,7 +214,7 @@ class Spaces:
     lease: Callable[[Any], Any]
     secret: bytes
     clock: Callable[[], float] = time.time
-    # NS7: the namespace path carried on every create_book (`params.namespace`); None → none is filed (today's ask).
+    # NS7: the namespace path carried on every create_book (`params.namespace`); None → none is filed, and the custodian approves by hand.
     # The standing rule that auto-approves these asks places a book only in the project's OWN namespace (D13,
     # `physical.policy.namespace_is_projects_own`): name any other and each space is routed to the custodian.
     namespace: Optional[str] = None

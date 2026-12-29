@@ -70,11 +70,43 @@ def test_a_ch1_without_a_root_is_not_nobody_has_one(stack):
 def test_a_list_that_cannot_be_read_is_raised_and_never_remembered(stack, monkeypatch):
     from physical.inventory import PrincipalBook
     with monkeypatch.context() as m:
-        m.setattr(PrincipalBook, "operator_request_books", lambda self: (_ for _ in ()).throw(ValueError("half")))
+        m.setattr(PrincipalBook, "request_books_of", lambda *a: (_ for _ in ()).throw(ValueError("half")))
         for _ in range(2):
             with pytest.raises(ValueError, match="half"):
                 rb.own_request_books(stack, CH1)
     assert rb.own_request_books(stack, CH1) == []
+
+
+def test_it_reads_the_seats_alone_and_gives_the_whole_ledgers_answer(stack, monkeypatch):
+    """ch1 is the whole ledger: only its root, `/members` and the seats are read, and the list is the full load's."""
+    stack.seat("5Alice", 10, request_book=OWN_A, request_channel=40)
+    full = make_book(stack.tmp / "c", mnembook=stack.chain, book_uuid=CH1_BOOK, channel_id=CH1)
+    full.load(stack.chain.root)
+    want = {k for p, k in full.leaf_map().items() if p.startswith("/members/")}
+    assert set(full.leaf_map().values()) - want                       # there is more in ch1 than seats
+    folders = {k for p, k in full._tree._folder_kuris.items() if p == "/" or p.startswith("/members")}
+    read, get = [], type(full._tree.store).get
+    monkeypatch.setattr(type(full._tree.store), "get", lambda self, kuri, *a, **k: read.append(kuri) or get(self, kuri, *a, **k))
+    got = rb.own_request_books(stack, CH1)
+    assert set(read) <= want | folders and len(want) >= 2
+    assert got == full.operator_request_books() and [b["channel"] for b in got] == [40]
+
+
+def test_a_seat_or_a_folder_that_cannot_be_read_raises(stack, monkeypatch):
+    stack.seat("5Alice", 10, request_book=OWN_A, request_channel=40)
+    full = make_book(stack.tmp / "c", mnembook=stack.chain, book_uuid=CH1_BOOK, channel_id=CH1)
+    full.load(stack.chain.root)
+    seat = next(k for p, k in full.leaf_map().items() if p.startswith("/members/active/"))
+    members = next(k for p, k in full._tree._folder_kuris.items() if p.strip("/") == "members")
+    store = type(full._tree.store)
+    for gone in (seat, members, stack.chain.root):
+        with monkeypatch.context() as m:
+            get = store.get
+            m.setattr(store, "get", lambda self, kuri, *a, **k: (_ for _ in ()).throw(OSError("gone")) if kuri == gone
+                      else get(self, kuri, *a, **k))
+            with pytest.raises(OSError, match="gone"):
+                rb.own_request_books(stack, CH1)
+    assert [b["channel"] for b in rb.own_request_books(stack, CH1)] == [40]
 
 
 def test_a_missing_or_different_pointer_never_reads_as_nobody_has_one(stack):

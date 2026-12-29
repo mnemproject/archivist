@@ -121,6 +121,12 @@ pub struct ViewerTracker {
     seen: Mutex<HashMap<(String, String), HashMap<String, Instant>>>,
 }
 
+/// Bounds on what the gauge keeps in memory: streams at once, and viewers of one stream.
+const MAX_SESSIONS: usize = 100;
+const MAX_CLIENTS: usize = 10_000;
+/// Names the watch page makes are far shorter; a longer one is somebody filling memory, and is not counted.
+const MAX_NAME: usize = 96;
+
 impl ViewerTracker {
     pub fn new() -> Self {
         Self::default()
@@ -128,11 +134,28 @@ impl ViewerTracker {
 
     /// Record a heartbeat from client `c` on (book, sid), prune stale clients, return the fresh count.
     pub fn heartbeat(&self, book: &str, sid: &str, c: &str, window: Duration) -> usize {
+        if book.len() > MAX_NAME || sid.len() > MAX_NAME || c.len() > MAX_NAME {
+            return self.count(book, sid, window);
+        }
         let now = Instant::now();
         let mut map = self.seen.lock().unwrap();
-        let inner = map.entry((book.to_string(), sid.to_string())).or_default();
-        inner.insert(c.to_string(), now);
+        let key = (book.to_string(), sid.to_string());
+        // Anyone may beat, with any names they like, so what is kept is bounded: a full map first drops every
+        // session nobody watches any more, and what still does not fit is not counted.
+        if !map.contains_key(&key) && map.len() >= MAX_SESSIONS {
+            map.retain(|_, clients| {
+                clients.retain(|_, t| now.duration_since(*t) <= window);
+                !clients.is_empty()
+            });
+            if map.len() >= MAX_SESSIONS {
+                return 0;
+            }
+        }
+        let inner = map.entry(key).or_default();
         inner.retain(|_, t| now.duration_since(*t) <= window);
+        if inner.len() < MAX_CLIENTS || inner.contains_key(c) {
+            inner.insert(c.to_string(), now);
+        }
         inner.len()
     }
 
@@ -154,6 +177,32 @@ impl ViewerTracker {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn the_gauge_keeps_a_bounded_number_of_sessions_and_forgets_the_quiet_ones() {
+        let t = ViewerTracker::new();
+        let hour = Duration::from_secs(3600);
+        for i in 0..MAX_SESSIONS {
+            assert_eq!(t.heartbeat("BK", &format!("s{i}"), "c", hour), 1);
+        }
+        assert_eq!(t.heartbeat("BK", "one-more", "c", hour), 0);
+        assert_eq!(t.heartbeat("BK", "s0", &"n".repeat(MAX_NAME + 1), hour), 1); // an overlong name is not kept
+        assert_eq!(t.heartbeat("BK", "s0", "d", hour), 2); // one already there still counts
+        assert_eq!(t.seen.lock().unwrap().len(), MAX_SESSIONS);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(t.heartbeat("BK", "one-more", "c", Duration::from_millis(1)), 1); // the quiet ones made room
+        assert_eq!(t.seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn one_session_counts_a_bounded_number_of_viewers() {
+        let t = ViewerTracker::new();
+        let hour = Duration::from_secs(3600);
+        for i in 0..MAX_CLIENTS + 5 {
+            t.heartbeat("BK", "s", &format!("c{i}"), hour);
+        }
+        assert_eq!(t.count("BK", "s", hour), MAX_CLIENTS);
+    }
 
     #[test]
     fn meta_by_extension() {

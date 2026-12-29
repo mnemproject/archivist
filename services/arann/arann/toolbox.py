@@ -711,6 +711,23 @@ class Admissions:
         return self._run_tool("repair_request_book", ctx,
                               {**{k: params[k] for k in named if k in params}, "deployment": self.dep})
 
+    def give_request_book(self, ctx: Any, params: dict) -> dict:
+        """A request book of their own for one operator who is seated already: the plan first, then `apply` with that
+        plan's digest. The archive's own books and the key delivery are named here, never by the caller."""
+        named = ("operator_address", "their_request_book", "not_request_books", "apply", "plan_digest")
+        return self._run_tool("give_request_book", ctx, {**{k: params[k] for k in named if k in params},
+                              "deployment": self.dep, "deliver": _key_deliverer(ctx, self).try_deliver})
+
+    def register_existing_book(self, ctx: Any, params: dict) -> dict:
+        """Say that nobody needs a channel. A book or namespace that stopped while it was made leaves one nobody can prove, and
+        its answer sends a person here by this name. Here it only ever RETIRES, and as `retire_leftover_channel` does: the
+        plan first, then `apply` with that plan's digest. The archive's own books are named here, never by the caller."""
+        if params.get("status", "retired") != "retired":
+            raise ValueError("a channel is registered as retired only here; nothing was changed")
+        named = ("channel_id", "note", "apply", "plan_digest")
+        return self._run_tool("retire_leftover_channel", ctx,
+                              {"channel_id": None, **{k: params[k] for k in named if k in params}, "deployment": self.dep})
+
     def _invite_applier(self, ctx: Any) -> Callable:
         if self._apply_invite is not None:
             return self._apply_invite
@@ -728,7 +745,9 @@ class Admissions:
                 "invite": self.invite, "invites": self.invites, "revoke": self.revoke,
                 "activate_namespace": self.activate_namespace,
                 "request_book_setting": self.request_book_setting, "set_request_books": self.set_request_books,
-                "check_request_books": self.check_request_books, "repair_request_book": self.repair_request_book}
+                "check_request_books": self.check_request_books, "repair_request_book": self.repair_request_book,
+                "give_request_book": self.give_request_book,
+                "register_existing_book": self.register_existing_book}
 
 
 # ---- the request inbox (L5) ----------------------------------------------------------------------------------
@@ -971,7 +990,7 @@ class Requests:
         role_of, project_of = keyring_label_resolvers(stack, custody)
         if self.index_url:
             from content.index_sync import IndexReadClient
-            reader = IndexReadClient(self.index_url)
+            reader = IndexReadClient.for_signer(self.index_url, _index_signer(signer))
             row = lambda path: reader.row(book.book_uuid, path)  # noqa: E731
         else:
             row = lambda path: stack.repository.leaf_row(book.book_uuid, path)  # noqa: E731
@@ -996,7 +1015,8 @@ class Requests:
             # a top_up approved here still sends only the shortfall, read from the chain now, and is reserved in
             # the custodian's payment ledger (the one the processor counts the lane's limits from)
             balance_of=lambda address: int(stack.mnembook.free_balance(address)),
-            top_up_ledger=_top_up_ledger())
+            top_up_ledger=_top_up_ledger(),
+            by_hand=True)                                # the custodian's click approves each one, not a standing rule
         return executor if self._own is None else executor.for_book(book, bind_requester=bind)
 
     # ---- the per-request record of an approval -----------------------------------------------------------
@@ -1976,6 +1996,19 @@ class Books:
                        + (" (it already existed: adopted)" if out.get("adopted") else ""))
         return out
 
+    def set_project_namespace(self, ctx: Any, params: dict) -> dict:
+        """Record a project in another namespace, or in none (`namespace_path` null). Its own details go along; no book moves. What a
+        namespace design asks for before it removes the folder a project is recorded in."""
+        pid = str(params.get("project_id") or "").strip()
+        if not pid or params.get("namespace_path", "") == "":      # a blank field never means "none"
+            raise ValueError("name the project (project_id) and where it goes (namespace_path, null for none)")
+        out = self._run("set_project_namespace", ctx, {
+            "project_id": pid, "namespace_path": params["namespace_path"], **self._ledger,
+            **({"details_from": params["details_from"]} if params.get("details_from") is not None else {})}) or {}
+        if out.get("status") != "done":
+            raise ValueError(str(out.get("reason") or out.get("status")))
+        return out
+
     def create_book(self, ctx: Any, params: dict) -> dict:
         """A book in one of the custodian's projects. `request_uuid` (made once per act by the console, and carried
         by its "Finish this book") makes a re-run ADOPT the book it made, not make a second one."""
@@ -2114,7 +2147,8 @@ class Books:
 
     def tools(self) -> dict:
         return {"grant_book": self.grant_book,
-                "projects": self.projects, "create_project": self.create_project, "create_book": self.create_book,
+                "projects": self.projects, "create_project": self.create_project,
+                "set_project_namespace": self.set_project_namespace, "create_book": self.create_book,
                 "create_namespace": self.create_namespace, "book_access": self.book_access, "access_check": self.access_check, "give_access": self.give_access,
                 "revoke_preview": self.revoke_preview, "revoke_address": self.revoke}
 
@@ -2216,6 +2250,16 @@ def _catch_up_after_key(ctx: Any) -> Callable[[str, str], Any]:
     return after
 
 
+def _index_signer(signer: Any) -> Any:
+    """`signer`, with the approval it may ask for named: a wallet's popup says what the signature is for."""
+    if getattr(signer, "what", None) != "":
+        return signer
+    import copy
+    named = copy.copy(signer)
+    named.what = "a 4-hour pass for this console to read and write on the index as you (now: reading requests)"
+    return named
+
+
 def _request_seams(ctx: Any, req: "Requests", book: Any) -> dict:  # pragma: no cover — live
     """The requester binding (as the processor's Executor proves it), and the deliverers a request's answer goes
     out through: the book key (connect_book), the answer (a closed request), the curated share (discover), each
@@ -2226,7 +2270,7 @@ def _request_seams(ctx: Any, req: "Requests", book: Any) -> dict:  # pragma: no 
     stack, verify = ctx.stack.raw, req._verify()
     if req.index_url:
         from content.index_sync import IndexReadClient
-        reader = IndexReadClient(req.index_url)
+        reader = IndexReadClient.for_signer(req.index_url, _index_signer(ctx.signer))
         row = lambda path: reader.row(book.book_uuid, path)  # noqa: E731
     else:
         row = lambda path: stack.repository.leaf_row(book.book_uuid, path)  # noqa: E731

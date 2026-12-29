@@ -23,7 +23,17 @@ ALICE = "5Alice"
 CUSTODIAN = "5Custodian"
 
 # create_book is fulfilled by the shared toolbox against an injected ledger — ALICE owns "loops".
-_LEDGER = [{"project_id": "loops", "status": "active", "owner": ALICE}]
+# "loops" lives in /loops: a standing rule makes a book only in a namespace.
+_LEDGER = [{"project_id": "loops", "status": "active", "owner": ALICE, "namespace_channel": 7}]
+_NS = [("/loops", 7)]
+
+
+@pytest.fixture
+def listed(monkeypatch):
+    """The people directory lists ALICE as an active person."""
+    from custodian_toolbox import placement
+    monkeypatch.setattr(placement, "read_requester_directory", lambda stack, requester, deployment, *, hand=frozenset():
+                        ("active", [{"ytype": "/ytypes/actant/", "address": ALICE}]))
 
 
 # ---- fakes ---------------------------------------------------------------------------------------
@@ -163,7 +173,7 @@ def _mk(requests, policies, *, ledger=_LEDGER):
     poster = FakePoster()
     # create_book runs through the shared toolbox against `ctx` (a fake raw Stack + inventory); the granter
     # still backs grant_read/grant_write. `ctx.stack.calls` records the create_book composition's acts.
-    ctx = toolbox_ctx(ledger)
+    ctx = toolbox_ctx(ledger, namespaces=_NS)
     executor = Executor(bind_requester=BOUND_TO_REQUESTER, submitter=submitter, granter=granter, state=state,
                         configurator_addr=CUSTODIAN, toolbox_ctx=ctx)
     router = IntelligenceRouter(state=state, http=poster,
@@ -174,12 +184,12 @@ def _mk(requests, policies, *, ledger=_LEDGER):
     return proc, request_book, state, granter, submitter, poster, ctx
 
 
-def test_full_cycle_grant_route_and_seal():
+def test_full_cycle_grant_route_and_seal(listed):
     reqs = [
         build_request("grant_balance", ALICE, ALICE, created_at="2026-07-01", amount=100,
                       uuid="req-balance"),
         build_request("create_book", "my-book", ALICE, created_at="2026-07-02",
-                      params={"project_id": "loops"}, uuid="req-createbook"),
+                      params={"project_id": "loops", "namespace": "/loops"}, uuid="req-createbook"),
         build_request("deploy_service", "kodi", ALICE, created_at="2026-07-03",
                       uuid="req-runservice"),
     ]
@@ -304,11 +314,12 @@ def test_create_book_routes_when_requester_not_a_project_member():
     # ledger so the tool's gate finds no project ALICE owns.
     from autoapprover.execute import Executor, ExecStatus
 
-    ctx = toolbox_ctx([])                     # requester belongs to no project
+    ctx = toolbox_ctx([], namespaces=_NS)                     # requester belongs to no project
     ex = Executor(bind_requester=BOUND_TO_REQUESTER, submitter=FakeChainSubmitter(), granter=FakeBookGranter(), state=InMemoryStateBook(),
                   configurator_addr=CUSTODIAN, toolbox_ctx=ctx)
     req = build_request("create_book", "my-book", ALICE, created_at="2026-07-02",
-                        params={"project_id": "someone-elses-project"}, uuid="req-cb-reject")
+                        params={"project_id": "someone-elses-project", "namespace": "/loops"},
+                        uuid="req-cb-reject")
     res = ex.execute(req, at=TODAY)
     assert res.status == ExecStatus.ROUTE
     assert "not a member" in res.reason
@@ -335,48 +346,38 @@ def test_create_book_routes_when_no_owning_project_slips_through():
 SEAT = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
 
 
-def test_A_POLICY_ALLOWED_CREATE_BOOK_SEATS_THE_NAMED_WRITER_AND_SAYS_WHERE_THE_BOOK_IS():
+def test_A_POLICY_ALLOWED_CREATE_BOOK_SEATS_THE_NAMED_WRITER_AND_SAYS_WHERE_THE_BOOK_IS(listed):
     reqs = [build_request("create_book", "space-1", ALICE, created_at="2026-07-02",
-                          params={"project_id": "loops", "writer": SEAT}, uuid="req-space")]
+                          params={"project_id": "loops", "namespace": "/loops", "writer": SEAT}, uuid="req-space")]
     policies = [build_policy("create_book", ALICE, effect="allow", created_at=TODAY, uuid="p-book")]
     proc, request_book, _state, _granter, _sub, _poster, ctx = _mk(reqs, policies)
     # the seat is registered on chain (whitelisted, with a principal book) before its book is asked for
-    seated = []
-
-    class Chain:                       # create_book also seats the custodian on the new book (#1607)
-        def principal_channel_of(self, a):
-            return 77 if a == SEAT else None
-
-        def channel_actants(self, ch):
-            return [a for c, a in seated if c == ch]
-
-        def add_actant(self, ch, address, *, signer):
-            seated.append((ch, address))
-    ctx.stack.mnembook = Chain()
+    ctx.stack.mnembook.principal_channel_of = lambda a: 77 if a == SEAT else None
     report = proc.run_cycle()
     assert report.auto_in_progress == 1, report
-    assert seated == [(11, CUSTODIAN)], seated              # the custodian that made the channel, on it
+    # create_book also seats the custodian on the new book (#1607)
+    assert ctx.stack.mnembook.channel_actants(11) == [CUSTODIAN]
     grants = [c for c in ctx.stack.calls if c[0] == "grant_on_book"]
     assert [g[2] for g in grants] == [SEAT]                     # the space's seat, not the requester
     leaf = request_book._by_uuid["req-space"]
     assert leaf["result"] == {"book_uuid": "bk-new", "channel_id": 11, "writer": SEAT}
 
 
-def test_EVERY_CREATE_BOOK_SAYS_WHERE_ITS_BOOK_IS():
+def test_EVERY_CREATE_BOOK_SAYS_WHERE_ITS_BOOK_IS(listed):
     reqs = [build_request("create_book", "my-book", ALICE, created_at="2026-07-02",
-                          params={"project_id": "loops"}, uuid="req-b")]
+                          params={"project_id": "loops", "namespace": "/loops"}, uuid="req-b")]
     policies = [build_policy("create_book", ALICE, effect="allow", created_at=TODAY, uuid="p-book")]
     proc, request_book, *_ = _mk(reqs, policies)
     proc.run_cycle()
     assert request_book._by_uuid["req-b"]["result"] == {"book_uuid": "bk-new", "channel_id": 11, "writer": ALICE}
 
 
-def test_A_WRITER_WITH_NO_PRINCIPAL_IS_ROUTED_AND_NO_BOOK_IS_MADE():
+def test_A_WRITER_WITH_NO_PRINCIPAL_IS_ROUTED_AND_NO_BOOK_IS_MADE(listed):
     reqs = [build_request("create_book", "space-2", ALICE, created_at="2026-07-02",
-                          params={"project_id": "loops", "writer": SEAT}, uuid="req-orphan")]
+                          params={"project_id": "loops", "namespace": "/loops", "writer": SEAT}, uuid="req-orphan")]
     policies = [build_policy("create_book", ALICE, effect="allow", created_at=TODAY, uuid="p-book")]
     proc, request_book, _state, _granter, _sub, _poster, ctx = _mk(reqs, policies)
-    ctx.stack.mnembook = type("Chain", (), {"principal_channel_of": lambda self, a: None})()
+    ctx.stack.mnembook.principal_channel_of = lambda a: None
     report = proc.run_cycle()
     assert report.routed == 1 and not any(c[0] == "create_book" for c in ctx.stack.calls)
     assert request_book._by_uuid["req-orphan"]["status"] == "pending"

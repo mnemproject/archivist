@@ -112,7 +112,8 @@ WantedBy=timers.target
 
 def arann_bin() -> str:
     """The arann console script beside this Python, as every arann unit runs it (controller.launcher_argv)."""
-    b = Path(sys.executable).with_name("arann")
+    from . import zipinstall
+    b = zipinstall.current_arann() or Path(sys.executable).with_name("arann")    # a download: whatever is current
     if not b.exists():
         raise KeepError(f"the arann command is not next to this Python ({b}); reinstall arann (ops/setup.sh)")
     return str(b)
@@ -173,9 +174,11 @@ class Keeper:
             return self._run(["systemctl", "--user", "is-enabled", "--quiet", f"{self.label}.timer"]).returncode == 0
         return False
 
-    def on(self, backend_name: Optional[str], interval: int = INTERVAL) -> None:
-        """Install and load the timer. Refused unless the deployment last ran resident."""
-        self._check_backend(backend_name)
+    def on(self, backend_name: Optional[str], interval: int = INTERVAL, *, resident: bool = True) -> None:
+        """Install and load the timer. Refused unless the deployment last ran resident; `resident` False for an archive on
+        Google Cloud, whose tick only looks for updates."""
+        if resident:
+            self._check_backend(backend_name)
         argv = self._argv()
         self.log.parent.mkdir(parents=True, exist_ok=True)
         if self.system == "Darwin":

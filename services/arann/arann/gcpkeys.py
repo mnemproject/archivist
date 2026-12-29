@@ -15,6 +15,9 @@ docs/actants-and-invites-design.md §9):
 THE CHECKS ARE SHARED, NOT COPIED. The payload shapes and every pre-send refusal below live in
 `custodian_toolbox/gcp_secret_checks.py`; this module and the toolbox's service-key mint both call them.
 
+ONE EXCEPTION, in its own module: an archive made with one key for the cloud (`custody.py`, `authority: single`) sends
+its custodian key, post-quantum words, runtime key and keyring, under checks of its own. For every other archive:
+
 The words, //sudo, the custodian's mnemonic and the book keyring never go. There is no code path here that
 reads them for upload: the words are taken only to derive the seeds, and are not kept.
 
@@ -89,7 +92,7 @@ def keystore_payload(phrase: str, *, node: int, chain_root: Path, validators: It
                      fresh_gcp: bool = False, chain_where: str = "local") -> bytes:
     """Validator node `node`'s keystore as JSON: {"node": n, "validator": ss58, "keystore": {file: content}}.
     The same file names and contents `arann chain init` / `joinnode.write_keystore` write to a local node."""
-    from .keys import derive, keystore_entries, validator_seeds
+    from .keys import authority_of, derive, keystore_entries, validator_seeds
     if not isinstance(node, int) or isinstance(node, bool) or not 1 <= node <= 999:
         raise KeyError_("a validator node number is 1 to 999")
     try:
@@ -97,7 +100,7 @@ def keystore_payload(phrase: str, *, node: int, chain_root: Path, validators: It
     except (OSError, ValueError) as e:
         raise KeyError_(f"cannot read this chain's public keys ({type(e).__name__}); make the chain first: "
                         f"arann chain init") from None
-    keys = derive(phrase, node=node)
+    keys = derive(phrase, node=node, authority=authority_of(public))
     if public.get("sudo") != keys.sudo_address:
         raise KeyError_("these words are not this chain's: their sudo is not the chain's sudo")
     if node == 1:
@@ -178,9 +181,12 @@ def deliver(item: Item, payload: bytes, settings: GcpSettings, *, run: Run, run_
         raise KeyError_("the item names another project; refusing")
     if item.id == "secret-capability-key":
         payload = payload.strip()                 # send exactly what is checked: no stray newline goes up
+    planned = planned_readers(item)
+    if item.id == "secret-capability-key":        # the request processor reads it too, let in by the services' own plan
+        from .gcptenant import PROCESSOR_SA
+        planned.add(f"serviceAccount:{PROCESSOR_SA}@{p}.iam.gserviceaccount.com")
     # the ONE shared pre-send check (payload shape, project-wide readers, the secret's own readers)
-    sc.presend(run, kind=_ITEM_KIND[item.id], payload=payload, project=p, secret=secret,
-               planned=planned_readers(item))
+    sc.presend(run, kind=_ITEM_KIND[item.id], payload=payload, project=p, secret=secret, planned=planned)
     if item.id == "secret-node-keystore":
         rc, out = run(["gcloud", "secrets", "versions", "list", secret, "--filter=-state:DESTROYED",
                        "--format=value(name)", "--project", p])

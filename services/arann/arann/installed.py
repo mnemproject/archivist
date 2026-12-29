@@ -63,6 +63,24 @@ def suite_pin():
     return _ops("mnem_ops_suite_pin", "suite-pin.py")
 
 
+def prints_tool():
+    return _ops("mnem_ops_service_prints", "_service_prints.py")
+
+
+def with_prints(entries: Mapping, root: Path = REPO_ROOT) -> dict:
+    """`entries` with the fingerprint of what each cloud service of THIS release was made from (ops/_service_prints.py). One
+    of another release (put back, say) keeps what it had. For services that were just deployed from the files here."""
+    here, made, out = archivist_release(root), None, {}
+    for name, e in entries.items():
+        if e.get("where") in ("appengine", "cloudrun", "gce") and e.get("version") == here["version"] and (
+                e.get("source") == "console" or e.get("commit") == here["commit"]):
+            made = prints_tool().of_folder(root) if made is None else made
+            detail = {k: v for k, v in (e.get("detail") or {}).items() if k != "print"}
+            e = {**e, "detail": {**detail, **({"print": made[name]} if name in made else {})}}
+        out[name] = e
+    return out
+
+
 def version_tool():
     return _ops("mnem_ops_version", "version.py")
 
@@ -169,8 +187,9 @@ def _locked(data: Path) -> Iterator[None]:
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
-#: detail keys that only describe a file (its size and mtime), never what runs: a change there is not a new install
-_NOISE = ("stamp",)
+#: detail keys that only describe what runs (a file's size and mtime, the fingerprint of its source): a change there alone is not
+#: a new install
+_NOISE = ("stamp", "print")
 
 
 def _identity(e: Mapping) -> tuple:
@@ -179,13 +198,39 @@ def _identity(e: Mapping) -> tuple:
         json.dumps(detail, sort_keys=True),)
 
 
+def made_now(services) -> dict:
+    """What `as_made` takes, for `services` deployed just now from the files here."""
+    rel, prints = archivist_release(), prints_tool().of_folder(REPO_ROOT)
+    return {n: {"version": rel["version"], "commit": rel["commit"], "print": prints.get(n)} for n in services}
+
+
+def as_made(entries: Mapping, made: Mapping, current: Mapping) -> dict:
+    """`entries` as each was really deployed: `made` is {service: {version, commit, print}} noted when it was. One that is
+    not in it keeps what is recorded of it now; with nothing recorded it gets no fingerprint, so its version decides."""
+    out = {}
+    for name, e in entries.items():
+        m, old = made.get(name), current.get(name)
+        if m:
+            detail = {k: v for k, v in (e.get("detail") or {}).items() if k != "print"}
+            e = {**e, "version": m["version"], "commit": m["commit"], "detail": {
+                **detail, **({"print": m["print"]} if m.get("print") else {})}}
+        elif old and e.get("where") != "local":
+            e = {**e, "version": old.get("version"), "commit": old.get("commit"),
+                 "detail": {**(e.get("detail") or {}), **{k: v for k, v in (old.get("detail") or {}).items() if k == "print"}}}
+        out[name] = e
+    return out
+
+
 def record(data: Path, deployment: str, entries: Mapping[str, Mapping], *, by: str,
-           now: Optional[datetime] = None) -> dict:
+           now: Optional[datetime] = None, made: Optional[Mapping] = None) -> dict:
     """Record what `entries` ({service: {where, source, version, commit, digest?, detail?}}) now run. An entry
-    that changed keeps the one it replaced as `previous`; an unchanged one keeps its time and its previous."""
+    that changed keeps the one it replaced as `previous`; an unchanged one keeps its time and its previous. `made` (`as_made`): what of it was
+    deployed and from what; without it, all of it was deployed just now, by the Archivist that is here."""
     at = (now or datetime.now(timezone.utc)).isoformat(timespec="seconds")
+    entries = with_prints(entries) if made is None else entries
     with _locked(data):
         body = read(data)
+        entries = entries if made is None else as_made(entries, made, body["services"])
         body["deployment"] = deployment
         for name, e in entries.items():
             bad = set(e) - set(FIELDS)
@@ -335,6 +380,42 @@ def binary_sha(platform_entry) -> Optional[str]:
     return v if isinstance(v, str) else None
 
 
+#: the chain's node. A release may name builds of it, but an update never moves it: it is the chain's own step, with its
+#: own yes (`arann.upgrade.chain_upgrade` reports it)
+CHAIN_NODE = "binary:metarium-node"
+
+
+#: console services on Google Cloud that mnem cloud's deploy.py BUILDS FROM THE ARCHIVIST'S OWN services (the session, the
+#: hand, the relay): they move with the Archivist as well as with the console's commit
+ARCHIVIST_BUILT = ("custodian-session", "selfhost-toolbox", "selfhost-relay")
+
+
+def other_archivist(name: str, e: Mapping, version: Optional[str], commit: Optional[str]) -> bool:
+    """Was this console service built from another Archivist than `version` at `commit`? By the Archivist's commit when
+    arann noted it (`note_archivist`), else by the release the deploy recorded. Never for one that holds none of its code."""
+    if name not in ARCHIVIST_BUILT:
+        return False
+    had = (e.get("detail") or {}).get("archivist_commit")
+    return had != commit if had and commit else e.get("version") != version
+
+
+def note_archivist(data: Path, names, commit: str) -> None:
+    """Note the Archivist's commit on console services that were just deployed from it. deploy.py records its own commit and
+    the release only; the entry's `previous` and time stay as deploy.py wrote them."""
+    with _locked(data):
+        if not path(data).exists():
+            return
+        body = read(data)
+        for name in names:
+            e = body["services"].get(name)
+            if e is not None and name in ARCHIVIST_BUILT:
+                e["detail"] = {**(e.get("detail") or {}), "archivist_commit": commit}
+        p = path(data)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(body, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp, p)
+
+
 def _wanted(pin: Mapping, source: str, where: str) -> Optional[dict]:
     """What the release says a service from `source` should run: {commit} or {digest} (or None: unchanged)."""
     src = (pin.get("sources") or {}).get(source)
@@ -372,7 +453,7 @@ def compare(installed: Mapping, pin: Optional[Mapping]) -> list[dict]:
                     _older(e.get("version"), pin.get("version"))
             else:
                 # a checkout past the release (a merged PR after the nightly) is ahead, not behind
-                row["behind"] = bool(w) and e.get("commit") != w.get("commit") and \
+                row["behind"] = bool(w) and (e.get("commit") != w.get("commit") or name in ARCHIVIST_BUILT) and \
                     _older(e.get("version"), pin.get("version"))
         rows.append(row)
     return rows

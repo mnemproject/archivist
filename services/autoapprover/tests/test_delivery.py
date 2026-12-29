@@ -91,7 +91,7 @@ def test_create_book_delivered_when_principal_verified():
     d = _Deliverer(ok=True)
     state = InMemoryStateBook()
     ex = Executor(bind_requester=BOUND_TO_REQUESTER, submitter=_Submitter(), granter=_Granter(), state=state,
-                  configurator_addr=CUSTODIAN, deliverer=d, toolbox_ctx=toolbox_ctx(_LEDGER))
+                  configurator_addr=CUSTODIAN, deliverer=d, toolbox_ctx=toolbox_ctx(_LEDGER), by_hand=True)
     req = build_request("create_book", "field-notes", ALICE, created_at=CA,
                         params={"project_id": "loops"})
     r = ex.execute(req, at=CA)
@@ -104,7 +104,7 @@ def test_create_book_falls_back_to_seal_when_delivery_defers():
     d = _Deliverer(ok=False)
     state = InMemoryStateBook()
     ex = Executor(bind_requester=BOUND_TO_REQUESTER, submitter=_Submitter(), granter=_Granter(), state=state,
-                  configurator_addr=CUSTODIAN, deliverer=d, toolbox_ctx=toolbox_ctx(_LEDGER))
+                  configurator_addr=CUSTODIAN, deliverer=d, toolbox_ctx=toolbox_ctx(_LEDGER), by_hand=True)
     r = ex.execute(build_request("create_book", "field-notes", ALICE, created_at=CA,
                                  params={"project_id": "loops"}), at=CA)
     assert r.status is ExecStatus.IN_PROGRESS
@@ -114,7 +114,7 @@ def test_create_book_falls_back_to_seal_when_delivery_defers():
 def test_no_deliverer_wired_queues_seal():
     state = InMemoryStateBook()
     ex = Executor(bind_requester=BOUND_TO_REQUESTER, submitter=_Submitter(), granter=_Granter(), state=state, configurator_addr=CUSTODIAN,
-                  toolbox_ctx=toolbox_ctx(_LEDGER))
+                  toolbox_ctx=toolbox_ctx(_LEDGER), by_hand=True)
     r = ex.execute(build_request("create_book", "x", ALICE, created_at=CA,
                                  params={"project_id": "loops"}), at=CA)
     assert r.status is ExecStatus.IN_PROGRESS and len(state.seal_tasks) == 1
@@ -137,7 +137,7 @@ def test_delivery_error_falls_back_to_seal():
             raise RuntimeError("chain read failed")
     state = InMemoryStateBook()
     ex = Executor(bind_requester=BOUND_TO_REQUESTER, submitter=_Submitter(), granter=_Granter(), state=state,
-                  configurator_addr=CUSTODIAN, deliverer=_Boom(), toolbox_ctx=toolbox_ctx(_LEDGER))
+                  configurator_addr=CUSTODIAN, deliverer=_Boom(), toolbox_ctx=toolbox_ctx(_LEDGER), by_hand=True)
     r = ex.execute(build_request("create_book", "x", ALICE, created_at=CA,
                                  params={"project_id": "loops"}), at=CA)
     assert r.status is ExecStatus.IN_PROGRESS and len(state.seal_tasks) == 1   # never blocks the grant

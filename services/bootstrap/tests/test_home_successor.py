@@ -174,18 +174,19 @@ def test_the_new_home_key_is_not_deliverable_and_not_reminted(dep):
 
 # ---- fail closed: never back to the old home ----------------------------------------------------------------
 
-def test_a_service_with_a_keyring_from_before_the_move_refuses_to_escrow_and_heals(dep, caplog):
+def test_a_service_with_a_keyring_from_before_the_move_refuses_to_escrow_and_heals(dep):
     stale = dep.service()
     stale.keyring_paths = []                                   # a hosted service: its ring is a copy from boot
     old_entries = dep.entries(dep.old)
-    home = dep.move()
-    _cid, bk, key = stale.provision_book(KP.ss58_address, signer=KP)
-    assert stale.escrow_pending == [bk] and "for a successor" in caplog.text
+    home, held = dep.move(), stale.keyring.book_uuids()
+    channels = dep.chain._cid
+    with pytest.raises(SuccessorError, match="for a successor"):
+        stale.provision_book(KP.ss58_address, signer=KP)
+    assert dep.chain._cid == channels and stale.keyring.book_uuids() == held      # no channel, and no key
     assert dep.entries(dep.old) == old_entries
-    ring = KeyRing.load(dep.ring)                             # the toolbox saves the minted key all the same
-    ring.set(bk, key)
-    dep.stack(ring).flush_escrow()                            # and any current service files it
-    assert _pq_opens(dep, home)["keys"][bk] == key
+    stale.keyring_source = lambda: KeyRing.load(dep.ring)     # a hosted service that can read what is saved now
+    _cid, bk, key = stale.provision_book(KP.ss58_address, signer=KP)
+    assert _pq_opens(dep, home)["keys"][bk] == key and dep.entries(dep.old) == old_entries
 
 
 def test_a_service_sharing_the_keyring_file_picks_the_pin_up_at_its_next_mint(dep):
@@ -205,7 +206,7 @@ def test_a_dropped_link_does_not_send_a_pinned_service_back(dep):
     assert bk in dep.entries(home) and bk not in dep.entries(dep.old)
 
 
-def test_an_unusable_pinned_home_is_never_replaced_by_the_old_one(dep, caplog):
+def test_an_unusable_pinned_home_is_never_replaced_by_the_old_one(dep):
     dep.move()
     ring = KeyRing.load(dep.ring)
     ring._keys = {k: v for k, v in ring._keys.items() if not k.startswith(PIN_PREFIX)}
@@ -213,8 +214,8 @@ def test_an_unusable_pinned_home_is_never_replaced_by_the_old_one(dep, caplog):
     old_entries = dep.entries(dep.old)
     svc = dep.stack(ring)
     svc.keyring_paths = []
-    svc.provision_book(KP.ss58_address, signer=KP)
-    assert svc.escrow_pending and "for a successor" in caplog.text
+    with pytest.raises(SuccessorError, match="for a successor"):
+        svc.provision_book(KP.ss58_address, signer=KP)
     assert dep.entries(dep.old) == old_entries
 
 
@@ -277,12 +278,14 @@ def test_the_sole_recipient_rule_does_not_depend_on_the_leafs_order():
             sole_v2_recipient([path], read(bad), bk)
 
 
-def test_a_second_writer_on_the_successor_stops_the_escrow(dep, caplog):
+def test_a_second_writer_on_the_successor_stops_the_escrow(dep):
     home = dep.move()
     dep.chain.actants[home[0]].add(OTHER.ss58_address)
     svc = dep.service()
-    svc.provision_book(KP.ss58_address, signer=KP)
-    assert svc.escrow_pending and "custodian only" in caplog.text
+    held = svc.keyring.book_uuids()
+    with pytest.raises(SuccessorError, match="custodian only"):
+        svc.provision_book(KP.ss58_address, signer=KP)
+    assert svc.keyring.book_uuids() == held
 
 
 def test_a_plan_never_adds_a_recipient_and_apply_refuses_one(dep):
@@ -298,15 +301,16 @@ def test_a_plan_never_adds_a_recipient_and_apply_refuses_one(dep):
         dep.service(escrow=EscrowConfig.from_pq_seed(KP, PQ2)).plan_escrow(home)
 
 
-def test_a_dropped_link_does_not_send_an_unpinned_service_back(dep, caplog):
+def test_a_dropped_link_does_not_send_an_unpinned_service_back(dep):
     """The link is a leaf any writer of the principal book can drop; the marker is not."""
     stale = dep.service()
     stale.keyring_paths = []
     home = dep.move()
     dep.drop_link()
     old = dep.entries(dep.old)
-    stale.provision_book(KP.ss58_address, signer=KP)
-    assert stale.escrow_pending and dep.entries(dep.old) == old
+    with pytest.raises(SuccessorError, match="for a successor"):
+        stale.provision_book(KP.ss58_address, signer=KP)
+    assert dep.entries(dep.old) == old
     assert dep.link(home) is True and hm.filed_link(dep.s, KP.ss58_address)       # and running the switch again heals
 
 
@@ -616,13 +620,14 @@ def test_a_key_filed_in_the_old_home_during_the_switch_is_not_called_done(dep, m
     assert _pq_opens(dep, home)["keys"][minted[0]] == other.key_for(minted[0])
 
 
-def test_a_dead_key_for_a_book_only_the_old_home_names_is_not_filed(dep, monkeypatch):
+def test_a_dead_key_for_a_book_only_the_old_home_names_is_not_filed(dep):
     from content.escrow import escrow_key_yobj, escrow_leaf_path
     home = dep.move()
     s = dep.service()
     s.keyring_paths = []
-    monkeypatch.setattr(type(s), "flush_escrow", lambda self, **k: {})
+    cfg, s.escrow = s.escrow, False                            # a key nobody filed
     _c, bk, _dead = s.provision_book(KP.ss58_address, signer=KP)
+    s.escrow = cfg
     _file_raw(dep, escrow_leaf_path(bk), escrow_key_yobj(bk, bytes(32 * [5]), home_book_uuid=dep.old[1],
                                                          home_key=s.key_for(dep.old[1])))
     with pytest.raises(hm.HomeMoveError, match="never filed"):
@@ -641,7 +646,7 @@ def test_a_move_interrupted_under_a_false_marker_resumes(dep):
     assert dep.link(home, s) is True and dep.link(home, s) is False
 
 
-def test_a_switch_during_a_filing_keeps_the_key_pending(dep, monkeypatch):
+def test_a_switch_during_a_filing_makes_no_key(dep, monkeypatch):
     from content.databook import Databook
     from content.home_successor import moved_marker_kuri
     svc, real = dep.service(), Databook.anchor
@@ -653,8 +658,10 @@ def test_a_switch_during_a_filing_keeps_the_key_pending(dep, monkeypatch):
             svc.mnembook.add_arikuri(marker, dep.old[0], signer=KP, idempotent=True)
         return real(book, *a, **k)
     monkeypatch.setattr(Databook, "anchor", anchor)
-    _c, bk, _k = svc.provision_book(KP.ss58_address, signer=KP)
-    assert bk in dep.entries(dep.old) and svc.escrow_pending == [bk]
+    held = svc.keyring.book_uuids()
+    with pytest.raises(SuccessorError, match="for a successor"):
+        svc.provision_book(KP.ss58_address, signer=KP)
+    assert svc.keyring.book_uuids() == held                    # what the old home got is a key nobody has
 
 
 def test_a_switch_interrupted_before_the_marker_records_the_root_again(dep, monkeypatch):
@@ -699,15 +706,14 @@ def test_two_successors_and_a_dropped_link_are_settled(dep, monkeypatch):
         hm.linked_successor(dep.stack(ring), KP.ss58_address)
 
 
-def test_a_false_marker_stops_the_escrow_and_says_so(dep, caplog):
+def test_a_false_marker_stops_the_escrow_and_says_so(dep):
     from content.home_successor import moved_marker_kuri
     dep.s.mnembook.add_arikuri(moved_marker_kuri(dep.s.mnembook.genesis_hash(), dep.old[1]), dep.old[0], signer=KP)
     svc = dep.service()
-    svc.provision_book(KP.ss58_address, signer=KP)
-    assert svc.escrow_pending
+    with pytest.raises(SuccessorError, match="for a successor"):
+        svc.provision_book(KP.ss58_address, signer=KP)
     with pytest.raises(NoSuccessor, match="never moved"):
         hm.linked_successor(svc, KP.ss58_address)
-    dep.s = dep.service()                                      # which loads the key left pending
     home = dep.move()                                          # the way out: the move makes the marker true
     svc = dep.service()
     svc.provision_book(KP.ss58_address, signer=KP)

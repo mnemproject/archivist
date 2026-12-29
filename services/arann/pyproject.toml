@@ -21,6 +21,7 @@ live = [
     "fastapi>=0.110",
     "uvicorn[standard]>=0.30",
     "requests>=2.31",
+    "qrcode[pil]>=7",          # `arann copies <dep> setup`: a disk's printed label carries a QR (physical/labels.py)
 ]
 
 [project.scripts]

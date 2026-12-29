@@ -269,7 +269,7 @@ def test_after_a_rotation_repair_and_recovery_refuse_rather_than_use_the_retired
     with pytest.raises(fnd.FoundError, match="rotated"):
         fnd.repair_vault(data=tmp_path, phrase=ROOT)
     monkeypatch.setattr(fnd, "recovery_check", lambda **kw: pytest.fail("drilled with a retired seed"))
-    monkeypatch.setattr(cli, "_ours_and_running", lambda m: None)
+    monkeypatch.setattr(cli, "_ours_and_running", lambda m, tries=1: None)
     m = SimpleNamespace(data=tmp_path, deployment="home", exports={})
     assert cli._recover(m, ROOT) == 1
     assert "rotated" in capsys.readouterr().err

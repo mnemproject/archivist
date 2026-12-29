@@ -846,6 +846,10 @@ async fn stream_get(
     if !is_safe_rel(&path) {
         return (StatusCode::BAD_REQUEST, "unsafe stream path").into_response();
     }
+    let mirror = match &state.mirror {
+        Some(m) => m,
+        None => return (StatusCode::SERVICE_UNAVAILABLE, "this node does not serve streaming").into_response(),
+    };
     // Concurrent-viewer gauge: `<sid>/viewers` is NOT a mirror object — it's the poll-as-heartbeat
     // counter endpoint. `hb=1&c=<nonce>` (the watch page) records a beat; no hb (the listing page)
     // just reads. `no-store` so it bypasses the CDN and reaches origin — the only reliable live signal.
@@ -868,10 +872,6 @@ async fn stream_get(
                 .into_response();
         }
     }
-    let mirror = match &state.mirror {
-        Some(m) => m,
-        None => return (StatusCode::SERVICE_UNAVAILABLE, "this node does not serve streaming").into_response(),
-    };
     match mirror.get(&book_uuid, &path) {
         Some(bytes) => {
             let meta = meta_for(&path);

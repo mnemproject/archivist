@@ -229,8 +229,17 @@ def ensure_environment(t: Target, fx: Effects, *, cache: Path) -> Path:
     fx.say("  Python: " + ("a suitable one is on this computer." if kind == "python" else
                            "none new enough here; uv fetches its own Python 3.12 for this (nothing else on this computer changes)."))
     from .console_bridge import ConsoleError
+    from . import cloudkit
     try:
-        src = fx.worktree(t.repo_dir, t.commit, cache / "cloud-admin" / f"src-{t.commit[:12]}")
+        if (t.repo_dir / cloudkit.MANIFEST).is_file():         # the release's own copy of the console: no git, no checkout
+            cloudkit.verify(t.repo_dir, commit=t.commit)
+            src = cache / "cloud-admin" / f"src-{t.commit[:12]}"      # pip builds in the folder it installs from
+            shutil.rmtree(src, ignore_errors=True)
+            shutil.copytree(t.repo_dir, src)
+        else:
+            src = fx.worktree(t.repo_dir, t.commit, cache / "cloud-admin" / f"src-{t.commit[:12]}")
+    except cloudkit.KitError as e:
+        raise OwnerError(str(e)) from None
     except ConsoleError as e:                         # e.g. a dirty checkout left by an earlier run: one plain line, no traceback
         raise OwnerError(str(e)) from e
     venv.parent.mkdir(parents=True, exist_ok=True)

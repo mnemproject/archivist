@@ -131,7 +131,7 @@ def _run(monkeypatch, *, leaf, mappings=None, zone=None, book=None, **params):
     zone = zone if zone is not None else FakeZone()
     book = book if book is not None else FakeRequestBook(leaf)
     ctx = _wire(monkeypatch, inventory=inv, zone=zone, book=book)
-    body = {"request": {"uuid": UUID, "created_at": CREATED},
+    body = {"request": {**(leaf or _leaf()), "status": "pending"},
             "request_book": "rb-uuid", "request_channel": 4, "committed_at": NOW}
     body.update(params)
     return dispatch("retire_domain", ctx, body), inv, zone, book
@@ -174,7 +174,7 @@ def test_the_zone_is_required_so_a_record_only_retire_can_never_report_done(monk
     ctx = _wire(monkeypatch, inventory=inv, zone=None, book=book)
     monkeypatch.setattr(deploy, "live_cloudflare", _no_zone)
     with pytest.raises(NotImplementedError):
-        dispatch("retire_domain", ctx, {"request": {"uuid": UUID, "created_at": CREATED},
+        dispatch("retire_domain", ctx, {"request": _leaf(),
                                         "request_book": "rb-uuid", "request_channel": 4})
     assert book.statuses == [] and inv.filed == []
 

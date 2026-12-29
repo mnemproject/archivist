@@ -92,17 +92,18 @@ def _post_json(url, body):
         return getattr(e, "code", 0), {"detail": str(e)}
 
 
-def _get_json(url):
+def _get_json(url, headers=None):
     import json
     import urllib.request
     try:
-        with urllib.request.urlopen(url, timeout=30) as r:  # noqa: S310 — deployment index URL
+        req = urllib.request.Request(url, headers=headers or {})
+        with urllib.request.urlopen(req, timeout=30) as r:  # noqa: S310 — deployment index URL
             return r.status, json.loads(r.read() or b"{}")
     except Exception as e:  # noqa: BLE001
         return getattr(e, "code", 0), {"detail": str(e)}
 
 
-def _make_index_query(index_base: str):
+def _make_index_query(index_base: str, signer=None):
     """THE READ PATH the starter's page read takes: one GET of the index's yType query.
 
     `GET /books/{book_uuid}/list?ytype=…&limit=…&order=desc` is "this BOOK's entries of that yType,
@@ -114,8 +115,8 @@ def _make_index_query(index_base: str):
     reads the tree directly and the index's projection is never consulted. Do not write that — this is
     what `session_write.GuestbookService(index_query=…)` is for.
 
-    Unsigned, matching the index's accept-both `/list` posture — an index run with `require_list_auth`
-    needs the `X-Mnem-Token`/`X-Mnem-Delegation` pair added here (same shape as `/authorize-request`).
+    Signed by `signer` (the runtime's key, a reader of the book): an index run with `INDEX_REQUIRE_LIST_AUTH`
+    answers nobody else. Without a signer the query goes unsigned.
     Raises on a non-200 rather than returning an empty page: a read that quietly answers "no notes" is
     the failure mode this whole read path exists to stop shipping."""
     import urllib.parse
@@ -123,7 +124,14 @@ def _make_index_query(index_base: str):
     def index_query(*, book: str, ytype: str, limit: int, order: str = "desc"):
         q = urllib.parse.urlencode({"ytype": ytype, "limit": int(limit), "order": order})
         url = f"{index_base.rstrip('/')}/books/{urllib.parse.quote(book)}/list?{q}"
-        status, body = _get_json(url)
+        headers = None
+        if signer is not None:
+            import secrets
+
+            from content.reqauth import list_request_headers, signer_delegate
+            headers = list_request_headers(signer.ss58_address, signer_delegate(signer), book, route="list",
+                                           now=int(time.time()), nonce=secrets.token_hex(8))
+        status, body = _get_json(url, headers)
         if status != 200:
             raise RuntimeError(f"index ytype query failed ({status}): {body.get('detail')}")
         return body.get("entries") or []
@@ -220,7 +228,7 @@ def _boot() -> dict:
             raise HTTPException(status_code=503,
                                 detail=f"session-write not wired (mnem wheels absent): {e}")
         bucket = _env("STARTER_CONTENT_BUCKET")
-        stack, book, ring, _kp = _new_stack()
+        stack, book, ring, kp = _new_stack()
         book.resume()  # load the anchored root so reads see committed notes (no-op on an empty book)
         store = ObjectSessionStore(GcsObjectStoreClient(bucket), prefix=f"starter/{book.book_uuid}/")
         commit_url = _env("STARTER_COMMIT_URL") or "http://localhost:8080/commit-window"
@@ -230,7 +238,7 @@ def _boot() -> dict:
             # THE SERVING READ PATH: one index yType query per page, and `require_index` so a future
             # edit that drops it FAILS LOUDLY instead of silently degrading the read into a folder
             # descent (a walk built out of index queries — see `_make_index_query`).
-            index_query=_make_index_query(_env("MNEM_INDEX_URL")), require_index=True)
+            index_query=_make_index_query(_env("MNEM_INDEX_URL"), kp), require_index=True)
         _STATE.update(ready=True, store=store, svc=svc)
     return _STATE
 

@@ -277,6 +277,8 @@ def render_kilai_index(ctx: Any, *, path: Any = "/kilai", chain: Optional[str] =
     # writer's commit in between refuses this anchor rather than being dropped.
     from physical.namespace_book import _anchor, _open  # noqa: PLC0415
 
+    from .governance import _namespace_act_refusal, _signer_address, _write_on_namespace  # noqa: PLC0415 — lazy
+
     book = stack.open_book(root_reg["book_uuid"], int(root_reg["channel_id"]))
     _open(book)
     filed = book.retrieve(INDEX_PATH) if book.has_path(INDEX_PATH) else None
@@ -284,7 +286,15 @@ def render_kilai_index(ctx: Any, *, path: Any = "/kilai", chain: Optional[str] =
         then = generated_at_of(filed)
         if then is not None and render_index(tree, chain=chain, generated_at=then).encode() == filed:
             return {**out, "status": "unchanged", "anchor": None, "generated_at": then}
-    book.file_leaf(INDEX_PATH, page.encode(), signer=ctx.signer, anchor=False, committed_at=now)
-    anchor = _anchor(book, signer=ctx.signer, committed_at=now)
+    ns_ch = int(root_reg["channel_id"])
+    why = _namespace_act_refusal(stack.mnembook, inv, ns_ch, _signer_address(ctx.signer))
+    if why:
+        return _refuse(_KIND, f"{why} — nothing changed", code="namespace_not_writable", ledger=stamp)
+
+    def write() -> Any:
+        book.file_leaf(INDEX_PATH, page.encode(), signer=ctx.signer, anchor=False, committed_at=now)
+        return _anchor(book, signer=ctx.signer, committed_at=now)
+
+    anchor = _write_on_namespace(stack, inv, ns_ch, write, signer=ctx.signer, audit=[], committed_at=now)
     return {**out, "status": "done", "anchor": anchor, "generated_at": now, "file": INDEX_PATH,
             "namespace_channel": int(root_reg["channel_id"]), "bytes": len(page.encode())}

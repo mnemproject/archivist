@@ -74,6 +74,35 @@ def _build_repo(config: IndexConfig):
     return SqliteRepository(config.db_path)
 
 
+def env_require_list_auth() -> bool:
+    """`INDEX_REQUIRE_LIST_AUTH`. A value that is neither yes nor no stops the start: `on` read as "no" would leave
+    every book open while the operator believes them closed. So do exceptions with nothing to except from."""
+    raw = os.environ.get("INDEX_REQUIRE_LIST_AUTH", "").strip().lower()
+    if raw not in ("1", "true", "yes", "", "0", "false", "no"):
+        raise ValueError(f"INDEX_REQUIRE_LIST_AUTH is {raw!r}; use 1 or 0")
+    on = raw in ("1", "true", "yes")
+    if not on and os.environ.get("INDEX_OPEN_LIST_BOOKS", "").strip(" ,"):
+        raise ValueError("INDEX_OPEN_LIST_BOOKS names exceptions, but INDEX_REQUIRE_LIST_AUTH is not on: every "
+                         "book would be open")
+    return on
+
+
+def open_list_books(value: str) -> "frozenset[str]":
+    """`INDEX_OPEN_LIST_BOOKS`: the uuids in it. A value that is not a uuid stops the start: a mistyped book
+    would otherwise be closed without a word, and its one unsigned caller cut off."""
+    import uuid
+    out = set()
+    for part in filter(None, (p.strip() for p in value.split(","))):
+        try:
+            ok = str(uuid.UUID(part)) == part
+        except ValueError:
+            ok = False
+        if not ok:
+            raise ValueError(f"INDEX_OPEN_LIST_BOOKS holds {part!r}, which is not a book uuid (lower case, with hyphens)")
+        out.add(part)
+    return frozenset(out)
+
+
 def build_index_app(config: IndexConfig, *, mnembook: Any = None, resolve_principal: Any = None,
                     chain_verify: Any = None, url_minter: Any = None,
                     write_url_minter: Any = None, presence_probe: Any = None,
@@ -377,8 +406,10 @@ def build_index_app(config: IndexConfig, *, mnembook: Any = None, resolve_princi
                       # `/resolve` through the same `_read_gate` — and a zero from a freshly deployed one
                       # proves nothing.
                       require_list_auth=(require_list_auth if require_list_auth is not None
-                                         else os.environ.get("INDEX_REQUIRE_LIST_AUTH", "")
-                                         in ("1", "true", "yes")))
+                                         else env_require_list_auth()),
+                      # The books that stay listed unsigned while the rest are closed (one caller that cannot
+                      # sign yet must not keep every other book open). Whole uuids, comma separated.
+                      open_list_books=open_list_books(os.environ.get("INDEX_OPEN_LIST_BOOKS", "")))
     # The projection CASCADE: the watcher POSTs a root-change event, the index
     # enqueues an adopt Cloud Task per book, and each adopt computes the keyless path→kuri delta from the
     # content store and applies it (size-gated fan-out for bulk/reproject). Mounted only when an enqueuer is

@@ -121,6 +121,10 @@ from .tools import namespace_seats as _namespace_seats_tools  # noqa: E402,F401
 from .tools import seat_custodian as _seat_custodian_tools  # noqa: E402,F401
 # `request_book_records` (check_request_books, repair_request_book) reads `reads` and, lazily, `onboarding`.
 from .tools import request_book_records as _request_book_records_tools  # noqa: E402,F401
+# `give_request_book` (a seated operator's own request book) reads both of these and `own_request_book`.
+from .tools import give_request_book as _give_request_book_tools  # noqa: E402,F401
+# `retire_leftover_channel` (what a stopped make left behind) reads `request_book_records` and, lazily, `migration`.
+from .tools import retire_leftover as _retire_leftover_tools  # noqa: E402,F401
 # `seat_records` registers `seat_preview` and `refile_identity`; it imports `onboarding` helpers lazily.
 from .tools import seat_records as _seat_records_tools  # noqa: E402,F401
 # `shelf` (file_shelf_records) imports `onboarding` helpers and, lazily, `governance` — listed after both.

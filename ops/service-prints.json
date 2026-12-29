@@ -1,0 +1,108 @@
+{
+ "index": [
+  "services/index/",
+  "services/content/",
+  "services/_wheels/",
+  "services/arann/arann/gcprender.py",
+  "services/arann/arann/gcpbuild.py"
+ ],
+ "media": [
+  "vendor/mnem-media-server/",
+  "services/arann/arann/gcprender.py",
+  "services/custodian-toolbox/custodian_toolbox/tools/deploy.py"
+ ],
+ "intake": [
+  "services/content/",
+  "services/intake/",
+  "services/_wheels/",
+  "services/arann/arann/tenantrun.py",
+  "services/arann/arann/gcprender.py",
+  "services/arann/arann/custody.py",
+  "services/arann/arann/gcptenant.py"
+ ],
+ "processor": [
+  "services/content/",
+  "services/mnembook/",
+  "services/index/",
+  "services/physical/",
+  "services/bootstrap/",
+  "services/custodian-toolbox/",
+  "services/autoapprover/",
+  "services/_wheels/",
+  "services/arann/arann/tenantrun.py",
+  "services/arann/arann/gcprender.py",
+  "services/arann/arann/custody.py",
+  "services/arann/arann/gcptenant.py"
+ ],
+ "watcher": [
+  "services/content/",
+  "services/mnembook/",
+  "services/index/",
+  "services/_wheels/",
+  "services/arann/arann/tenantrun.py",
+  "services/arann/arann/gcprender.py",
+  "services/arann/arann/custody.py",
+  "services/arann/arann/gcptenant.py",
+  "services/arann/arann/nodewatcher.py",
+  "services/arann/arann/nodewatcher_install.py"
+ ],
+ "selfhost-relay": [
+  "services/_cloudkit/",
+  "services/_wheels/",
+  "services/physical/",
+  "services/bootstrap/",
+  "services/content/",
+  "services/mnembook/",
+  "services/index/",
+  "services/intake/",
+  "services/custodian-toolbox/",
+  "services/arann/arann/consolekit.py",
+  "services/arann/arann/gcprender.py",
+  "services/arann/arann/custody.py",
+  "services/arann/arann/gcptenant.py"
+ ],
+ "selfhost-toolbox": [
+  "services/_cloudkit/",
+  "services/_wheels/",
+  "services/physical/",
+  "services/bootstrap/",
+  "services/content/",
+  "services/mnembook/",
+  "services/index/",
+  "services/intake/",
+  "services/custodian-toolbox/",
+  "services/arann/arann/consolekit.py",
+  "services/arann/arann/gcprender.py",
+  "services/arann/arann/custody.py",
+  "services/arann/arann/gcptenant.py"
+ ],
+ "custodian-session": [
+  "services/_cloudkit/",
+  "services/_wheels/",
+  "services/physical/",
+  "services/bootstrap/",
+  "services/content/",
+  "services/mnembook/",
+  "services/index/",
+  "services/intake/",
+  "services/custodian-toolbox/",
+  "services/arann/arann/consolekit.py",
+  "services/arann/arann/gcprender.py",
+  "services/arann/arann/custody.py",
+  "services/arann/arann/gcptenant.py"
+ ],
+ "auth": [
+  "services/_cloudkit/",
+  "services/arann/arann/consolekit.py",
+  "services/arann/arann/gcprender.py",
+  "services/arann/arann/custody.py",
+  "services/arann/arann/gcptenant.py"
+ ],
+ "console": [
+  "services/_cloudkit/",
+  "services/arann/arann/consolekit.py",
+  "services/arann/arann/gcprender.py",
+  "services/arann/arann/custody.py",
+  "services/arann/arann/gcptenant.py"
+ ]
+}

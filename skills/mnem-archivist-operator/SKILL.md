@@ -866,7 +866,7 @@ name; ask for the chain name on its own. Then stand up only the missing steps, t
    with the words + `--keyring <the live keyring>` → exit 0 with `compared: true` (a born-native custodian: its
    PQ words on stdin with `--pq-words --custodian <ss58>`, which also fails unless the home grant is v2). If
    `check` ever reports a
-   STALE entry (a re-mint the chain missed), `stage` refuses until you name it with `--supersede <book>`, and
+   STALE entry (its key differs from your keyring's; no mint replaces an entry), `stage` refuses until you name it with `--supersede <book>`, and
    it refuses even then if the book's sealed content opens with the CHAIN's key (your keyring is the old one). The off-system keyring copy below is still required — it is the fast restore and the
    home key's only off-chain home — but from here it no longer needs a refresh per minted book.
 
@@ -1745,9 +1745,10 @@ The blast-radius asymmetry is deliberate and the recovery procedures differ in K
   Lost operator keys are not an incident, they're a ceremony: **`ops/rotate-operator.py --old <ss58>
   --new-packet <join-packet>`** retires the old `operator_seat` (moves it to `members/rotated/` with
   `rotated_to`), re-keys their `app_role` records, re-files their principal with the new proof, re-projects
-  their whoami, and PRINTS the human steps (a `revoke_address` request via the sudo lane —
-  `force_remove_scribe` kills ALL the old address's participation, so stale per-channel seats are inert —
-  plus the new address's whitelist/`set_principal_channel`/seats/re-seals). **A rotated address is NEVER
+  their whoami, and PRINTS the human steps. **The first is to cut the old address off** (the console's Machines
+  page: the address, "Retire this machine"; or the `revoke_access` tool), best before the script runs: the script changes records only, the seats are on the chain, and until they are
+  taken off the old key still opens what it could open. The others: a `revoke_address` request via the sudo lane
+  (`force_remove_scribe`: it can write to no channel any more, but it keeps its seats and with them its reading), and the new address's whitelist/`set_principal_channel`/seats/re-seals). **A rotated address is NEVER
   reinstated** — `file_operator_seat` refuses it by code, with no override.
 - **Custodian keys are the CATASTROPHIC asset** — the book content keys are the only decrypt path (ch14 is
   the standing proof of a lost mint). Prevention is the VERIFIED backup: the nightly `ops/backup-secrets.sh`

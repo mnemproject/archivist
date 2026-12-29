@@ -9,17 +9,24 @@ from __future__ import annotations
 
 import html
 import json
+import re
 import shlex
+from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
+
+from .services import arann_bin
 
 # (section, path, built?, the PR that brings it)
 NAV = [
     # minimal (2026-12-07): the Archivist's UI says what runs where and links to the custodian console, which is
     # where the custodian works; the other pages stay reachable by address while they move to the console
-    ("Archives", [("Overview", "/", True, None), ("Services", "/services", True, None),
-                  ("Updates", "/updates", True, None), ("Chains", "/chains", True, None),
-                  ("Sudo", "/sudo", True, None)]),
+    # 2026-12-27: Home and a deployment's checklist (front.py) come first; what runs on this computer is one group,
+    # folded away until it is opened or one of its pages is
+    ("", [("Home", "/", True, None)]),
+    ("On this computer", [("Overview", "/overview", True, None), ("Services", "/services", True, None),
+                          ("Updates", "/updates", True, None), ("Chains", "/chains", True, None),
+                          ("Backups", "/backups", True, None), ("Sudo", "/sudo", True, None)]),
 ]
 
 SOON = {
@@ -89,6 +96,13 @@ def who_bar(who: Optional[str], csrf: str, *, available: bool = True) -> str:
     return signed + anon
 
 
+def link_session(csrf: str) -> str:
+    """How to end what `arann ui` opened. console.js shows it to a browser that has such a session."""
+    return ('<div class="hint" id="link-out" hidden>This browser was signed in from your terminal. '
+            f'<form method="post" action="/acts/signout" class="inline"><input type="hidden" name="csrf" value="{e(csrf)}">'
+            '<button type="submit" class="link">Sign out</button></form></div>')
+
+
 def update_banner(waiting: list[dict]) -> str:
     """One line on every page while an update waits for the person (S6 U6): `waiting` is [{name, current,
     latest, behind}] from each deployment's last update check."""
@@ -101,15 +115,20 @@ def update_banner(waiting: list[dict]) -> str:
 
 
 def layout(title: str, active: str, body: str, *, snap: dict, csrf: str, who: Optional[str] = None,
-           signin_available: bool = True, show_who: bool = False, banner: str = "") -> str:
+           signin_available: bool = True, show_who: bool = False, banner: str = "", show_read: bool = True) -> str:
     nav = []
     for group, items in NAV:
-        nav.append(f'<div class="nav-group">{e(group)}</div><ul>')
+        inside = any(href == active for _, href, _, _ in items)
+        nav.append(f'<details class="nav-more"{" open" if inside else ""}><summary class="nav-group">{e(group)}'
+                   '</summary><ul>' if group else "<ul>")
         for name, href, built, pr in items:
             cls = "on" if href == active else ("soon" if not built else "")
             hint = f' <span class="pr">{e(pr)}</span>' if pr else ""
-            nav.append(f'<li class="{cls}"><a href="{e(href)}">{e(name)}</a>{hint}</li>')
-        nav.append("</ul>")
+            here = ' aria-current="page"' if href == active else ""
+            nav.append(f'<li class="{cls}"><a href="{e(href)}"{here}>{e(name)}</a>{hint}</li>')
+        nav.append("</ul></details>" if group else "</ul>")
+    read = (f'<span class="read">read {e(snap.get("read_at"))} · <a href="?refresh=1">refresh</a></span>'
+            if show_read else "")
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -118,10 +137,11 @@ def layout(title: str, active: str, body: str, *, snap: dict, csrf: str, who: Op
 <script src="/static/theme.js"></script>
 <link rel="stylesheet" href="/static/console.css">
 <script src="/static/console.js" defer></script>
+<script src="/static/front.js" defer></script>
 </head><body>
 <header><a class="brand" href="/">Archivist</a><span class="machine">{e(snap.get("machine"))}</span>
 <span class="grow"></span>{who_bar(who, csrf, available=signin_available) if show_who else ""}
-<span class="read">read {e(snap.get("read_at"))} · <a href="?refresh=1">refresh</a></span></header>
+{read}</header>
 <div class="wrap"><nav>{''.join(nav)}</nav><main>{banner}{body}</main></div>
 </body></html>"""
 
@@ -350,8 +370,21 @@ def soon_page(slug: str) -> Optional[str]:
 
 # ── the Sudo tab (decision 11, SU2) ─────────────────────────────────────────────────────────────────────────
 
+#: the folder of the Archivist that runs this page
+ROOT = Path(__file__).resolve().parents[4]
+_ARANN = re.compile(r"(^|&& )arann (?=[a-z])")
+
+
+def runnable(text: str, arann: Optional[str] = None) -> str:
+    """The command as this computer's terminal can run it. A person who unzipped the Archivist has no `arann` on their PATH,
+    so it is named by where it is; a word alone would be "command not found", or another copy's."""
+    where = arann or arann_bin(repo_root=str(ROOT))
+    return _ARANN.sub(lambda m: f"{m[1]}{shlex.quote(where)} ", text) if where else text
+
+
 def _copy(text: str) -> str:
     """A command to run in the person's own terminal, with a copy button (console.js)."""
+    text = runnable(text)
     return (f'<div class="copy"><pre class="m">{e(text)}</pre><button type="button" class="secondary" '
             f'data-copy="{e(text)}">Copy</button></div>')
 
@@ -511,7 +544,7 @@ def signin_page(identities: list[dict], *, available: bool, csrf: str, notice: s
     """Pick one of this machine's own addresses; console.js asks a browser wallet to sign the console's challenge."""
     note = f'<p class="notice">{e(notice)}</p>' if notice else ""
     if not available:
-        return (f'<h1>Sign in</h1>{note}<p class="notice">Sign-in checks an sr25519 signature, which needs '
+        return (f'<h1>Sign in</h1>{note}{link_session(csrf)}<p class="notice">Sign-in checks an sr25519 signature, which needs '
                 '<code>substrate-interface</code>. This console runs in a venv without it. Start it with arann\'s '
                 'venv instead: <code>services/arann/.venv/bin/python ops/console.py serve</code>. Every read '
                 'page works without signing in.</p>')
@@ -520,7 +553,7 @@ def signin_page(identities: list[dict], *, available: bool, csrf: str, notice: s
         f'<td>{e(i["deployment"])}</td><td>{e(i["from"])}</td>'
         f'<td><button type="button" data-signin="{e(i["address"])}">Sign in</button></td></tr>'
         for i in identities)
-    return f"""<h1>Sign in</h1>{note}
+    return f"""<h1>Sign in</h1>{note}{link_session(csrf)}
 <p class="lede">Sign in with an identity this machine holds, so the console knows who is confirming each act.
 A browser wallet that holds the address (mnempass, Talisman, polkadot{{.js}}, SubWallet …) signs a one-time
 sign-in text. The console checks the signature against the address
@@ -531,13 +564,46 @@ or 24 hours in all.</p>
 <tbody>{rows or '<tr><td colspan="5">This machine records no identity of its own: no vault deployment has an active identity, and no local arann has a founding record.</td></tr>'}</tbody></table>"""
 
 
-def sheet_page(act, *, who: Optional[str], csrf: str) -> str:
+def friendly_sheet(act, *, who: Optional[str], local: bool, csrf: str, ui: str) -> str:
+    """The sheet of an act that answers questions (`facts`): what it makes, what it costs, whether it can be undone."""
+    from . import front
+    may = (local and act.local_ok) or (who is not None and who in act.allowed)
+    if may:
+        gate = ""
+    elif act.local_ok:
+        gate = ('<div class="notice"><p>To confirm, open this page from your terminal, then reload this sheet:</p>'
+                f'{_copy(ui)}</div>')
+    elif who:
+        gate = f'<p class="notice">{e(act.not_allowed_message or "The identity you signed in with may not confirm this.")}</p>'
+    else:
+        gate = ('<p class="notice">This needs a sign-in with your wallet. '
+                f'<a href="/signin?next=/acts/{e(act.id)}">Sign in with your wallet</a>; you come back to this sheet '
+                'afterwards.</p>')
+    cmds = "\n".join(shlex.join(["arann", *c[1:]]) for c in [act.command or []])
+    said = f'<ul>{"".join(f"<li>{e(x)}</li>" for x in act.lines)}</ul>' if act.lines else ""      # the installer's own words
+    hid = f'<input type="hidden" name="csrf" value="{e(csrf)}">'
+    return f"""<div class="front sheet-front"><h1>{e(act.title)}</h1>{front.facts(act.facts)}{gate}
+<div class="sheet-buttons"><form method="post" action="/acts/{e(act.id)}/confirm" class="inline">{hid}
+<button type="submit" class="primary"{"" if may else " disabled"}>Confirm</button></form>
+<form method="post" action="/acts/{e(act.id)}/cancel" class="inline">{hid}<button type="submit">Cancel</button></form></div>
+<p class="hint">Nothing has been done yet. This sheet closes 10 minutes after it was opened.</p>
+<details id="d-sheet"><summary>Details: what this runs</summary><pre class="m">{e(cmds)}</pre>{said}</details></div>"""
+
+
+def sheet_page(act, *, who: Optional[str], csrf: str, local: bool = False, ui: str = "arann ui") -> str:
     """A confirmation sheet: exactly what will happen, then Confirm or Cancel. Showing it does nothing."""
+    if act.facts:
+        return friendly_sheet(act, who=who, local=local, csrf=csrf, ui=ui)
     lines = "".join(f"<li>{e(x)}</li>" for x in act.lines)
     cmd = (f'<h2>Command</h2><pre class="m">{e(shlex.join(act.command))}</pre>' if act.command else "")
     needs = ", ".join(f'<span class="m" title="{e(a)}">{e(short(a))}</span>' for a in sorted(act.allowed)) or "nobody here"
     if act.needs_sign_in:
-        if not who:
+        if local and act.local_ok:
+            gate = "<p>Confirming from this computer.</p>"
+        elif act.local_ok and who not in act.allowed:
+            gate = (f'<div class="notice"><p>To confirm, open this console from your terminal, then reload this sheet, or '
+                    f'<a href="/signin?next=/acts/{e(act.id)}">sign in with your wallet</a>:</p><pre class="m">{e(ui)}</pre></div>')
+        elif not who:
             gate = (f'<p class="notice">This act needs a sign-in as {needs}. '
                     f'<a href="/signin?next=/acts/{e(act.id)}">Sign in with your wallet</a>; you come back to this '
                     'sheet afterwards.</p>')
@@ -567,10 +633,10 @@ def _job_line(j) -> str:
             "upgrade-apply": "Updating", "upgrade-rollback": "Rolling back"}.get(j.verb, j.verb)
     if j.state == "running":
         return f'<p class="notice">{e(verb)} {e(j.deployment)}… (<span class="m">{e(" ".join(j.argv[1:]))}</span>)</p>'
-    head = {"done": "done", "partial": "partly up: some services are waiting"}.get(j.state, f"failed (exit {e(j.exit)})")
+    head = {"done": "done", "turn": "stopped at a step that is yours", "partial": "partly up: some services are waiting"}.get(j.state, f"failed (exit {e(j.exit)})")
     return (f'<details class="notice"{" open" if j.state != "done" else ""}><summary>Last job: '
             f'<span class="m">arann {e(" ".join(j.argv[1:]))}</span>: {head}</summary>'
-            f'<pre class="m">{e(j.output)}</pre></details>')
+            f'<pre class="m">{e(j.output or "Its output is on the archive page, under Details.")}</pre></details>')
 
 
 def services_page(rows: list[dict], *, available: bool, home: str, who: Optional[str], csrf: str,
@@ -735,19 +801,29 @@ def updates_page(rows: list[dict], *, available: bool, csrf: str, notice: str = 
         acts = button("check", "Check again…", "secondary")
         if uc["available"]:
             acts = button("apply", "Update all…", off=unverified or not rel) + acts
-        acts += button("rollback", "Roll back the last update…", "secondary")
+        if r.get("google"):                  # there is no going back for all of them at once there
+            acts += f'<a class="button secondary" href="/d/{quote(dep)}">Open {e(dep)}</a>'
+        else:
+            acts += button("rollback", "Roll back the last update…", "secondary")
         why = ('<p class="opt">The release pin is not verified, so it is not applied from here. Check where it came '
                f'from; to apply it anyway, run <code>arann upgrade {e(dep)} --apply --yes --allow-unverified</code> '
                'in your own terminal.</p>' if uc["available"] and unverified else "")
+        if r.get("google"):
+            why += (f'<p class="opt">This archive runs on Google Cloud. An update stops at the first service that fails, and what '
+                    f'already moved stays. Each service can go back by itself, on <a href="/d/{quote(dep)}">its page</a>.</p>')
         notes = "".join(f'<li>{e(n)}</li>' for n in uc["notes"])
+        cu = uc.get("chain_upgrade")
+        if cu:                                # its own item: no button here moves a chain
+            notes += (f'<li><b>Chain upgrade available</b>: Metarium <span class="m">{e(cu["from"][:12])}</span> → '
+                      f'<span class="m">{e(cu["to"][:12])}</span> (release {e(cu["release"])}). {e(cu["note"])}</li>')
         parts.append(f'<h2>{e(dep)} {badge("update" if uc["available"] else "current")}</h2><p>{head}'
                      f'{" · " + " · ".join(flags) if flags else ""}</p><p>{meta}</p>{_job_line(r.get("job"))}{table}'
                      f'{"<ul>" + notes + "</ul>" if notes else ""}{why}<div class="svc-acts">{acts}</div>')
     body = "".join(parts) or "<p>No arann deployment on this machine.</p>"
     return f"""<h1>Updates</h1>{note}
 <p class="lede">What a new Archivist release would move on each archive here, service by service. Nothing is applied
-until you confirm it on a sheet; each service gets its check before it takes traffic, and what moved is put back if one
-fails. <code>arann keep</code> checks once a day.</p>
+until you confirm it on a sheet; each service gets its check before it takes traffic. On an archive that runs on this
+computer, what moved is put back if one fails. <code>arann keep</code> checks once a day.</p>
 {body}"""
 
 
@@ -865,7 +941,7 @@ def chain_sheet_page(dep: str, verb: str, c: Optional[dict], *, node: Optional[i
     n_now = len(c["validators"]) if c and c.get("validators") else None
     nn = node if node else 2
     d = quote(dep)
-    back = f'<p class="crumb"><a href="/">Archives</a> › {e(dep)} › {e(title)}</p>'
+    back = f'<p class="crumb"><a href="/overview">Overview</a> › {e(dep)} › {e(title)}</p>'
     who = ("<b>You sign it</b>, in your own terminal: it asks for your recovery words at a hidden prompt, checks "
            "them against the chain's sudo, signs in memory and forgets them. This page never sees them.")
     if verb == "add-here":
@@ -1086,7 +1162,7 @@ def local_console_card(dep: str, info: Optional[dict], *, csrf: str = "") -> str
     return head + "".join(lines) + "</div>"
 
 
-def secret_page(title: str, secret: str, *, back: str = "/") -> str:
+def secret_page(title: str, secret: str, *, back: str = "/overview") -> str:
     """A secret, shown once. Only the response to a Confirm carries it: no redirect, no URL, not cacheable."""
     return f"""<h1>{e(title)}</h1>
 <p class="notice"><b>This is the only time it is shown.</b> Copy it into your password manager now. Reloading or

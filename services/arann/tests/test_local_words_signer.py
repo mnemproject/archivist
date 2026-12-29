@@ -114,3 +114,12 @@ def test_all_covers_one_acts_custodian_signatures_never_sudo_never_the_next_act(
     assert "[a]ll" not in asked[1]                           # sudo is never offered "all"
     assert [p for p, b in sent if "signature" in b] == ["/signing/a", "/signing/b", "/signing/c"]
     assert sent[-1][0] == "/signing/d" and sent[-1][1]["refused"]
+
+
+def test_all_is_never_an_answer_for_a_key_that_is_also_sudo(monkeypatch):
+    """A one-key archive's custodian signs as sudo too: every signature is asked for, and "a" is not a yes."""
+    from arann.keys import BOTH
+    jobs = [{"id": i, "run": "r1", "address": KP.ss58_address, "kind": "raw", "data": "0x01"} for i in "ab"]
+    sent, asked = run_loop(monkeypatch, jobs, ["a", "y"], {KP.ss58_address: (BOTH, KP)})
+    assert len(asked) == 2 and not any("[a]ll" in str(q) for q in asked)
+    assert ["signature" in body for _, body in sent] == [False, True]

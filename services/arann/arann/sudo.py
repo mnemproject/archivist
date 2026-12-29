@@ -223,9 +223,12 @@ def call_params(rec: dict) -> dict:
 
 
 def checkable(rec: dict) -> bool:
-    """Can `already_done` read this act's result on chain? Only then is a stale `signing` act claimed again."""
+    """May a stale `signing` act be claimed again? When `already_done` can read its result on chain; and a runtime
+    upgrade, which the first submit's nonce alone settles (`sign`): signed again only with that nonce, one can land."""
     call = rec.get("call") or {}
     key = (call.get("module"), call.get("function"))
+    if key == ("System", "set_code"):
+        return True
     if key == ("Balances", "transfer_keep_alive"):
         return (rec.get("expect") or {}).get("free_at_least") is not None
     return key in (("Metarium", "force_add_node_to_scribe_set"), ("Metarium", "force_add_node_to_custodian_set"))
@@ -343,8 +346,9 @@ def sign(m: Any, act_id: str, *, words: Callable[[], str], ask: Callable[[str], 
         params = call_params(rec)
         if signers is None:
             from .cli import _signers_from_words as signers
+        from .keys import BOTH
         keys = signers(m, words())                     # the words live only inside this call
-        kp = next((k for addr, (role, k) in keys.items() if role == "sudo" and addr == rec["signer"]), None)
+        kp = next((k for addr, (role, k) in keys.items() if role in ("sudo", BOTH) and addr == rec["signer"]), None)
         keys = None
         if kp is None:
             say("sudo: those words do not hold this act's sudo key; nothing was signed")

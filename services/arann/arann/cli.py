@@ -1,5 +1,6 @@
 """arann — run your own mnem.
 
+    arann ui      [--port 8000]     open the Archivist page: your deployments, their services and updates
     arann init    <deployment>      copy the local manifest template into the deployment folder
     arann doctor  <deployment>      can this machine run it?
     arann fetch   <deployment>      download + checksum-verify the toolchain
@@ -21,6 +22,7 @@
                                     `arann keep <deployment> tick` every 5 minutes, which runs
                                     `arann up --resident` unless the deployment was stopped (--json for status)
     arann adopt   <deployment> <tool> <path>   install a locally built binary (until releases publish it)
+    arann chain build <deployment>  build the node and runtime in your Google Cloud project, on a temporary VM
     arann chain init <deployment>   make YOUR chain from your recovery phrase (read from stdin or
                                     --phrase-file; never from the command line)
     arann chain info <deployment>   genesis, best and finalized block, sudo — and the genesis check
@@ -30,7 +32,7 @@
                                     chain, start everything, found, check recovery. Later runs continue
                                     where it stopped: arann begin <deployment> --existing
     arann chain reset <deployment> --confirm <deployment>   start the chain over after a founding that
-                                    could not finish (spec, keys and vaults stay)
+                                    could not finish (spec stays, its keys are set aside)
     arann invite  <deployment>      an invite link to the archive's own intake (intake.local); you admit
                                     or decline whoever uses it
     arann init <deployment> --refresh   rewrite arann.yaml from this arann's template (keeps its ports)
@@ -50,6 +52,12 @@
     arann pause|resume <deployment> <service>…   hold services back (a move's switch-over)
     arann pause|resume <deployment> --target gcp [--plan]   stop / start the whole cloud side (node VM, Cloud
                                     Run, App Engine), each on your yes; disks, buckets and Datastore are kept
+    arann home | checklist <deployment> [--json]   this computer's archives; one cloud archive's services and what each needs
+    arann new <name> --project ID --region R --yes   set up a cloud archive here; makes nothing in Google Cloud
+    arann install|update <deployment> <service>|--all --yes, rollback <deployment> <service> --yes   one service of the
+                                    checklist at a time; exit 3 at a step only you can do (arann/checklist.py)
+    arann copies <deployment> [status --json | connect | setup | copy <disk> --yes]   copies of a cloud archive on your own
+                                    encrypted hard disks (arann/diskcopies.py)
     arann backup <deployment> target <folder>|now [--stop]|status|verify   the custody part (vaults, keyring,
                                     secrets, founding record, chainspec, manifest, node keys) and the data part
                                     (chain database, object store, datastore; copied at rest: --stop stops and
@@ -82,7 +90,8 @@ import subprocess
 
 from . import chain, controller, doctor, ports, secretstore, toolchain
 from .backends import Backend, BackendError, SessionBackend, label_for, resident_backend
-from .manifest import Manifest, ManifestError, host_platform, load, parse, tool_bin, valid_deployment
+from .manifest import (Manifest, ManifestError, host_platform, load, parse, read_yaml, tool_bin,
+                       valid_deployment)
 from .upgrade import Locked as _UpgradeLocked, upgrade_lock
 
 STATE = "arann-state.json"
@@ -513,7 +522,7 @@ def _signers_from_words(m, phrase: str) -> dict:
     from . import chain as ch
     from . import found as fnd
     from . import newside
-    from .keys import _normal
+    from .keys import BOTH, SINGLE, _normal, authority_of
     record = fnd.Places(m.data).record()
     if not record:
         raise SystemExit(f"sign: {m.deployment} has no founding record on this machine")
@@ -525,6 +534,8 @@ def _signers_from_words(m, phrase: str) -> dict:
         raise SystemExit(f"sign: {m.deployment}'s chain is not answering ({type(e).__name__}); arann up {m.deployment}")
     try:
         _, cust = newside.check_words(record, phrase, chain_sudo=chain_sudo)
+        if authority_of(record) == SINGLE:       # one key is both: it signs either way
+            return {cust.ss58_address: (BOTH, cust)}
         sudo = Keypair.create_from_uri(_normal(phrase) + "//sudo", ss58_format=42)
     except newside.NewSideError as e:
         raise SystemExit(f"sign: {e}") from None
@@ -646,6 +657,7 @@ def cmd_sign(a) -> int:
                 print(f"\n  {tools.get(run, '?')}: {job.get('what') or ('a chain call' if call else 'a message')}"
                       f"  — {role}, {'extrinsic ' + str(call)[:42] if call else job.get('kind')}"
                       f"{'  (from the custodian console)' if via is not _toolbox_call else ''}")
+                # "all" is for a custodian key that is only that: a one-key archive's also signs as sudo, so each is asked
                 if role == "custodian" and run in all_for:
                     answer = "y"
                 else:
@@ -680,11 +692,13 @@ def cmd_console(a) -> int:
     rest = list(getattr(a, "rest", []) or [])
     wants_help = any(r in ("-h", "--help") and (i == 0 or rest[i - 1] != "--name") for i, r in enumerate(rest))
     a.value = None
-    if a.action in ("source", "converge"):       # one value, and no option
-        what = "<mnem-cloud checkout>" if a.action == "source" else "<mnem-cloud commit, 40 hex>"
+    if a.action in ("source", "converge", "acts"):       # one value, and no option
+        what = {"source": "<mnem-cloud checkout>", "converge": "<mnem-cloud commit, 40 hex>", "acts": "on|off"}[a.action]
         if wants_help:
             print(f"usage: arann console {m.deployment} {a.action} {what}\n\n"
                   + ("the mnem-cloud checkout upgrades build the console from" if a.action == "source" else
+                     "let the console act on what an owner approves in it, signed with the custodian key (restarts its "
+                     "services), or stop it" if a.action == "acts" else
                      "move the console to this mnem-cloud commit (build, switch, restart; put back on failure)"))
             return 0
         options = [r for r in rest if r.startswith("-")]
@@ -722,7 +736,7 @@ def cmd_console(a) -> int:
         a.owner = (a.owner or []) + (o.owner or [])
         a.commit, a.purge, a.json = o.commit or a.commit, o.purge or a.purge, o.json or a.json
     takes = {"install": ("owner", "commit"), "uninstall": ("purge",), "status": ("json",), "source": (),
-             "converge": ()}
+             "converge": (), "acts": ()}
     if a.action in takes:                        # an option another action takes is refused, never ignored
         foreign = [f"--{f}" for f in ("owner", "commit", "purge", "json")
                    if f not in takes[a.action] and getattr(a, f, None)]
@@ -740,11 +754,12 @@ def cmd_console(a) -> int:
         why = _console.stale(m.data)
         out = {"installed": bool(rec), "commit": (rec or {}).get("commit"), "stale": why,
                "url": f"http://127.0.0.1:{port}" if (rec and port) else None,
-               "adopted": [b.get("commit") for b in builds]}
+               "adopted": [b.get("commit") for b in builds], "acts": bool(rec) and _console.acts_on(m.data)}
         if a.json:
             print(json.dumps(out))
         elif rec:
             print(f"  custodian console {rec['commit'][:12]} installed; {out['url'] or 'no port (arann init --refresh)'}")
+            print(f"  its acts are {'ON' if out['acts'] else 'off'} (arann console {m.deployment} acts on|off)")
             if why:
                 print(f"  {why.replace('<dep>', m.deployment)}")
         else:
@@ -788,11 +803,17 @@ def cmd_console(a) -> int:
         except Exception as e:  # noqa: BLE001 — ConsoleError, LaunchError: sentences without values
             print(f"console: {e}", file=sys.stderr)
             return 1
+    if a.action == "acts" and a.value not in ("on", "off"):
+        print(f"console: arann console {m.deployment} acts on|off", file=sys.stderr)
+        return 1
     if a.action in ("source", "converge") and not getattr(a, "value", None):
         print(f"console: {a.action} needs a value (arann console {m.deployment} {a.action} "
               f"{'<mnem-cloud checkout>' if a.action == 'source' else '<commit>'})", file=sys.stderr)
         return 1
     try:
+        if a.action == "acts":
+            _console.acts(m, a.value == "on")
+            return 0
         if a.action == "source":
             _console.set_source(m, Path(a.value))
             print(f"  upgrades build the console from {_console.source_checkout(m)}")
@@ -964,15 +985,21 @@ def cmd_ports(a) -> int:
 
 def _gcp_settings(a):
     """GcpSettings from spec.gcp in the deployment's arann.yaml, with the command line winning."""
-    import yaml as _yaml
-
     from . import gcprender as gr
-    spec = (_yaml.safe_load(manifest_path(a.deployment).read_text()) or {}).get("spec")
+    spec = (read_yaml(manifest_path(a.deployment).read_text()) or {}).get("spec")
     raw = spec.get("gcp") if isinstance(spec, dict) else None
     binary = None
     if getattr(a, "node_binary", None):
         url, _, sha = a.node_binary.partition("#")
         binary = gr.NodeBinary(url, sha)
+    elif not ((raw or {}).get("node") or {}).get("binary"):
+        from . import nodebuild                      # the node built with this chain's own genesis (arann chain build)
+        try:
+            made = nodebuild.chain_build(data_dir(a.deployment) / "chain")
+        except RuntimeError as e:
+            raise gr.RenderError(str(e)) from None
+        if made and (a.project or (raw or {}).get("project")) == made["project"]:
+            binary = gr.NodeBinary(made["node"], made["node_sha256"])
     return gr.GcpSettings.from_spec(raw, project=a.project, region=a.region, zone=a.zone,
                                     machine_type=getattr(a, "machine_type", None), node_binary=binary)
 
@@ -1021,11 +1048,12 @@ def _shared_with_console(cmd: list, s, run=None) -> Optional[str]:
 def cmd_doctor(a) -> int:
     m = open_manifest(a.deployment)
     if getattr(a, "target", "local") == "gcp":
-        from . import gcpdoctor
+        from . import gcpdoctor, gcptenant
         from .gcprender import RenderError
         try:
             checks = gcpdoctor.checks(m.deployment, _gcp_settings(a), gcpdoctor.gcloud,
-                                     console=_console_names(a))
+                                     console=_console_names(a),
+                                     **gcptenant.doctor_facts(m.data, _gcp_settings(a).project))
         except RenderError as e:
             print(f"doctor: {e}", file=sys.stderr)
             return 2
@@ -1068,8 +1096,9 @@ def cmd_doctor(a) -> int:
 def cmd_fetch(a) -> int:
     m = open_manifest(a.deployment)
     try:
-        toolchain.fetch_all(m)
-    except toolchain.ToolchainError as e:
+        # a chain made from a build in the person's project needs no node built for this machine
+        toolchain.fetch_all(m, without=frozenset({"metarium-node"}) if _finished_build(m) else frozenset())
+    except (toolchain.ToolchainError, _apply_error()) as e:
         print(f"fetch failed: {e}", file=sys.stderr)
         return 1
     return 0
@@ -1263,7 +1292,9 @@ def cmd_room(a) -> int:
     from . import found as fnd
     m = open_manifest(a.deployment)
     try:
-        out = fnd.write_room_join(data=m.data, content_index=_local_url(m, "index"), media=_local_url(m, "media"))
+        # an index on Google Cloud has no port here (the chain and the media server do: the tunnel and the proxy)
+        index = m.exports["ARANN_INDEX_URL"] if "ARANN_INDEX_URL" in m.exports else _local_url(m, "index")
+        out = fnd.write_room_join(data=m.data, content_index=index, media=_local_url(m, "media"))
     except (fnd.FoundError, NotReady) as e:
         print(f"room: {e}", file=sys.stderr)
         return 1
@@ -1658,26 +1689,195 @@ def _read_phrase(a) -> str:
 
 
 def cmd_chain_init(a) -> int:
-    from .keys import derive, validator_seeds
+    from .keys import SINGLE, SPLIT, derive, validator_seeds
     m = open_manifest(a.deployment)
-    tool = m.toolchain.get("metarium-node")
-    if tool is None or not toolchain.is_installed(m.tools_dir, tool, host_platform()):
-        print(f"the metarium-node binary is not installed — arann fetch {m.deployment} says how", file=sys.stderr)
-        return 1
+    authority = SINGLE if a.one_key else SPLIT
+    if a.one_key:
+        from .gcpplace import CONTENT_PLANE
+        where = {sv.name: sv.where for sv in m.services}
+        here = [n for n in ("chain", *CONTENT_PLANE) if where.get(n) != "gcp"]
+        if here:
+            print("chain init: one key for custodian and sudo is only for an archive that runs on Google Cloud, and "
+                  f"this one keeps {', '.join(here)} on this machine. Nothing was made", file=sys.stderr)
+            return 1
     try:
-        phrase = _read_phrase(a)
-        keys = derive(phrase)
+        if a.new and (m.data / "chain" / "spec.raw.json").exists():       # before any words are made or shown
+            print(f"{m.deployment} already has its chain and its recovery words; nothing was made", file=sys.stderr)
+            return 1
+        made = chain.Paths(m.data / "chain")
+        if a.one_key and chain.public_record(made).get("authority") == SINGLE:      # made before its record kept the address
+            added = chain.add_runtime_address(made, derive(_read_phrase(a), authority=SINGLE))
+            print(f"{m.deployment} already has its chain. " + (
+                "The address its access watcher signs with is now in its record; no key changed" if added else
+                "Its record is complete; nothing was changed"))
+            return 0
+        source = _chain_source(m, a)                              # what makes the chain: also before any words
+        if source is None:
+            return 1
+        if a.new:
+            phrase = _new_words(f"arann chain init {m.deployment}{' --one-key' if a.one_key else ''} --new")
+            if phrase is None:
+                return 1
+        else:
+            phrase = _read_phrase(a)
+        if a.one_key and len(phrase.split()) != 24:
+            print("chain init: an archive made with one key needs 24 recovery words. Nothing was made", file=sys.stderr)
+            return 1
+        keys = derive(phrase, authority=authority)
         seeds = validator_seeds(phrase)
         del phrase                      # (only drops this name; the keystore never receives the phrase)
-        paths = chain.init(node=tool_bin(m.tools_dir, tool, host_platform()), root=m.data / "chain",
-                           deployment=m.deployment, seeds=seeds, keys=keys)
-    except (ValueError, chain.ChainError, OSError) as e:
+        paths = chain.init(root=m.data / "chain", deployment=m.deployment, seeds=seeds, keys=keys, **source)
+    except (ValueError, RuntimeError, OSError) as e:         # ChainError, ApplyError and JournalError are RuntimeErrors
         print(f"chain init failed: {e}", file=sys.stderr)
         return 1
+    except subprocess.TimeoutExpired:
+        return _google_slow("chain init")
+    except KeyboardInterrupt:
+        return _build_stopped("chain init", m)
     print(f"made {paths.raw}")
-    print(f"  sudo       {keys.sudo_address}   (your //sudo key — not stored on this machine)")
+    print(f"  sudo       {keys.sudo_address}   "
+          + ("(the custodian: one key for both, as on a hosted archive)" if a.one_key
+             else "(your //sudo key — not stored on this machine)"))
     print(f"  validator  {keys.validator_address}   (its seeds alone are in the node's keystore)")
-    print(f"start it with: arann up {m.deployment}")
+    print(f"next: copy your keys to an encrypted disk: arann install {m.deployment} keys-backup" if a.one_key
+          else f"start it with: arann up {m.deployment}")
+    return 0
+
+
+def _apply_error():
+    from .gcpapply import ApplyError
+    return ApplyError
+
+
+def _build_stopped(what: str, m: Manifest) -> int:
+    from . import nodebuild
+    vm = any(j.state != "done" for j in nodebuild.jobs(m.data))
+    print(f"\n{what}: stopped. No chain was made or changed. "
+          + ("The temporary VM carries on; run the same command again to continue" if vm else "To start over, run the same command again"),
+          file=sys.stderr)
+    return 130
+
+
+def _google_slow(what: str) -> int:
+    print(f"{what}: gcloud did not answer in time. Nothing is lost: run the same command again to continue", file=sys.stderr)
+    return 1
+
+
+def _build_apply(m: Manifest, console):
+    """The Apply a build VM's plan runs through: the doctor, a yes for each item, the journal. `console`: whether the
+    self-host console half shares the project NOW (`_console_names`), which the doctor must know."""
+    from . import gcpapply, gcpdoctor, gcptenant
+
+    def make(plan, *, builder):
+        if not sys.stdin.isatty():
+            raise gcpapply.ApplyError("this makes a temporary VM in your Google Cloud project and asks for your yes "
+                                      "first; run it in a terminal")
+        doctor = lambda removing=frozenset(): gcpdoctor.checks(  # noqa: E731
+            plan.deployment, plan.settings, gcpdoctor.gcloud, removing=removing, console=console,
+            **gcptenant.doctor_facts(m.data, plan.settings.project))
+        return gcpapply.Apply(plan, data=m.data, chain_root=m.data / "chain", ask=_one_yes(plan), doctor=doctor, builder=builder)
+    return make
+
+
+def _one_yes(plan, ask=None):
+    """One question for the whole build, not one for each of its small steps: what it makes, and the most it can cost."""
+    said: list = []
+
+    def answer(_item: str) -> bool:
+        if not said:
+            costs = [i.once_usd for i in plan.items]
+            price = ("What it costs is not known for this machine or region" if None in costs else
+                     f"It costs {'about' if any(i.once_about for i in plan.items) else 'at most'} US${sum(costs):.2f}, once")
+            said.append((ask or _yes)("\n".join(
+                [f"Building your chain's program in {plan.settings.project} takes these steps:", *(f"  - {i.title}" for i in plan.items),
+                 f"{price}. The machine is deleted when it is done.",
+                 f"(The exact commands: arann chain build {plan.deployment} --plan)", "Run them all?"])))
+        return said[0]
+    return answer
+
+
+def _finished_build(m: Manifest):
+    """The newest finished build a chain for Google Cloud can be made from: of the commit this deployment pins, under
+    this chain's name. None: the chain runs here, or nothing was built."""
+    from . import nodebuild
+    tool = m.toolchain.get("metarium-node")
+    if tool is None or _written_chain_where(m.deployment) != "gcp":
+        return None
+    done = [j for j in nodebuild.jobs(m.data) if j.state == "done" and (j.commit, j.spec_name) == (tool.version, m.deployment)]
+    return done[-1] if done else None
+
+
+def _built_node(m: Manifest, a):
+    """`_finished_build` as `chain.init`'s `remote`, or None."""
+    from . import nodebuild
+    job = _finished_build(m)
+    if job is None:
+        return None
+    apply = _build_apply(m, _console_names(a))
+    return nodebuild.Remote(m.data, job, lambda raw, spec: nodebuild.run_job(m, raw, spec=spec, apply=apply))
+
+
+def _chain_source(m: Manifest, a) -> Optional[dict]:
+    """What `chain.init` makes the chain with, for `chain init` and `begin` alike: {node, remote}. None, said, when there
+    is neither a build nor a node here."""
+    remote = _built_node(m, a)
+    if remote is not None:
+        return {"node": None, "remote": remote}
+    tool = m.toolchain.get("metarium-node")
+    if tool is not None and toolchain.is_installed(m.tools_dir, tool, host_platform()):
+        return {"node": tool_bin(m.tools_dir, tool, host_platform()), "remote": None}
+    print(f"the metarium-node binary is not installed — arann fetch {m.deployment} says how"
+          + (f"; or have it built in your Google Cloud project: arann chain build {m.deployment}"
+             if _written_chain_where(m.deployment) == "gcp" else ""), file=sys.stderr)
+    return None
+
+
+def cmd_chain_build(a) -> int:
+    """Build the chain's node and runtime from Metarium's source on a temporary VM in the person's project. It changes
+    no chain: an existing one keeps the runtime and node it has."""
+    from . import gcprender as gr, nodebuild
+    m = open_manifest(a.deployment)
+    try:
+        root = m.data / "chain"
+        made = nodebuild.chain_build(root)
+        name = a.spec_name or (made or {}).get("spec_name")
+        if name is None and chain.Paths(root).raw.exists():
+            print("chain build: this chain was not made from a build, so say its runtime's own name with --spec-name "
+                  "(the spec_name its RPC answers to state_getRuntimeVersion). A runtime under another name cannot "
+                  "upgrade it", file=sys.stderr)
+            return 2
+        settings = _gcp_settings(a)
+        tool = m.toolchain.get("metarium-node")
+        job = nodebuild.build_job(m.data, settings, deployment=m.deployment, spec_name=name or m.deployment,
+                                  commit=a.commit or (tool.version if tool else ""), machine_type=a.build_machine_type)
+        already = job.state == "done"
+        if a.plan:
+            print(f"already built: {job.id}" if already else nodebuild.plan(m, job).render())
+            return 0
+        job = nodebuild.run_job(m, job, apply=_build_apply(m, _console_names(a)))
+    except (gr.RenderError, RuntimeError, OSError) as e:
+        print(f"chain build: {e}", file=sys.stderr)
+        return 1
+    except subprocess.TimeoutExpired:
+        return _google_slow("chain build")
+    except KeyboardInterrupt:
+        return _build_stopped("chain build", m)
+    rec = nodebuild.record(m.data, job)
+    print(f"{'already built' if already else 'built'} {job.id}: Metarium {rec['commit']}, chain {rec['spec_name']}, runtime {rec['spec_version']}")
+    print(f"  node     {job.url('node')}#{rec['files']['node']['sha256']}")
+    print(f"  runtime  {nodebuild.folder(m.data, job.id) / nodebuild.WASM}  (blake2-256 {rec['wasm_blake2_256']})")
+    if chain.Paths(root).raw.exists():
+        print("Your chain was not changed.")
+    elif _written_chain_where(m.deployment) != "gcp":
+        print(f"next: set services.chain.where to gcp in {manifest_path(m.deployment)}, then arann chain init "
+              f"{m.deployment} (it uses a build only for a chain that runs on Google Cloud)")
+    elif tool is None or (job.commit, job.spec_name) != (tool.version, m.deployment):
+        print(f"next: arann chain build {m.deployment} --project {job.project}\n"
+              f"  (without --commit or --spec-name: arann chain init makes {m.deployment} only from a build of the "
+              f"commit arann.yaml pins, named {m.deployment})")
+    else:
+        # a new cloud archive has one key (checklist.py says the same): without --one-key it would be made with two
+        print(f"next: arann chain init {m.deployment} --one-key --new")
     return 0
 
 
@@ -1908,23 +2108,59 @@ class NotReady(Exception):
     """A precondition a person can fix (the message says how)."""
 
 
-def _ours_and_running(m: Manifest) -> "chain.Info":
+def _ours_and_running(m: Manifest, *, tries: int = 1) -> "chain.Info":
+    """`tries`: how often to ask before giving up. Reads only, so asking again is safe."""
+    import time
     paths = chain.Paths(m.data / "chain")
-    try:
-        got = chain.info(chain_rpc(m))
-    except Exception as e:  # noqa: BLE001
-        raise NotReady(f"the chain is not answering ({e}) — run: arann up {m.deployment}") from None
+    for left in reversed(range(tries)):
+        try:
+            got = chain.info(chain_rpc(m))
+            break
+        except Exception as e:  # noqa: BLE001
+            if not left:
+                raise NotReady(f"the chain is not answering ({e}) — run: arann up {m.deployment}") from None
+            time.sleep(1)
     if not chain.is_ours(paths, got) or chain.recorded_genesis(paths) != got.genesis:
         raise NotReady(f"the chain answering is not {m.deployment}'s, or its genesis is not recorded yet — "
                        f"run: arann up {m.deployment}")
     return got
 
 
+#: how often the chain is asked before a founding, a second apart when it is on Google Cloud. It must answer every time
+STEADY = 20
+
+
+def _steady(m: Manifest) -> None:
+    """A founding signs its records one after another and cannot be resumed: one that is cut off means a new chain. So a
+    connection that drops now (a phone's hotspot, a weak wifi) is refused before it begins. Reads only. One that has begun
+    or is finished is left to the founding's own refusal."""
+    import time
+
+    from . import found as fnd, gcpplace
+    places, placed = fnd.Places(m.data), gcpplace.read(m.data)
+    if places.started.exists() or places.founding.exists():
+        return
+    away = bool(placed and "chain" in placed["to_gcp"])
+    _ours_and_running(m, tries=3)
+    if away:
+        print("  checking your connection to the chain (about a minute) …", flush=True)
+    for n in range(STEADY):
+        try:
+            chain.rpc(chain_rpc(m), "system_health")
+        except Exception as e:  # noqa: BLE001
+            how = ("Use a steadier connection (not a phone's hotspot)" if away else
+                   f"See what the chain says (arann logs {m.deployment} chain)")
+            raise NotReady(f"the chain stopped answering ({e}, at try {n + 1} of {STEADY}). A founding cannot be resumed if it "
+                           f"is cut off, so it was not begun and nothing was signed. {how}, then run it again") from None
+        if away:
+            time.sleep(1)
+
+
 def _check_words(m: Manifest, phrase: str) -> None:
     """Words supplied for an EXISTING deployment must be its words: their //sudo is the chain's sudo."""
-    from .keys import derive
+    from .keys import authority_of, derive
     public = chain.public_record(chain.Paths(m.data / "chain"))
-    if public and derive(phrase).sudo_address != public.get("sudo"):
+    if public and derive(phrase, authority=authority_of(public)).sudo_address != public.get("sudo"):
         raise NotReady("those words are not this archive's — their sudo is not the chain's sudo")
 
 
@@ -1974,12 +2210,14 @@ def _placed_store(m: Manifest):
 
 def _do_found(m: Manifest, phrase: str) -> int:
     from . import found as fnd
-    got = _ours_and_running(m)
-    _check_words(m, phrase)
+    from .keys import authority_of
+    got = _ours_and_running(m, tries=5)          # the words are typed: one lost answer does not ask for them again
     rpc_ws = m.exports.get("MNEM_RPC", "ws://127.0.0.1:9944")
     try:
+        _check_words(m, phrase)
         with fnd.exported(dict(m.exports), unset=_dropped(m)):
             rec = fnd.found(deployment=m.deployment, data=m.data, rpc_ws=rpc_ws, genesis=got.genesis,
+                            authority=authority_of(chain.public_record(chain.Paths(m.data / "chain"))),
                             phrase=phrase, tick_url=tick_url_for(m), placed_store=_placed_store(m))
     except (fnd.FoundError, ValueError) as e:
         print(f"found failed: {e}", file=sys.stderr)
@@ -1987,6 +2225,33 @@ def _do_found(m: Manifest, phrase: str) -> int:
     print(f"  founded: sudo {rec['sudo_addr']}, custodian {rec['custodian_addr']}")
     print(f"  vault identity: {rec['vault_identity']}")
     return _recover(m, phrase)
+
+
+def _seat_runtime(m: Manifest, phrase: str) -> int:
+    """A one-key archive whose founding stopped before its runtime key was seated: seat it now (idempotent)."""
+    from . import found as fnd
+    _ours_and_running(m)
+    try:
+        did = fnd.finish_runtime(data=m.data, phrase=phrase, rpc_ws=m.exports.get("MNEM_RPC", "ws://127.0.0.1:9944"))
+    except (fnd.FoundError, ValueError) as e:
+        print(f"runtime key: {e}", file=sys.stderr)
+        return 1
+    print(f"  runtime key seated on channels {', '.join(map(str, did['seated'])) or '(already)'}")
+    return 0
+
+
+def _make_directory(m: Manifest, phrase: str) -> int:
+    """A one-key archive whose founding stopped before its people directory was made: finish it (safe to run again)."""
+    from . import found as fnd
+    _ours_and_running(m)
+    try:
+        with fnd.exported(dict(m.exports), unset=_dropped(m)):
+            did = fnd.finish_directory(data=m.data, phrase=phrase, rpc_ws=m.exports.get("MNEM_RPC", "ws://127.0.0.1:9944"))
+    except (fnd.FoundError, ValueError) as e:
+        print(f"people directory: {e}", file=sys.stderr)
+        return 1
+    print(f"  people directory: channel {did['channel_id']}")
+    return 0
 
 
 def _repair_vault(m: Manifest, phrase: str) -> int:
@@ -2004,14 +2269,18 @@ def _repair_vault(m: Manifest, phrase: str) -> int:
 def _guarded(fn, *args) -> int:
     try:
         return fn(*args)
-    except NotReady as e:
+    except (NotReady, ValueError) as e:       # ValueError: words or a record that are not what they should be
         print(str(e), file=sys.stderr)
         return 1
 
 
 def cmd_found(a) -> int:
     m = open_manifest(a.deployment)
-    return _guarded(_do_found, m, _phrase_for(a))
+
+    def run() -> int:
+        _steady(m)                          # before the words are asked for, and before anything is signed
+        return _do_found(m, _phrase_for(a))
+    return _guarded(run)
 
 
 def cmd_recovery_check(a) -> int:
@@ -2040,8 +2309,8 @@ def cmd_chain_reset(a) -> int:
               f"--side gcp, A7.7), then apply and found again", file=sys.stderr)
         return 1
     if a.confirm != m.deployment:
-        print(f"this deletes {m.deployment}'s chain database and its founding state (the chain spec, your "
-              f"keys and vaults stay). To go ahead, re-run with --confirm {m.deployment}", file=sys.stderr)
+        print(f"this deletes {m.deployment}'s chain database and its founding state. The chain spec stays, and the "
+              f"keys this founding made are set aside, not deleted. To go ahead, re-run with --confirm {m.deployment}", file=sys.stderr)
         return 1
     try:
         b = backend_for(m)
@@ -2059,7 +2328,8 @@ def cmd_chain_reset(a) -> int:
         return 1
     done = fnd.reset_founding(m.data, m.data / "chain", chain_id)
     for line in done:
-        print(f"  removed {line}")
+        print(f"  {line}" if "could not be read" in line else f"  set aside {line}" if " -> " in line
+              else f"  removed {line}")
     print(f"reset. Start again with: arann begin {m.deployment} --existing")
     return 0
 
@@ -2091,14 +2361,40 @@ def _show_words(words: list[str]) -> None:
         print("\033[?1049l", end="", flush=True)
 
 
+def _new_words(again: str) -> Optional[str]:
+    """New recovery words, shown on this terminal once and proved written down. None (said why) when they were not:
+    the words then exist nowhere, and nothing was made from them."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(f"{again} shows your new 24 words, so it needs a real terminal. Run it in a terminal, or bring "
+              "existing words instead.", file=sys.stderr)
+        return None
+    from content.seed_words import new_mnemonic
+    phrase = new_mnemonic()                       # 24 words (content.seed_words.MNEMONIC_WORDS)
+    words = phrase.split()
+    _show_words(words)
+    print("Type back three of your words to show they are written down:")
+    if not _confirm_words(words):
+        print(f"Those did not match. Nothing was made; run `{again}` again for new words.", file=sys.stderr)
+        return None
+    return phrase
+
+
 def _config_step(m, a) -> Optional[int]:
     """P6b: setup's first question, where each service runs. None means carry on with the local first run. With no
     `--preset` an interactive run is OFFERED the choice (Enter skips it); a script is not asked. Only preset 1 can be run
     here: a cloud preset is shown with its PLANNED steps and nothing is written or started. The record is written by
     `archconfig.apply_setup` only, on the person's yes bound to the plan's digest."""
-    from . import archconfig as ac
+    from . import archconfig as ac, gcpplace
     tty = bool(sys.stdin.isatty() and sys.stdout.isatty())
     preset = getattr(a, "preset", None)
+    if _written_chain_where(m.deployment) == "gcp":        # its own settings say where it runs: nothing to choose
+        why = ("so there is no preset to choose" if preset else "so its services are installed first, one at a time"
+               if gcpplace.read(m.data) is None else "")
+        if why:
+            print(f"begin: {m.deployment} runs in Google Cloud, {why}. See what comes next with: arann checklist "
+                  f"{m.deployment}", file=sys.stderr)
+            return 1
+        return None
     try:
         cur = ac.read(m.data)
         if cur is not None:
@@ -2193,33 +2489,27 @@ def cmd_begin(a) -> int:
               f"arann begin {m.deployment} --existing", file=sys.stderr)
         return 1
     else:
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            print("begin shows your new 24 words, so it needs a real terminal. Run it in a terminal, or bring "
-                  "existing words with --existing.", file=sys.stderr)
-            return 1
-        from content.seed_words import new_mnemonic
-        phrase = new_mnemonic()                       # 24 words (content.seed_words.MNEMONIC_WORDS)
-        words = phrase.split()
-        _show_words(words)
-        print("Type back three of your words to show they are written down:")
-        if not _confirm_words(words):
-            print("Those did not match. Nothing was made; run `arann begin` again for new words.", file=sys.stderr)
+        phrase = _new_words("arann begin")
+        if phrase is None:
             return 1
 
     steps = [("fetch", lambda: cmd_fetch(a))]
     if not has_chain:
         def _init() -> int:
             from .keys import derive, validator_seeds
-            tool = m.toolchain.get("metarium-node")
-            if tool is None or not toolchain.is_installed(m.tools_dir, tool, host_platform()):
-                print("the metarium-node binary is not installed — see: arann fetch", file=sys.stderr)
-                return 1
             try:
-                p = chain.init(node=tool_bin(m.tools_dir, tool, host_platform()), root=m.data / "chain",
-                               deployment=m.deployment, seeds=validator_seeds(phrase), keys=derive(phrase))
-            except (ValueError, chain.ChainError, OSError) as e:
+                source = _chain_source(m, a)
+                if source is None:
+                    return 1
+                p = chain.init(root=m.data / "chain", deployment=m.deployment, seeds=validator_seeds(phrase),
+                               keys=derive(phrase), **source)
+            except (ValueError, RuntimeError, OSError) as e:
                 print(f"chain init failed: {e}", file=sys.stderr)
                 return 1
+            except subprocess.TimeoutExpired:
+                return _google_slow("begin")
+            except KeyboardInterrupt:
+                return _build_stopped("begin", m)
             print(f"  chain spec made: {p.raw}")
             return 0
         steps.append(("chain", _init))
@@ -2233,8 +2523,14 @@ def cmd_begin(a) -> int:
         steps.append(("vault", lambda: _repair_vault(m, phrase)))
     steps.append(("up", lambda: cmd_up(a)))
     if not record:
-        steps.append(("found", lambda: _do_found(m, phrase)))
+        steps.append(("found", lambda: _steady(m) or _do_found(m, phrase)))
         steps.append(("services", lambda: cmd_up(a)))     # the services that waited for the founding
+    elif fnd.needs_runtime(record) or fnd.needs_directory(record):
+        if fnd.needs_runtime(record):
+            steps.append(("runtime key", lambda: _seat_runtime(m, phrase)))
+        if fnd.needs_directory(record):
+            steps.append(("people directory", lambda: _make_directory(m, phrase)))
+        steps.append(("recovery", lambda: _recover(m, phrase)))
     elif not (record.get("recovery") or {}).get("ok"):
         steps.append(("recovery", lambda: _recover(m, phrase)))
     steps.append(("room", lambda: _room_step(a)))   # the local join the Reading Room reads (A6)
@@ -2344,7 +2640,8 @@ def _system_index_version(m):  # pragma: no cover — assembles the index folder
     s = gr.GcpSettings.from_spec(_gcp_spec(m.deployment), project=placement.get("project"), region=placement.get("region"),
                                  zone=placement.get("zone"))
     with tempfile.TemporaryDirectory(prefix="arann-index-") as d:
-        return version_id(gcpbuild.assemble(Path(d), deployment=m.deployment, settings=s))
+        return version_id(gcpbuild.assemble(Path(d), deployment=m.deployment, settings=s,
+                                            pusher=gcpbuild.index_pusher(m.data)))
 
 
 def cmd_system(a) -> int:
@@ -2693,14 +2990,18 @@ def cmd_apply(a) -> int:
             return 2
         else:
             plan = gr.render(m, settings, all_to_gcp=(target == "gcp"))
+        if a.only:                                   # one service of the checklist: the same items `arann install` runs
+            from . import checklist
+            plan = checklist.row_plan(plan, a.only)
         console = _console_names(a)
         doctor = None
         if console is not None:
             # self-host (one project for both halves, Q9): the console half may already be there, so the doctor
             # apply runs first must accept its services and the buckets Google makes for App Engine
-            from . import gcpdoctor
+            from . import gcpdoctor, gcptenant
             doctor = (lambda removing=frozenset(): gcpdoctor.checks(plan.deployment, plan.settings, gcpdoctor.gcloud,
-                                                                     removing=removing, console=console))
+                                                                     removing=removing, console=console,
+                                                                     **gcptenant.doctor_facts(m.data, plan.settings.project)))
         run = gcpapply.Apply(plan, data=m.data, chain_root=m.data / "chain", ask=_yes, doctor=doctor,
                              shared=(lambda cmd: _shared_with_console(cmd, plan.settings)) if console is not None else None,
                              phrase=lambda: getpass.getpass("your recovery words (12 or 24, not shown): "),
@@ -2709,11 +3010,101 @@ def cmd_apply(a) -> int:
                              # a populated system service is never deployed from the checkout (PR I2 review)
                              system=lambda: _system_view(m))
         out = run.run_all()
-    except (gr.RenderError, gcpapply.ApplyError, jn_error(), gcpnode.NodeRecordError) as e:
+    except (gr.RenderError, gcpapply.ApplyError, jn_error(), gcpnode.NodeRecordError, *_checklist_errors(a)) as e:
         print(f"apply: {e}", file=sys.stderr)
         return 1
     print(f"apply {out['apply']}: {out['status']}" + (f"; ran {', '.join(out['ran'])}" if out["ran"] else ""))
     return 0
+
+
+def _checklist_errors(a) -> tuple:
+    if not getattr(a, "only", None):
+        return ()
+    from .checklist import ChecklistError
+    return (ChecklistError,)
+
+
+def cmd_checklist(a) -> int:
+    """What the local Archivist page reads and starts: home, checklist, install, update, rollback, new
+    (arann/checklist.py, arann/checklistrun.py). Exit 0 done, 3 at a step only the person can do, else a problem."""
+    from . import checklist as cl, checklistrun as cr
+    try:
+        if a.cmd == "home":
+            body = cl.home()
+            print(json.dumps(body) if a.json else "\n".join(
+                [f"Archivist {body['archivist']['version']}; Google account {body['google']['account'] or 'none'}"]
+                + [f"  {d['name']:<24} {d['services_well']} of {d['services_total']} running, "
+                   f"{d['state'].replace('_', ' ')}" for d in body["deployments"]]))
+            return 0
+        if a.cmd == "checklist":
+            if a.check:
+                cr.look_all(cr.Runner(a.deployment))
+            body = cl.checklist(cl.Archive.open(a.deployment))
+            print(json.dumps(body) if a.json else cl.render(body))
+            return 0
+        if a.cmd == "finish":
+            if not a.yes:
+                print("finish: nothing was changed. Say yes to it with --yes", file=sys.stderr)
+                return 2
+            return cr.finish(cr.Runner(a.deployment), a.step, a.state)
+        if a.cmd == "new":
+            if not a.yes:
+                print(f"new: sets up {a.name} on this computer for the Google project {a.project} ({a.region}); nothing is "
+                      f"made in Google Cloud. Re-run with --yes", file=sys.stderr)
+                return 2
+            print(f"wrote {cr.new(a.name, a.project, a.region, root=home())}")
+            return 0
+        if a.cmd != "rollback" and bool(a.service) == bool(a.all):
+            print(f"{a.cmd}: name one service, or --all", file=sys.stderr)
+            return 2
+        r = cr.Runner(a.deployment)
+        if a.cmd == "install" and a.service == "keys-backup" and not a.yes and sys.stdin.isatty():
+            try:
+                return cr.guide_backup(r, ask=input, arann=main)
+            except (KeyboardInterrupt, EOFError):          # Ctrl-C at a question: no traceback
+                print("\nStopped. Nothing is lost, and a copy that was already finished stays. Run this again when you are "
+                      "ready.")
+                return cr.YOUR_TURN
+        if not a.yes:
+            print(cl.render(cl.checklist(r.a)) + f"\n\n{a.cmd}: nothing was run. Say yes to it with --yes", file=sys.stderr)
+            return 2
+        if a.cmd == "install":
+            return cr.install(r, a.service, expect=a.expect)
+        if a.cmd == "update":
+            return cr.update(r, a.service, ["update", a.deployment, a.service or "--all", "--yes",
+                                            *(["--to", a.to] if a.to else [])], to=a.to, expect=a.expect)
+        return cr.rollback(r, a.service)
+    except (cr.Busy, _UpgradeLocked) as e:                # nothing was started: not a failure
+        print(f"{a.cmd}: {e}", file=sys.stderr)
+        return cr.BUSY if a.cmd == "update" else 1
+    except (cl.ChecklistError, jn_error()) as e:
+        print(f"{a.cmd}: {e}", file=sys.stderr)
+        return 1
+
+
+def cmd_copies(a) -> int:
+    """Copies of a cloud archive on the person's own hard disks (arann/diskcopies.py). `setup` prints; it erases nothing."""
+    from . import checklist as cl, diskcopies as dc
+    try:
+        if (a.action == "copy") != bool(a.volume):
+            print("copies: `copy` takes the name of one disk (arann copies " + a.deployment + "), and nothing else does",
+                  file=sys.stderr)
+            return 2
+        c = dc.Copies(a.deployment)
+        if a.action == "copy":
+            return c.copy(a.volume, yes=a.yes, checked=a.disk_checked)
+        if a.action != "status":
+            return c.connect() if a.action == "connect" else c.setup()
+        if a.check:
+            c.look()
+        body = c.status()
+        print(json.dumps(body) if a.json else dc.render(body))
+        return 0
+    except (cl.ChecklistError, jn_error()) as e:
+        print(f"copies: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130                                           # what was copied is recorded, and the next copy carries on
 
 
 def eval_env(m: Manifest) -> dict:
@@ -3023,6 +3414,11 @@ def _gcp_pause(a, verb: str) -> int:
     if not placement:
         print(f"{verb}: {m.deployment} has nothing placed on GCP (no gcp/placement.json)", file=sys.stderr)
         return 2
+    from . import checklist as cl, checklistrun as cr
+    stop = cr.in_the_way(m.data, verb, m.deployment)
+    if stop:
+        print(f"{verb}: {stop}", file=sys.stderr)
+        return 1
     run = gcppause.gcloud_runner(placement)
     try:
         rec = gcppause.read(m.data)
@@ -3030,7 +3426,8 @@ def _gcp_pause(a, verb: str) -> int:
         # the prices are read for a person; only the console's confirmed job (--expect: its sheet showed them) skips them
         s = gcppause.survey(placement, run, validators=vals, record=rec, audit=a.plan or not a.expect)
     except gcppause.PauseError as e:
-        print(f"{verb}: {e}", file=sys.stderr)
+        print(f"{verb}: " + (f"Google asks you to sign in again. Run: {cl.SIGN_IN}" if gcpplace.signin_hint(str(e)) else str(e)),
+              file=sys.stderr)
         return 1
     priced = s                                          # the survey that read the prices
     if a.plan:
@@ -3047,9 +3444,27 @@ def _gcp_pause(a, verb: str) -> int:
         return 1
     serving = lambda project, status: gcppause.app_serving(  # noqa: E731
         project, status, gcloud_bin=placement.get("gcloud") or "gcloud", account=placement.get("account"))
+    act = cr.Pausing(cl.Records(m.data), verb)
+    try:
+        with act.held():                               # outermost, as every action of the checklist takes it
+            stop = cr.in_the_way(m.data, verb, m.deployment)
+            if stop:
+                print(f"{verb}: {stop}", file=sys.stderr)
+                rc = 1
+            else:
+                rc = _gcp_pause_now(a, verb, m, placement, run, serving, vals, priced, a.expect or s.fingerprint(), act)
+            act.end(rc == 0)
+            return rc
+    except cl.ChecklistError as e:                     # another action holds the lock, or its record cannot be written
+        print(f"{verb}: {e}", file=sys.stderr)
+        return 1
+
+
+def _gcp_pause_now(a, verb: str, m, placement: dict, run, serving, vals, priced, shown: str, act) -> int:
+    """`_gcp_pause` after the yes, under the one-action lock."""
+    from . import checklist as cl, checklistrun as cr, gcppause
     from . import console as _console
     from . import upgrade as up
-    shown = a.expect or s.fingerprint()
     with contextlib.ExitStack() as held:
         try:
             # the locks `arann upgrade` takes, in its order (upgrade lock, then console lock): no upgrade, console
@@ -3079,16 +3494,24 @@ def _gcp_pause(a, verb: str) -> int:
         _write_estimate(m, priced)         # only a plan that is acted on (a refused one leaves the last estimate alone)
         try:
             if verb == "pause":
-                gcppause.pause(m.data, s, run=run, app_serving=serving)
+                gcppause.pause(m.data, s, run=run, app_serving=serving, on_part=act.on_part)
                 return 0
-            gcppause.resume(m.data, s, run=run, app_serving=serving)
+            gcppause.resume(m.data, s, run=run, app_serving=serving, on_part=act.on_part)
         except gcppause.PauseError as e:
             print(f"{verb}: {e}", file=sys.stderr)
             return 1
         except OSError as e:     # a write mid-change: what already changed is in the pause record
             print(f"{verb}: {e}; check `arann where {m.deployment}` for what changed", file=sys.stderr)
             return 1
-    return _wait_started(m, placement, timeout=a.wait)
+    act.silent = True                                  # everything is started: only the answer is missing now
+    if not cl.is_cloud(open_written(m.deployment)):
+        act.step("Waiting until the archive answers", 1, 1)
+        return _wait_started(m, placement, timeout=a.wait)
+    left = cr.answers_again(cr.Runner(m.deployment), act.step, timeout=a.wait)
+    if left:
+        print(f"{m.deployment} is started, but this does not answer yet: {', '.join(left)}. Look again with: arann checklist "
+              f"{m.deployment} --check", file=sys.stderr)
+    return 1 if left else 0
 
 
 def _wait_started(m: Manifest, placement: dict, *, timeout: float, sleep=None, clock=None, http=None) -> int:
@@ -3267,8 +3690,7 @@ def keeper_for(m: Manifest):
 
 
 def _gcp_spec(deployment: str) -> Optional[dict]:
-    import yaml as _yaml
-    spec = (_yaml.safe_load(manifest_path(deployment).read_text()) or {}).get("spec")
+    spec = (read_yaml(manifest_path(deployment).read_text()) or {}).get("spec")
     raw = spec.get("gcp") if isinstance(spec, dict) else None
     return raw if isinstance(raw, dict) else None
 
@@ -3277,6 +3699,7 @@ def cmd_upgrade(a) -> int:
     """S6 U3: `arann upgrade <dep> --plan | --apply --yes | --rollback --yes` (arann/upgrade.py)."""
     from . import installed as ins
     from . import upgrade as up
+    from . import zipinstall
     m = open_manifest(a.deployment)
     if getattr(a, "apply", False) or getattr(a, "rollback", False):
         from . import gcppause
@@ -3288,7 +3711,7 @@ def cmd_upgrade(a) -> int:
             return 1
     try:
         if a.check:
-            res = up.check(m)
+            res = up.check(m, keep_last_auto=bool(a.unattended))
             if a.json:
                 print(json.dumps(res, indent=2))
             else:
@@ -3300,10 +3723,16 @@ def cmd_upgrade(a) -> int:
                 if res["available"]:
                     print(f"  plan it: arann upgrade {a.deployment} --plan; apply on the person's word: --apply --yes")
                 fd = res.get("feed") or {}
+                cu = res.get("chain_upgrade")
+                if cu:
+                    print(f"  {cu['title']}: Metarium {cu['from']} → {cu['to']} ({cu['note']})")
                 if fd.get("version") or fd.get("error"):
                     print(f"  feed {fd.get('url')}: " + (f"{fd['version']} " if fd.get("version") else "")
                           + ("verified" if fd.get("ok") else f"not used ({fd.get('error')})")
+                          + (f"; signed {fd['created_at'][:10]}" if isinstance(fd.get("created_at"), str) else "")
                           + (f"; per service: {', '.join(fd['behind'])}" if fd.get("behind") else ""))
+                for w in fd.get("warnings") or []:
+                    print(f"  WARNING: {w}")
             return 0
         if getattr(a, "feed", None):
             from . import feed as feedmod
@@ -3314,6 +3743,20 @@ def cmd_upgrade(a) -> int:
             if a.auto == "nightly" and not a.yes:
                 raise up.UpgradeError("auto-update applies signed, non-breaking releases with no chain write by "
                                       "itself, once a day from `arann keep`: ask the person, then re-run with --yes")
+            if up.on_google(m):               # nothing of it runs here, so keep-healthy's timer only looks for updates
+                k = keeper_for(m)
+                if a.auto == "nightly":
+                    k.on(None, resident=False)
+                elif k.is_on():
+                    k.off()
+                up.set_auto(m.data, a.auto)
+                from . import checklist as cl
+                cl.Records(m.data).say("Updates install by themselves from now on" if a.auto == "nightly" else
+                                       "Updates wait for you from now on")
+                print(f"{a.deployment}: " + ("updates install by themselves, once a day while this computer is on: only signed "
+                      "releases, never a breaking one, never a chain upgrade" if a.auto == "nightly" else
+                      "updates wait for you"))
+                return 0
             up.set_auto(m.data, a.auto)
             print(f"{a.deployment}: auto-update {a.auto}" + (
                 " (applied by `arann keep` once a day: only signed releases, never a breaking one or one that "
@@ -3339,7 +3782,10 @@ def cmd_upgrade(a) -> int:
             print(json.dumps(res) if a.json else f"{a.deployment}: {res['service']} {res['from']} → {res['to']} "
                   f"(confirmed by {res['confirmed_by']}; service_install record: {res['record']})")
             return 0
-        here = up.checkout()
+        here = up.with_pin(m, up.checkout())
+        google = up.on_google(m)
+        if google and (a.rollback or a.converge):
+            raise up.UpgradeError(up.BY_ONE.format(dep=a.deployment))
         if a.converge:
             if not a.yes or not os.environ.get(up.CONVERGE_MARK):
                 raise up.UpgradeError("converge moves live services: it runs only from --apply/--rollback (--yes)")
@@ -3361,9 +3807,15 @@ def cmd_upgrade(a) -> int:
                             confirm=ins.confirm, core=up.reinstall_core)
             res = c.all()
             print(json.dumps(res, indent=2) if a.json else f"{a.deployment}: every service runs {res['version']}"
+                  + (f", with {up.kept_words(res['kept_programs'])}" if res["kept_programs"] else "")
                   + (f" (moved: {', '.join(res['converged'])})" if res["converged"] else " (nothing had to move)"))
             return 0
+        if here.get("install") == "zip" and not a.rollback:
+            fd = up.feed_check(m, call=None)    # a clone plans from tags it has; a download from the signed feed
+        else:
+            fd = {}
         plan = up.plan_for(m, here)
+        plan.notes[:0] = fd.get("warnings") or []
         if a.apply or a.rollback:
             if not a.yes:
                 print(plan.render())
@@ -3371,6 +3823,10 @@ def cmd_upgrade(a) -> int:
                                       "with --yes")
             if here["dirty"]:
                 raise up.UpgradeError("this checkout has uncommitted changes; set them aside first (nothing moved)")
+            if a.apply and plan.edited and not plan.code["moves"]:     # a rollback or a converge must still work: only here
+                raise up.UpgradeError(f"files of this version are not as the release has them "
+                                      f"({zipinstall.first_few(plan.edited)}), so the services would run code that is in no "
+                                      f"release. Nothing moved. Put those files back as they were, then try again")
             rel = plan.release or {}
             if a.apply and a.expect_plan and a.expect_plan != up.plan_id(plan):
                 raise up.UpgradeError("the plan changed since it was shown (a new release, or a service moved): "
@@ -3386,14 +3842,33 @@ def cmd_upgrade(a) -> int:
                     raise up.UpgradeError("this checkout is not exactly a verified release, so the services would move "
                                           "to code in no release; nothing moved. Re-run with --allow-unverified only "
                                           "on the person's word")
+            up.refuse_zip(plan, here, rollback=a.rollback)
+            if google:
+                if not (plan.code["moves"] or plan.behind()):
+                    print(json.dumps({"applied": False}) if a.json else "nothing had to move")
+                    return 0
+                if a.allow_unverified:
+                    raise up.UpgradeError("an archive on Google Cloud takes signed releases only. Nothing moved")
+                up.refresh(m)              # the list takes only the release that was found last, and this plan is newer
+                try:
+                    res = up.through_the_list(m, to=rel.get("version"))
+                finally:
+                    up.refresh(m)
+                print(json.dumps(res) if a.json else "upgraded")
+                return 0
             with up.upgrade_lock(m.data):  # Locked: refused, nothing ran, the check file stays as it is
                 try:
                     res = up.orchestrate(a.deployment, code_moves=plan.code["moves"], rollback=a.rollback,
                                          to=rel.get("tag") if plan.code["moves"] else None,
-                                         may_file=True)      # the person's yes: a code book may be filed
+                                         may_file=True, **up.feed_args(m, rel))  # the person's yes: a code book may be filed
                 finally:
                     up.refresh(m)          # the banner and the Updates page say what is true now
-            print(json.dumps(res) if a.json else ("rolled back" if a.rollback else "upgraded"))
+            if a.apply:
+                res = {**res, "kept_programs": plan.kept()}
+            done = "upgraded" + (f"; {up.kept_words(plan.kept())}" if plan.kept() else "")
+            print(json.dumps(res) if a.json else done if not a.rollback
+                  else "rolled back" + (f"; {res['warning']}" if res.get("warning") else "") if res["rolled_back"]
+                  else f"nothing to go back to: {res['reason']}")
             return 0
         print(json.dumps(plan.as_json(), indent=2) if a.json else plan.render())
         return 0
@@ -3417,7 +3892,9 @@ def cmd_keep(a) -> int:
             print(f"{m.deployment}: no longer kept healthy; its services keep running as they are.")
         elif a.action == "tick":
             _recover_interrupted_copy(m)              # a backup killed mid-copy must not hold it down forever
-            go, why = keep.should_tick(_state(m))
+            from . import upgrade as up
+            google = up.on_google(m)          # its services run on Google Cloud: there is nothing here to start
+            go, why = (True, "") if google else keep.should_tick(_state(m))
             stamp = __import__("time").strftime("%Y-%m-%dT%H:%M:%S")
             if not go:
                 print(f"{stamp} keep {m.deployment}: skipped — {why}")
@@ -3429,12 +3906,13 @@ def cmd_keep(a) -> int:
                       f"(arann resume {m.deployment} --target gcp)")
                 return 0
             try:                       # once a day: the update check (and the opt-in auto-update); never stops a tick
-                from . import upgrade as up
                 line = up.daily(m)
                 if line:
                     print(f"{stamp} keep {m.deployment}: {line}")
             except Exception as e:  # noqa: BLE001
                 print(f"{stamp} keep {m.deployment}: update check failed ({e})")
+            if google:
+                return 0
             print(f"{stamp} keep {m.deployment}: start what is missing (arann up --resident, running units left alone)")
             a.session = False
             a.timeout = controller.DEFAULT_TIMEOUT
@@ -4381,7 +4859,27 @@ def cmd_tenant(a) -> int:
         return 1
 
 
+def cmd_ui(a) -> int:
+    """The Archivist page (`ops/console.py open`), started if it is not running and opened with a one-time link."""
+    script = Path(__file__).resolve().parents[3] / "ops" / "console.py"
+    if not script.is_file():
+        print(f"ui: the Archivist page is not beside this arann ({script})", file=sys.stderr)
+        return 1
+    return subprocess.run([sys.executable, str(script), "open", "--port", str(a.port),
+                           *(["--print-link"] if a.print_link else [])]).returncode
+
+
+def _console_flags(sp) -> None:
+    """For the commands that may make a temporary build VM."""
+    sp.add_argument("--console", action="store_true", help="self-host: the console half shares this project (as apply's)")
+    sp.add_argument("--session-name", help="--console: as apply's")
+    sp.add_argument("--no-session", action="store_true", help="--console: as apply's")
+
+
 def main(argv=None) -> int:
+    if argv is None:                    # an older version of a downloaded install runs the current one instead
+        from .zipinstall import hand_over
+        hand_over(sys.argv[1:])
     p = argparse.ArgumentParser(prog="arann", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     for name, fn in (("init", cmd_init), ("doctor", cmd_doctor), ("fetch", cmd_fetch), ("status", cmd_status),
@@ -4411,6 +4909,10 @@ def main(argv=None) -> int:
             sp.add_argument("--yes", action="store_true",
                             help="with --refresh: also when it changes settings you have (it lists them first)")
         sp.set_defaults(fn=fn)
+    sp = sub.add_parser("ui", help="open the Archivist page on this computer")
+    sp.add_argument("--port", type=int, default=8000)
+    sp.add_argument("--print-link", action="store_true", help="print the one-time link instead of opening a browser")
+    sp.set_defaults(fn=cmd_ui)
     sp = sub.add_parser("env")
     sp.add_argument("deployment", type=_deployment)
     sp.add_argument("--unset", action="store_true",
@@ -4434,7 +4936,25 @@ def main(argv=None) -> int:
     sp = ch.add_parser("init")
     sp.add_argument("deployment", type=_deployment)
     sp.add_argument("--phrase-file", help="a file (chmod 600) holding the recovery phrase")
+    sp.add_argument("--new", action="store_true",
+                    help="make new recovery words, show them here once, and check that they are written down")
+    sp.add_argument("--one-key", action="store_true",
+                    help="a cloud archive only: the custodian is also the chain's sudo, so the cloud toolbox can do "
+                         "every custodian act. Whoever takes over the Google Cloud project then controls the chain")
+    _console_flags(sp)
     sp.set_defaults(fn=cmd_chain_init)
+    sp = ch.add_parser("build", help="build the chain's node and runtime from Metarium's source, on a temporary VM in "
+                                     "your Google Cloud project (asks first; changes no running chain)")
+    sp.add_argument("deployment", type=_deployment)
+    sp.add_argument("--commit", help="the full 40-character Metarium commit (else the one arann.yaml pins)")
+    sp.add_argument("--spec-name", help="the runtime's name (else this chain's; a new chain gets the deployment's)")
+    sp.add_argument("--project")
+    sp.add_argument("--region")
+    sp.add_argument("--zone")
+    sp.add_argument("--build-machine-type", help="the VM's machine type (else e2-standard-8)")
+    _console_flags(sp)
+    sp.add_argument("--plan", action="store_true", help="print the plan and its price; run nothing")
+    sp.set_defaults(fn=cmd_chain_build)
     sp = ch.add_parser("reset")
     sp.add_argument("deployment", type=_deployment)
     sp.add_argument("--confirm", default="", help="the deployment's name again, to say you mean it")
@@ -4489,6 +5009,7 @@ def main(argv=None) -> int:
         sp.add_argument("--existing", action="store_true",
                         help="give your existing recovery words (12 or 24) at a hidden prompt (nothing written to disk)")
         if name == "begin":
+            _console_flags(sp)
             sp.add_argument("--preset", choices=("1", "2", "3"), help="where the services run (see: arann config offer)")
             sp.add_argument("--yes", action="store_true", help="with --preset: record it (needs --expect)")
             sp.add_argument("--expect", help="with --yes: the digest begin printed for the preset")
@@ -4550,10 +5071,10 @@ def main(argv=None) -> int:
     sp = sub.add_parser("console", help="the custodian console on this machine: install, uninstall, status (S4)",
                         allow_abbrev=False)
     sp.add_argument("deployment", type=_deployment)
-    sp.add_argument("action", choices=("install", "uninstall", "status", "source", "converge", "user"))
+    sp.add_argument("action", choices=("install", "uninstall", "status", "acts", "source", "converge", "user"))
     sp.add_argument("rest", nargs=argparse.REMAINDER,
                     help="user add|reset-password|reset-2fa|show|disable|enable <email> [--name N] [--to-clipboard]; "
-                         "source <mnem-cloud checkout upgrades build from>; converge <mnem-cloud commit, 40 hex>")
+                         "acts on|off; source <mnem-cloud checkout upgrades build from>; converge <mnem-cloud commit, 40 hex>")
     sp.add_argument("--owner", action="append", help="an owner's email (repeat for more); install")
     sp.add_argument("--commit", help="which adopted build (a commit prefix); install. Default: the most recently built")
     sp.add_argument("--purge", action="store_true", help="uninstall: also delete its secrets (every password stops working)")
@@ -4637,6 +5158,7 @@ def main(argv=None) -> int:
     sp.add_argument("--machine-type")
     sp.add_argument("--node-binary", metavar="GS_URL#SHA256")
     sp.add_argument("--abandon", action="store_true", help="close the open apply; what it made stays")
+    sp.add_argument("--only", metavar="SERVICE", help="only the items of one service of `arann checklist` (chain-node, …)")
     sp.add_argument("--role", choices=("validator", "node"), default=None,
                     help="hybrid: make ONE more node of this chain (which keeps running here) as a GCE VM: a validator "
                          "(its own keystore goes to the VM's secret; `arann chain promote` makes it author) or a "
@@ -4721,6 +5243,8 @@ def main(argv=None) -> int:
     sp.add_argument("--may-file", action="store_true", help=argparse.SUPPRESS)   # set by --apply/--rollback only
     g.add_argument("--check", action="store_true", help="fetch the release tags and record what an upgrade would "
                    "move (<data>/upgrade/update-check.json); changes no service")
+    sp.add_argument("--unattended", action="store_true", help="with --check: nobody asked for it (the open page's own "
+                    "check), so a failed automatic update stays on record")
     g.add_argument("--auto", choices=("nightly", "off"), help="opt in to (or out of) the daily auto-update from "
                    "`arann keep`: signed, non-breaking releases with no chain write only")
     g.add_argument("--feed", metavar="URL", help="read the release feed at this https:// or file:// address "
@@ -4755,6 +5279,54 @@ def main(argv=None) -> int:
                     help="delete an archive of your own chain WITHOUT a verified backup (its history is lost); "
                          "for your own terminal only, the console never passes it")
     sp.set_defaults(fn=cmd_delete)
+    sp = sub.add_parser("home", help="this computer's archives, for the local Archivist page (read-only)")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_checklist)
+    sp = sub.add_parser("checklist", help="a cloud archive's services: what is installed, what waits, what is yours to do")
+    sp.add_argument("deployment", type=_deployment)
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--check", action="store_true", help="first ask Google whether each installed service answers")
+    sp.set_defaults(fn=cmd_checklist)
+    for name, hlp in (("install", "install one service of the checklist, or --all that are left"),
+                      ("update", "move one service, or --all, to the newest release"),
+                      ("rollback", "put one service back on the version before")):
+        sp = sub.add_parser(name, help=hlp)
+        sp.add_argument("deployment", type=_deployment)
+        sp.add_argument("service", nargs=None if name == "rollback" else "?", help="a service id of `arann checklist`")
+        if name != "rollback":
+            sp.add_argument("--all", action="store_true")
+        if name == "install":
+            sp.add_argument("--expect", metavar="PLAN", help="refuse unless what was shown is still so: the `plan` of the "
+                                                            "service (or, with --all, of the archive) in checklist --json")
+        if name == "update":
+            sp.add_argument("--to", metavar="VERSION", help="refuse unless the newest release is still this one")
+            sp.add_argument("--expect", metavar="PLAN", help="for chain-upgrade, always: the `plan` that was shown, in "
+                                                            "checklist --json")
+        sp.add_argument("--yes", action="store_true", help="the person confirmed what was shown; nothing prompts")
+        sp.set_defaults(fn=cmd_checklist)
+    sp = sub.add_parser("finish", help="tick or skip a step that is left once every service runs; chain-source files it")
+    sp.add_argument("deployment", type=_deployment)
+    sp.add_argument("step", choices=("first-file", "namespace", "another-computer", "invite-person", "chain-source"))
+    sp.add_argument("state", choices=("done", "skipped", "to_do"))
+    sp.add_argument("--yes", action="store_true", help="the person confirmed it; nothing prompts")
+    sp.set_defaults(fn=cmd_checklist)
+    sp = sub.add_parser("new", help="set up a new cloud archive on this computer; makes nothing in Google Cloud")
+    sp.add_argument("name", type=_deployment)
+    sp.add_argument("--project", required=True)
+    sp.add_argument("--region", required=True)
+    sp.add_argument("--yes", action="store_true")
+    sp.set_defaults(fn=cmd_checklist)
+    sp = sub.add_parser("copies", help="copies of a cloud archive on your own encrypted hard disks")
+    sp.add_argument("deployment", type=_deployment)
+    sp.add_argument("action", nargs="?", default="status", choices=("status", "connect", "setup", "copy"),
+                    help="setup prints the commands that set up a disk; it runs none of them")
+    sp.add_argument("volume", nargs="?", default="", help="for copy: the disk, as status names it")
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--check", action="store_true", help="for status: first ask the chain and the bucket how much there is")
+    sp.add_argument("--yes", action="store_true", help="for copy: the person confirmed it, and what Google charges for it")
+    sp.add_argument("--disk-checked", action="store_true",
+                    help="for copy: the disk was checked after it was pulled out or the power went during a copy")
+    sp.set_defaults(fn=cmd_copies)
     sp = sub.add_parser("backup", help="backups to an encrypted disk: target, now, status, verify, drill, schedule")
     sp.add_argument("deployment", type=_deployment)
     sp.add_argument("action", choices=("target", "now", "status", "verify", "drill", "schedule"))

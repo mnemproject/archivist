@@ -8,7 +8,7 @@ from typing import Any, Optional
 from .execute import Executor, learn_key
 from .processor import RequestLane
 from .requester_binding import BookRequesterBinding, RequesterUnbound
-from .state import SqliteBookCursorStore
+from .state import InMemoryCursorStore, SqliteBookCursorStore
 
 
 def binding_for(book: Any, *, row_of: Callable[[str, str], Optional[dict]],
@@ -39,6 +39,22 @@ class _Unopened:
         raise self._why
 
 
+class _NotOurs:
+    """A listed book this loop may not write to: it could carry out an ask there and never record that it did. A person
+    answers it, from the console. Nothing of it is read, the cycle's report names it, and its uuid still counts as a
+    request book's."""
+    left_to_a_person = True
+
+    def __init__(self, uuid: str) -> None:
+        self.book_uuid = uuid
+
+    def refresh(self) -> None:
+        return None
+
+    def list_requests(self, **_which: Any) -> list:
+        return []
+
+
 def _of_a_rotated_seat(_request: dict) -> str:
     raise RequesterUnbound("this request book is of an operator whose address was rotated: an ask in it may come from the "
                            "old key")
@@ -51,12 +67,16 @@ class OwnLanes:
     A lane is kept while its book is listed with the same channel and state: it holds the tree already read and a cursor
     connection. A book made since the start is opened with the key another hand saved to the keyring file. A `rotated`
     operator's book is still read, so its asks are seen, but none is carried
-    out: a person decides, or a reject rule declines it. A lane keeps the key it opened with: restart after re-keying a book."""
+    out: a person decides, or a reject rule declines it. A lane keeps the key it opened with: restart after re-keying a book.
+
+    `may_write(channel)`: whether this loop's own address may write there, asked every cycle. A hosted archive's loop signs
+    with a service key that only reads operators' own books, if that: it leaves them alone (`_NotOurs`)."""
 
     def __init__(self, *, books: Callable[[], list], open_book: Callable[[str, int], Any], stack: Any,
                  shared: Executor, row_of: Callable[[str, str], Optional[dict]],
                  verify: Callable[[str, bytes, str], bool], custodian: str, cursor_db_path: str,
-                 keyring_path: Optional[str] = None) -> None:
+                 may_write: Callable[[int], bool], keyring_path: Optional[str] = None) -> None:
+        self._may_write = may_write
         self._books, self._open_book, self._stack, self._keyring_path = books, open_book, stack, keyring_path
         self._shared, self._cursor_db_path = shared, cursor_db_path
         self._proof = {"row_of": row_of, "verify": verify, "custodian": custodian}
@@ -67,12 +87,15 @@ class OwnLanes:
         for b in self._books():
             as_listed = (b["uuid"], b["channel"], b["state"])
             lane = self._kept.get(as_listed)
-            if lane is None:
-                try:
-                    lane = self._lane(*as_listed)
-                except Exception as exc:  # noqa: BLE001 — this book waits; it is tried again next cycle
-                    out.append(RequestLane(_Unopened(b["uuid"], exc), self._shared, None))
+            try:
+                if not self._may_write(b["channel"]):
+                    out.append(RequestLane(_NotOurs(b["uuid"]), self._shared, InMemoryCursorStore()))
                     continue
+                if lane is None:
+                    lane = self._lane(*as_listed)
+            except Exception as exc:  # noqa: BLE001 — this book waits; it is tried again next cycle
+                out.append(RequestLane(_Unopened(b["uuid"], exc), self._shared, None))
+                continue
             kept[as_listed] = lane
             out.append(lane)
         self._kept = kept

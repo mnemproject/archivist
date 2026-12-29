@@ -1,0 +1,10 @@
+{
+  "about": "Public halves of the keys that sign the Archivist's suite pins (ops/suite-pin.py). The nightly's key is made by the person with `ops/suite-pin.py keygen`, which prints the entry to add here.",
+  "keys": [
+    {
+      "name": "archivist-nightly",
+      "key_id": "95faf73355c679e4",
+      "public": "ORUzb4FugVLMlIUFetZXC7U3o3YkRlwaM5s5b2QG+4E="
+    }
+  ]
+}

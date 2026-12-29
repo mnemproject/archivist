@@ -47,6 +47,7 @@ Nothing in this module prints, logs or returns a file's content.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
 import fcntl
 import glob
@@ -951,12 +952,26 @@ def _check_target(path: Path, *, data: Path, probe: Probe, device: Callable[[Pat
     if not path.is_dir():
         raise BackupError(f"{path} is not a folder (is the disk attached?)")
     real = path.resolve()
-    if icloud_synced(path, home) or icloud_synced(real, home):
+    if icloud_synced(path, home) or icloud_synced(real, home) or _image_in_icloud(real, home):
         raise BackupError(f"{path} is under an iCloud-synced folder; keys must not sync to iCloud. "
                           f"Use a folder on an encrypted disk")
     ok, why = probe(real)
     if not ok:
         raise BackupError(f"{path}: {why}")
+    return why, apart(path, real, data=data, device=device, env=env)
+
+
+def _image_in_icloud(real: Path, home: Optional[Path] = None) -> bool:
+    """Is `real` on an attached disk image whose file sits in an iCloud-synced folder?"""
+    if sys.platform != "darwin":
+        return False
+    img = _image_for(_dev_node(real) or "")
+    file = str((img or {}).get("image-path") or "")
+    return bool(file) and (icloud_synced(Path(file), home) or icloud_synced(Path(file).resolve(), home))
+
+
+def apart(path: Path, real: Path, *, data: Path, device: Callable[[Path], int] = _dev, env: Optional[dict] = None) -> int:
+    """The device `real` is on, when it is on another physical disk than the data and every custody source; else BackupError."""
     try:
         dev, data_dev = device(real), device(Path(data))
         mine, theirs = physical_disks(real), physical_disks(Path(data))
@@ -991,7 +1006,7 @@ def _check_target(path: Path, *, data: Path, probe: Probe, device: Callable[[Pat
         if mine & src_disks:
             raise BackupError(f"{path} is on the same physical disk as {part.label} ({part.source}); a backup "
                               f"must survive losing that disk. Use another (encrypted) disk")
-    return why, dev
+    return dev
 
 
 def check_target(path: Path, *, data: Path, probe: Probe = os_probe, device: Callable[[Path], int] = _dev,
@@ -1120,6 +1135,26 @@ def read_target(data: Path) -> Optional[Path]:
     return Path(rec["path"]) if rec and isinstance(rec.get("path"), str) else None
 
 
+def read_box(data: Path) -> Optional[dict]:
+    """The locked box the target is in (`checklistrun.locked_box`): `{image, volume}`, or None when it is in none."""
+    rec, target = _read_json(backup_dir(data) / "box.json"), read_target(data)
+    ok = rec and target and all(isinstance(rec.get(k), str) for k in ("image", "volume")) and rec["volume"] == str(target)
+    return {"image": rec["image"], "volume": rec["volume"]} if ok else None
+
+
+def note_box(data: Path, image: Path, volume: Path) -> None:
+    _write_json(_backup_folder(data) / "box.json", {"image": str(image), "volume": str(volume)})
+
+
+def box_open(image: Path, volume: Path) -> bool:
+    """Is the disk mounted at `volume` the image file `image`?"""
+    for im in _hdiutil_images() or []:
+        if any(isinstance(e, dict) and e.get("mount-point") == str(volume) for e in im.get("system-entities") or []):
+            with contextlib.suppress(OSError):
+                return os.path.samefile(str(im.get("image-path")), image)
+    return False
+
+
 def set_target(path: Path, *, data: Path, probe: Probe = os_probe, device: Callable[[Path], int] = _dev,
                home: Optional[Path] = None, clock: Callable[[], float] = time.time,
                env: Optional[dict] = None) -> dict:
@@ -1137,6 +1172,10 @@ def preflight(*, data: Path, deployment: str, probe: Probe = os_probe, device: C
     target = read_target(data)
     if target is None:
         raise BackupError(f"no backup target yet: arann backup {deployment} target <folder on an encrypted disk>")
+    box = read_box(data)
+    if box and not Path(target).is_dir():
+        raise BackupError(f"your locked box ({Path(box['image']).name}) is closed. Attach the disk it is on and run: "
+                          f"arann install {deployment} keys-backup")
     _why, dev = _check_target(target, data=data, probe=probe, device=device, home=home, env=env)
     return target, dev
 

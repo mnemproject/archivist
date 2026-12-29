@@ -131,6 +131,7 @@ def _on_old_code(dep, monkeypatch):
     with monkeypatch.context() as mp:
         mp.setattr(hs, "pinned_home", lambda *_a: None)
         mp.setattr(type(svc), "_check_escrow_home", lambda *a, **k: False)
+        mp.setattr(type(svc), "_ready_escrow_home", lambda *a, **k: None)
         _cid, bk, _key = svc.provision_book(KP.ss58_address, signer=KP)
     assert not svc.escrow_pending
     return bk

@@ -20,6 +20,18 @@ def save_key(stack: Any, paths: list) -> None:
             stack.keyring.save(p, merge=True)
 
 
+def key_is_in(path: str, stack: Any, book: str) -> bool:
+    """Does the keyring FILE at `path` hold the key this hand has for the book? False for another key too: the save that
+    follows then refuses the conflict."""
+    import os  # noqa: PLC0415
+
+    from content.keyring import KeyRing  # noqa: PLC0415
+    if not os.path.exists(path):
+        return False
+    ring = KeyRing.load(path)
+    return book in ring.book_uuids() and ring.key_for(book) == stack.key_for(book)
+
+
 def record_custody(stack: Any, custody: Any, book: str, *, signer: Any, committed_at: str) -> Any:
     """Say in the custody inventory WHERE the book's key is kept. Never the key."""
     return stack.register_encryption_key(book, signer=signer, committed_at=committed_at, inventory=custody,

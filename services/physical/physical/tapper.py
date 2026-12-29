@@ -451,6 +451,66 @@ def _objects_in(make_source: Callable[[str], te.Source], book: str) -> int:
         return 0
 
 
+@dataclass
+class Unheld:
+    """What the content store listed that a series does not hold, and the channels no tap copies. `objects`:
+    {channel, or None for the shared public folder: {(namespace, kuri)}}. `odd`: {channel: how many objects of its book
+    are not content blobs, which no tap copies}. `channels`: [(channel, why)]. `folders`: those of no channel's book."""
+    objects: dict = field(default_factory=dict)
+    odd: dict = field(default_factory=dict)
+    channels: list = field(default_factory=list)
+    folders: list = field(default_factory=list)
+    #: {channel: how many objects are in the book of a channel with no root yet}: a tap follows roots, so it takes none
+    rootless: dict = field(default_factory=dict)
+
+    def recheck(self, index: te.SeriesIndex) -> "Unheld":
+        """The same listing against the series as it is now."""
+        left = {c: {x for x in got if not index.has(*x)} for c, got in self.objects.items()}
+        self.objects = {c: got for c, got in left.items() if got}
+        return self
+
+
+def unheld(store_ref: str, *, view: ChainView, sizes: Callable[[str], Iterable[tuple]], index: te.SeriesIndex) -> Unheld:
+    """Compare the WHOLE content store with a series, object by object, without a key: a sealed object that no keyless walk
+    reaches (a chunk of a large file) is in the listing like any other. The index holds an object only once its bytes were
+    read back from the disk and hashed to its name, so holding the name is holding the bytes. `sizes("bucket/prefix")`
+    yields (object key, size)."""
+    height, fin_hash = view.finalized_head()
+    roots = view.channel_roots_snapshot(block_hash=fin_hash)
+    books = {book: cid for book, cid in view.books_snapshot(block_hash=fin_hash).items()}
+    bound, out = set(books.values()), Unheld()
+    for cid in sorted(roots):
+        if (roots[cid] or {}).get("root") and cid not in bound:
+            out.channels.append((cid, "it has records on the chain, and no book to copy them from"))
+    total = getattr(view, "total_channels", None)
+    for cid in range(max(roots, default=0) + 1, int(total() if callable(total) else 0) + 1):
+        out.channels.append((cid, f"it was made after block {height}"))
+    if store_ref.startswith("gs://"):
+        bucket, prefix = _parse_store_ref(store_ref)
+    else:
+        bucket, prefix = os.path.basename(os.path.abspath(store_ref)), ""
+    folders = set()
+    for key, _size in sizes(f"{bucket}/{prefix}"):
+        folder, slash, _rest = key[len(prefix):].partition("/")
+        cid = books.get(folder)
+        if not slash or (cid is None and folder != PUBLIC_NAMESPACE):
+            folders.add(folder)
+            continue
+        own = f"{prefix}{folder}/"
+        blob = te.kuris_under([key], own)
+        if not blob:
+            if not key.endswith("/"):                      # a folder's own marker holds nothing
+                out.odd[cid] = out.odd.get(cid, 0) + 1
+        elif index.has(f"{bucket}/{own}", blob[0]):
+            continue
+        elif cid is not None and not (roots.get(cid) or {}).get("root"):
+            out.rootless[cid] = out.rootless.get(cid, 0) + 1
+        else:
+            out.objects.setdefault(cid, set()).add((f"{bucket}/{own}", blob[0]))
+    out.folders = sorted(folders)
+    return out
+
+
 def plan_tap(mount: str, *, view: ChainView, make_source: Callable[[str], te.Source],
              ranges: Any = None, index: te.SeriesIndex, root: Optional[str] = None,
              remirror: bool = False,

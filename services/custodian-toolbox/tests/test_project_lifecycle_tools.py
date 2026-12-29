@@ -2,7 +2,7 @@
 
 DECISION (the operator, 2026-12-07): an archived project's ACL stays as it is. Archive and activate change ONLY the
 manifest's status and add one history entry (when, by whom, why, which request); they change no seat. The chain
-double below records EVERY call made on it, so "no seat change" is asserted as "the chain was never called" and
+double below records EVERY call made on it, so "no seat change" is asserted as "no book channel was read or written" and
 as an unchanged actant/listener snapshot. The gates still refuse before the one write, and a lost update is still
 refused."""
 from __future__ import annotations
@@ -94,6 +94,9 @@ class Ledger:
     def list_namespace_registrations(self, *_, **__):
         return [{"path": NS_PATH, "channel_id": NS_CH, "book_uuid": "bk-ns", "status": "active"}]
 
+    def list_temporary_seats(self, _ch, **_):
+        return []
+
 
 class Stack:
     def __init__(self, ledger, chain):
@@ -112,7 +115,8 @@ class _Live:
 # writers); the owner writes and listens on both (as `grant_write` seats them); the reader only listens. Three
 # DIFFERENT hand keys sit as actants: the custodian signer (21), the sudo key (22) and ch22's configurator (22).
 SEATS = {21: {"actants": [CUST, OWNER, BOB], "listeners": [OWNER, BOB, READER]},
-         22: {"actants": [HAND2, CONF, OWNER, BOB], "listeners": [OWNER, READER]}}
+         22: {"actants": [HAND2, CONF, OWNER, BOB], "listeners": [OWNER, READER]},
+         NS_CH: {"actants": [CUST], "listeners": []}}   # an older namespace, where the custodian stands
 
 
 def _setup(*, project=None, manifest=True):
@@ -149,6 +153,11 @@ def _acl_calls(chain):
     return [c for c in chain.calls if c[0] in ACL_CALLS]
 
 
+def _calls(chain):
+    """Every call but the one question the act may ask: who may write in the namespace's own book."""
+    return [c for c in chain.calls if c != ("channel_actants", NS_CH)]
+
+
 # ---- the round trip: status and history only, no seat ------------------------------------------------------
 
 def test_archive_and_activate_change_only_the_status_and_history_and_leave_every_seat_as_it_is():
@@ -169,7 +178,7 @@ def test_archive_and_activate_change_only_the_status_and_history_and_leave_every
     # ZERO seat changes: every writer is still a writer, every reader a reader, nobody added, nothing removed
     assert _seats(chain) == seats_before
     assert _acl_calls(chain) == []
-    assert chain.calls == []                       # the chain was not even read: seats play no part in the act
+    assert _calls(chain) == []                       # no book's seats were read: they play no part in the act
     assert nsbook.anchors == 1
 
     back = _run(ctx, "activate_project", reason="new season")
@@ -178,7 +187,7 @@ def test_archive_and_activate_change_only_the_status_and_history_and_leave_every
     m = _manifest(nsbook)
     assert m["status"] == "active" and [h["status"] for h in m["history"]] == ["archived", "active"]
     assert m["history"][-1]["reason"] == "new season" and nsbook.anchors == 2
-    assert _seats(chain) == seats_before and chain.calls == []
+    assert _seats(chain) == seats_before and _calls(chain) == []
     # nothing was deleted: the manifest keeps every field it had
     assert m["books"] == books_before and m["owner"] == OWNER
 
@@ -200,20 +209,20 @@ def test_a_seat_changed_by_someone_else_while_archived_is_left_alone_by_activate
     chain.calls.clear()
     seats = _seats(chain)
     assert _run(ctx, "activate_project")["status"] == "done"
-    assert _seats(chain) == seats and chain.calls == []
+    assert _seats(chain) == seats and _calls(chain) == []
 
 
 @pytest.mark.parametrize("who", [CUST, HAND2, OWNER])
 def test_the_custodian_may_file_with_any_hand_key_and_so_may_the_owner(who):
     ctx, _stack, chain, nsbook = _setup()
     assert _run(ctx, "archive_project", requester=who)["status"] == "done"
-    assert _manifest(nsbook)["history"][-1]["by"] == who and chain.calls == []
+    assert _manifest(nsbook)["history"][-1]["by"] == who and _calls(chain) == []
 
 
 # ---- gates: refused with nothing written -------------------------------------------------------------------
 
 def _nothing_written(chain, nsbook, seats, records, anchors=0):
-    return _seats(chain) == seats and chain.calls == [] and nsbook.anchors == anchors and nsbook.records == records
+    return _seats(chain) == seats and _calls(chain) == [] and nsbook.anchors == anchors and nsbook.records == records
 
 
 @pytest.mark.parametrize("kw,match", [
@@ -255,14 +264,14 @@ def test_archiving_twice_is_refused_the_second_time():
     ctx, _stack, chain, nsbook = _setup()
     _run(ctx, "archive_project")
     out = _run(ctx, "archive_project")
-    assert out["code"] == "no_change" and chain.calls == [] and nsbook.anchors == 1
+    assert out["code"] == "no_change" and _calls(chain) == [] and nsbook.anchors == 1
     assert len(_manifest(nsbook)["history"]) == 1
 
 
 def test_a_project_outside_a_namespace_or_without_a_manifest_is_refused():
     ctx, _stack, chain, nsbook = _setup(project={"project_id": PID, "status": "active", "owner": OWNER})
     assert "no namespace" in _run(ctx, "archive_project")["reason"]
-    assert chain.calls == [] and nsbook.anchors == 0 and "status" not in _manifest(nsbook)
+    assert _calls(chain) == [] and nsbook.anchors == 0 and "status" not in _manifest(nsbook)
     ctx, _stack, chain, nsbook = _setup(manifest=False)
     out = _run(ctx, "archive_project")
     assert out["status"] == "routed" and "no manifest" in out["reason"] and not chain.calls and nsbook.anchors == 0
@@ -314,7 +323,7 @@ def test_an_active_requester_passes_the_directory_and_directory_checked_is_repor
     read = _standing({})
     out = _run(ctx, "archive_project", deployment=DEPLOYMENT, directory_status=read)
     assert out["status"] == "done" and out["directory_checked"] is True
-    assert read.seen == [(OWNER, "0xgen")] and chain.calls == []
+    assert read.seen == [(OWNER, "0xgen")] and _calls(chain) == []
     assert _run(ctx, "activate_project")["directory_checked"] is False        # no deployment: nothing consulted
 
 
@@ -325,14 +334,14 @@ def test_a_hand_key_requester_is_never_looked_up_in_the_directory():
     read = _standing({HAND2: "retired"})
     out = _run(ctx, "archive_project", requester=HAND2, deployment=DEPLOYMENT, directory_status=read)
     assert out["status"] == "done" and read.seen == []
-    assert out["directory_checked"] is False and chain.calls == []             # nothing was looked up
+    assert out["directory_checked"] is False and _calls(chain) == []             # nothing was looked up
 
 
 def test_a_hand_key_requester_with_a_deployment_that_names_no_genesis_never_reads_the_chain_for_it():
     ctx, _stack, chain, _nsbook = _setup()
     out = _run(ctx, "archive_project", requester=CUST,
                deployment={k: v for k, v in DEPLOYMENT.items() if k != "genesis"}, directory_status=_standing({}))
-    assert out["status"] == "done" and chain.calls == []
+    assert out["status"] == "done" and _calls(chain) == []
 
 
 # ---- L2: a manifest that changes during the act is never overwritten --------------------------------------------
@@ -356,7 +365,7 @@ def test_a_manifest_changed_during_the_act_is_refused_with_nothing_written():
     _race_the_reread(nsbook)
     out = _run(ctx, "archive_project")
     assert out["status"] == "routed" and out["code"] == "manifest_changed" and "re-run" in out["reason"]
-    assert chain.calls == [] and nsbook.anchors == 0
+    assert _calls(chain) == [] and nsbook.anchors == 0
     m = _manifest(nsbook)
     assert "status" not in m and [b["channel_id"] for b in m["books"]] == [21, 22, 30]   # the other write kept
 
@@ -368,7 +377,7 @@ def test_a_manifest_write_failure_leaves_the_project_as_it_was_and_the_chain_unt
     nsbook.fail = True
     out = _run(ctx, "archive_project")
     assert out["status"] == "failed" and "did not land" in out["reason"] and "now reads active" in out["reason"]
-    assert "status" not in _manifest(nsbook) and nsbook.anchors == 0 and chain.calls == []
+    assert "status" not in _manifest(nsbook) and nsbook.anchors == 0 and _calls(chain) == []
     nsbook.fail = False
     assert _run(ctx, "archive_project")["status"] == "done"                  # and a re-run lands it
     assert _manifest(nsbook)["status"] == "archived"
@@ -384,7 +393,7 @@ def test_a_manifest_write_that_lands_and_then_raises_is_done():
     nsbook.anchor = anchor_then_lose_socket
     out = _run(ctx, "archive_project")
     assert out["status"] == "done" and "reads back archived" in out["warning"]
-    assert _manifest(nsbook)["status"] == "archived" and chain.calls == []
+    assert _manifest(nsbook)["status"] == "archived" and _calls(chain) == []
 
 
 def test_the_write_read_back_must_find_this_acts_entry_not_any_archived_one():
@@ -397,7 +406,7 @@ def test_the_write_read_back_must_find_this_acts_entry_not_any_archived_one():
         raise ConnectionError("the write failed")
     nsbook.file_record = someone_else_wrote
     out = _run(ctx, "archive_project")
-    assert out["status"] == "failed" and chain.calls == []
+    assert out["status"] == "failed" and _calls(chain) == []
     assert "now reads archived" in out["reason"] and "another act changed it" in out["reason"]
 
 
@@ -417,4 +426,4 @@ def test_a_write_and_read_back_that_both_fail_says_to_read_the_manifest():
     nsbook.file_record, nsbook.list_records = write_fails, list_records
     out = _run(ctx, "archive_project")
     assert out["status"] == "failed" and "could not be read back" in out["reason"]
-    assert out["history_entry"]["status"] == "archived" and chain.calls == []
+    assert out["history_entry"]["status"] == "archived" and _calls(chain) == []

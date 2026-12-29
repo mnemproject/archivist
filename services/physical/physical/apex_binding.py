@@ -63,13 +63,22 @@ record supersedes its predecessor at the same deterministic uuid. That matters b
 this tool has to serve is apexes that are ALREADY live and unrecorded — running it against one must be
 safe, or nobody will run it.
 
+**IDEMPOTENT IS NOT THE SAME AS HARMLESS, which is why `record_apex_binding` exists.** A re-bind of a live
+apex DELETES its zone-root records and writes them back, needs a Cloudflare zone and a Site Verification
+owner, and re-creates a mapping whose certificate is pending. An apex moved by hand and already serving
+needs none of that: it needs the record. `record_apex_binding` READS the platform mapping, public DNS and
+the dispatch rules, refuses unless all three already say this apex serves this resource, and files the
+record. It is given no zone client and no dispatch writer, so it has nothing to change them with.
+
 Every infra seam is INJECTED — `dns` (the zone client), `runner` (gcloud, `(argv) -> (rc, text)`), `sv`
 (Site Verification), and `read_dispatch`/`write_dispatch` — so the whole path runs offline under a unit
 test, exactly like `physical.publish` and `physical.appengine`.
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Optional, Tuple
+import ipaddress
+import json
+from typing import Any, Callable, Iterable, Optional, Tuple
 
 from .appengine import (AppEngineError, dispatch_rules_from_describe, domain_mapping_exists,
                         gcloud_app_describe_json_argv, gcloud_domain_mapping_create_argv,
@@ -77,7 +86,7 @@ from .appengine import (AppEngineError, dispatch_rules_from_describe, domain_map
                         gcloud_dispatch_deploy_argv, merge_dispatch_rule, render_dispatch_yaml,
                         required_dns_records)
 from .domain_mapping import check_host_publishable, normalize_host
-from .held_domain import is_apex
+from .held_domain import enclosing_apexes, is_apex
 
 # The App Engine environments a bind can be asked for. Carried and CHECKED rather than merely reported: the
 # two environments differ in how long a managed certificate takes to answer, so the warning this function
@@ -105,6 +114,7 @@ CERT_RECREATED = "recreated"        # a pending-with-no-certificate stall: the m
 DISPATCH_MERGED = "merged"
 DISPATCH_UNCHANGED = "unchanged"
 DISPATCH_NOT_NEEDED = "not_needed"      # the bind targets `default`, the fall-through
+DISPATCH_VERIFIED = "verified"          # record-only: the live rules already route the host to the service
 
 # WHERE THE RULE SET BEING MERGED INTO CAME FROM — reported on the answer, because the two sources do not
 # cost the same and a caller cannot otherwise tell which one it got. See `resolve_dispatch_source`.
@@ -486,3 +496,276 @@ def _refuse_unverified(sv: Any, *, apex: str, project: str) -> None:
             f"per-principal and {identity} is the principal GCP checks. GCP reports this as "
             f"`IAM_PERMISSION_DENIED` on `appengine.applications.update`, which has already sent one "
             f"operator to grant `roles/appengine.appAdmin`, and that grant changes nothing.")
+
+
+# ---- record_apex_binding — the record WITHOUT the bind ---------------------------------------
+
+
+def record_apex_binding(*, inventory: Any, apex: str, resource_id: str, project: str,
+                        runner: Callable[[list], Tuple[int, str]],
+                        resolve: Callable[[str, str], list], owner: str,
+                        service: Optional[str] = None, also_hosts: Iterable[str] = (),
+                        signer: Any = None, committed_at: Optional[str] = None) -> dict:
+    """FILE THE RECORD of an apex that is ALREADY live on App Engine. Changes nothing outside the book.
+
+    `link_domain`'s record-only mode for the one name `link_domain` refuses. It takes no zone client, no
+    dispatch writer and no Site Verification seam; `runner` is only ever given `list`/`describe` reads.
+    Ownership is not asked: it is the precondition of CREATING a mapping, and this creates none — so a hand
+    that is not a verified owner, or whose Cloudflare token covers another zone, can still record.
+
+    **WHAT IS FILED IS WHAT WAS OBSERVED.** For the apex and every host in `also_hosts`:
+
+      1. the platform MAPPING exists in `project`;
+      2. PUBLIC DNS (`resolve(rtype, host) -> [data]`) answers with that mapping's own required records and
+         nothing else (`_observed_records`);
+      3. the LIVE dispatch rules send the host to the deployment's own service (`_routed_service`).
+
+    Any disagreement refuses. A certificate still pending is REPORTED, never settled: settling deletes and
+    re-creates the mapping.
+
+    `also_hosts` is for the custodian's own hosts on the same service (`www.<apex>`). `link_domain` can only
+    record a host under an apex OFFERED to operators, and offering an apex in order to write down its `www`
+    would be a different and larger act.
+
+    EVERY HOST CLEARS EVERY GATE BEFORE THE FIRST RECORD IS FILED, the file-time derivation included
+    (`resolve_mapping_write`), so a refusal about the second host does not leave the first one filed."""
+    from .cloudrun import platform_of  # noqa: PLC0415 — cycle-free, lazy like the rest
+    from .commission import commission_domain_mapping  # noqa: PLC0415 — cycle (commission imports records)
+    from .domain_mapping import (SERVING_SERVICE_STATUSES, build_domain_mapping,  # noqa: PLC0415
+                                 is_externally_managed, resolve_mapping_write)
+    from .footprint import _norm, _record_ids  # noqa: PLC0415 — `publish._deployment_for`'s own matcher
+    from .inventory import service_record_path  # noqa: PLC0415 — cycle
+
+    apex = normalize_host(apex or "")
+    resource_id = (resource_id or "").strip()
+    project = (project or "").strip()
+    owner = (owner or "").strip()
+    stated_service = (service or "").strip().lower()
+    if not apex:
+        _refuse("record_apex_binding needs the apex to record (the zone root, e.g. mnembyte.net)")
+    if not resource_id:
+        _refuse(f"record_apex_binding needs the `resource_id` {apex} is bound to")
+    if not project:
+        _refuse("record_apex_binding needs the GCP `project` (the ambient one is never assumed)")
+    if not owner:
+        _refuse(f"record_apex_binding needs `owner` — the custodian. A mapping filed with no owner reads "
+                f"UNKNOWN forever, and the occupancy gate then refuses every later write on {apex}.")
+
+    held, offered = inventory.held_domains(), inventory.offered_apexes()
+    held_norm = {normalize_host(a) for a in held}
+    if not is_apex(apex, held=held, offered=offered):
+        _refuse(f"{apex} is a HOST UNDER an apex, not an apex. Record it with its apex, in `also_hosts`, or "
+                f"with `link_domain` and `record_existing` when that apex is offered to operators.")
+    if apex not in held_norm:
+        _refuse(f"this custodian does not HOLD {apex}. Record the apex first with `attach_apex`, then record "
+                f"what it serves.")
+
+    if isinstance(also_hosts, str):
+        _refuse(f"`also_hosts` is a LIST of hosts, not the string {also_hosts!r}")
+    hosts = [apex]
+    for raw in also_hosts or ():
+        host = normalize_host(raw if isinstance(raw, str) else "")
+        enclosing = enclosing_apexes(host, apexes=held_norm) if host else set()
+        if not enclosing or max(enclosing, key=len) != apex or host in held_norm:
+            _refuse(f"`also_hosts` names {raw!r}, which is not a host directly under {apex} — a host is "
+                    f"recorded with the apex it belongs to, and an apex on its own.")
+        if host not in hosts:
+            hosts.append(host)
+
+    # THE DEPLOYMENT, and the service the record itself names. The caller may state `service` as a check,
+    # never as the answer: the routing gate below is only as good as the name it compares against.
+    #
+    # ONLY A RUNNING DEPLOYMENT CAN BE WHAT A LIVE HOST SERVES. A retired record keeps its App Engine service
+    # name, which its replacement usually reuses, so every check below would pass against the wrong one.
+    claiming = [d for d in inventory.list_cloudrun_services() if _norm(resource_id) in _record_ids(d)]
+    if not claiming:
+        _refuse(f"no deployment in this inventory claims {resource_id!r}, so recording {apex} against it "
+                f"would file a mapping that points at nothing. Deploy it first (`deploy_service`).")
+    serving = [d for d in claiming if d.get("status") in SERVING_SERVICE_STATUSES]
+    if len(serving) != 1:
+        _refuse(f"{resource_id!r} names {len(serving)} RUNNING deployments (of {len(claiming)} recorded), and "
+                f"a live host is served by exactly one. Name it by its own `provider_ref`.")
+    deployment = serving[0]
+    if platform_of(deployment) != "app_engine":
+        _refuse(f"{resource_id!r} runs on {platform_of(deployment)!r}; this records App Engine bindings only.")
+    ae_service = str(deployment.get("ae_service") or "").strip().lower()
+    if not ae_service:
+        _refuse(f"the record of {resource_id!r} names no App Engine service, so there is nothing to check "
+                f"the live routing of {apex} against.")
+    if stated_service and stated_service != ae_service:
+        _refuse(f"the record of {resource_id!r} says it runs as App Engine service {ae_service!r}, not "
+                f"{stated_service!r}.")
+    if deployment.get("project") != project:
+        # A record with no project REFUSES too: another app may run a service of the same name (every app has
+        # a `default`), and nothing else here would tell them apart.
+        _refuse(f"the record of {resource_id!r} says it runs in project {deployment.get('project')!r}, not "
+                f"{project!r}.")
+
+    argvs: list = []
+
+    def _read(argv: list, what: str) -> str:
+        argvs.append(argv)
+        rc, out = runner(argv)
+        if rc != 0:
+            raise ApexBindingError(f"{what} failed (rc={rc}): {(out or '')[-400:]}")
+        return out or ""
+
+    listed = _read(gcloud_domain_mappings_list_argv(project=project),
+                   f"listing App Engine domain mappings in {project}")
+    try:
+        rules = dispatch_rules_from_describe(
+            _read(gcloud_app_describe_json_argv(project=project), f"reading {project}'s live dispatch rules"))
+    except AppEngineError as e:
+        raise ApexBindingError(f"the live dispatch rules of {project} could not be read ({e}), so what "
+                               f"{apex} serves is unknown. Nothing was recorded.") from e
+
+    from .appengine import certificate_state  # noqa: PLC0415 — grouped with its only use here
+    planned: list = []
+    for host in hosts:
+        if not domain_mapping_exists(listed, host):
+            _refuse(f"{host} has no App Engine domain mapping in {project}, so it is not live there and there "
+                    f"is no existing binding to record. `bind_apex` without `record_existing` creates one "
+                    f"for an apex; `expose_service` for a host.")
+        output = _read(gcloud_domain_mapping_describe_argv(domain=host, project=project),
+                       f"`gcloud app domain-mappings describe {host}`")
+        observed, missing = _observed_records(host, required_dns_records(output), resolve)
+        routed, path_rules = _routed_service(rules, host)
+        if routed != ae_service:
+            _refuse(f"{host} is routed to App Engine service {routed!r}, and {resource_id!r} runs as "
+                    f"{ae_service!r}. The record would name a service that does not answer there.")
+
+        existing = inventory.domain_mapping_for(host)
+        if existing is not None and is_externally_managed(existing):
+            _refuse(f"the book records {host} as managed externally (not this custodian's). It is live on "
+                    f"{resource_id!r}, so one of the two is wrong: re-file that mapping with "
+                    f"`managed_externally=False` first if the host is ours.")
+        # The deployment's OWN id is filed, not whichever of its names the caller used — unless the book
+        # already names this deployment, whose spelling is then kept: a second one would read as a re-point.
+        same = existing is not None and _norm(existing.get("resource_id") or "") in _record_ids(deployment)
+        filed_as = existing["resource_id"] if same else (deployment.get("provider_ref") or resource_id)
+        fields = {
+            # A refresh keeps what only the writing path could know: a frozen tier (this act neither
+            # promotes nor demotes) and the zone's record id, which `fulfil_retire_domain` deletes by.
+            "tier": (existing.get("tier") if same else None) or "testnet",
+            # Retiring DELETED that record, so a revived mapping does not inherit its id.
+            "dns_record_id": (existing.get("dns_record_id")
+                              if same and existing.get("status") == "active" else None),
+            "mapping_kind": APEX_MAPPING_KIND,
+            "target": ", ".join(f"{t} {d}" for t, d in observed),
+            "resource_kind": "service", "owner": owner,
+            "service_yobj": service_record_path(deployment)}
+        resolve_mapping_write(existing, build_domain_mapping(host, filed_as, apex, **fields),
+                              held_domains=held, claimant=owner).raise_if_refused()
+        cert = certificate_state(output)
+        planned.append((host, filed_as, fields, {
+            "host": host, "resource_id": filed_as, "records": [{"type": t, "data": d} for t, d in observed],
+            "missing_records": [{"type": t, "data": d} for t, d in missing],
+            "path_rules": path_rules,
+            "certificate_issued": bool(cert["certificate_id"]),
+            "superseded": existing is not None}))
+
+    recorded = []
+    for host, filed_as, fields, report in planned:
+        filed = commission_domain_mapping(inventory, host=host, resource_id=filed_as, root_domain=apex,
+                                          held_domains=held, signer=signer, committed_at=committed_at,
+                                          **fields)
+        recorded.append({**report, "mapping_uuid": filed.get("uuid")})
+
+    return {"apex": apex, "resource_id": resource_id, "project": project, "service": ae_service,
+            "record_only": True, "mapping": MAPPING_ALREADY_PRESENT, "dispatch": DISPATCH_VERIFIED,
+            "recorded": recorded, "argvs": argvs}
+
+
+def _canonical(rtype: str, data: str) -> str:
+    """One spelling per DNS answer, so `2001:DB8::15` / `2001:db8:0::15` and a trailing dot compare equal."""
+    text = str(data or "").strip()
+    if rtype in ("A", "AAAA"):
+        try:
+            return str(ipaddress.ip_address(text))
+        except ValueError:
+            return text.lower()
+    return text.rstrip(".").lower()
+
+
+def _observed_records(host: str, required: list, resolve: Callable[[str, str], list]) -> Tuple[list, list]:
+    """What public DNS answers for `host`, as `(observed, missing)`, or a refusal.
+
+    STRAYS REFUSE, GAPS ARE REPORTED. An answer the platform did not ask for sends some visitors somewhere
+    else, so the host is not simply bound here. A missing address only narrows how the same service is
+    reached — except when NO required A record answers, which leaves IPv4 visitors with nothing. A and AAAA are always read together: an apex whose A set moved and whose AAAA still
+    points at the old host is the half-finished move this has to notice."""
+    if not required:
+        _refuse(f"the App Engine domain mapping for {host} reported no required DNS records, so there is "
+                f"nothing to compare public DNS against.")
+    want = {(t, _canonical(t, d)) for t, d in required}
+    types = {t for t, _ in want}
+    if types & {"A", "AAAA"}:
+        types |= {"A", "AAAA"}
+    observed: set = set()
+    for rtype in sorted(types):
+        try:
+            answers = resolve(rtype, host)
+        except Exception as e:  # noqa: BLE001 — any failure to ASK is the same refusal
+            raise ApexBindingError(f"public DNS for {host} ({rtype}) could not be read ({e}). That is not "
+                                   f"the same as no record, so nothing was recorded.") from e
+        observed |= {(rtype, _canonical(rtype, a)) for a in answers or ()}
+    stray = sorted(observed - want)
+    no_ipv4 = "A" in {t for t, _ in want} and "A" not in {t for t, _ in observed}
+    if stray or not observed or no_ipv4:
+        found = ", ".join(f"{t} {d}" for t, d in sorted(observed)) or "nothing"
+        _refuse(f"public DNS for {host} answers {found}, and its App Engine mapping needs "
+                f"{', '.join(f'{t} {d}' for t, d in sorted(want))}. "
+                f"{'It is not only served from here' if stray else 'It does not point here'}, so there is no "
+                f"live binding to record. (A proxied record hides the real one and reads as a mismatch.)")
+    return sorted(observed), sorted(want - observed)
+
+
+def _routed_service(rules: list, host: str) -> Tuple[str, list]:
+    """`(service, path_rules)`: the App Engine service the live dispatch `rules` send the WHOLE of `host` to,
+    and the earlier rules that take part of it. First match wins, as it does on the platform; no match is the
+    `default` service. A rule for part of the host (`/api/*`) says where one path goes, not what the host is
+    bound to, so it does not decide — but it is REPORTED, since those paths are answered by something else."""
+    partial: list = []
+    for rule in rules:
+        domain = str(rule.get("domain") or "").strip().lower()
+        matches = host.endswith(domain[1:]) if domain.startswith("*") else host == domain
+        if not matches:
+            continue
+        if rule.get("path") == "/*":
+            return str(rule.get("service") or "").strip().lower(), partial
+        partial.append({"path": rule.get("path"), "service": rule.get("service")})
+    return AE_DEFAULT_SERVICE, partial
+
+
+# DNS type numbers in a DNS-over-HTTPS JSON answer. A CNAME'd host's A answer carries the CNAME too, so the
+# answers are filtered by the type that was asked for.
+_DOH_TYPES = {"A": 1, "AAAA": 28, "CNAME": 5}
+
+
+def public_dns_resolver(fetch: Optional[Callable[[str], str]] = None) -> Callable[[str, str], list]:
+    """`resolve(rtype, host) -> [data]` over Google's public DNS-over-HTTPS. READ-ONLY, needs no credential,
+    and asks what the WORLD sees rather than what one zone holds — which is the question, and is why a
+    Cloudflare token scoped to another zone does not matter here.
+
+    NXDOMAIN is an answer (`[]`). Any other non-zero status, or a body that is not the JSON promised, raises:
+    a lookup that failed must never read as a host with no records."""
+    from urllib.parse import urlencode  # noqa: PLC0415 — live-only
+
+    def _urlopen(url: str) -> str:  # pragma: no cover — real network
+        import urllib.request  # noqa: PLC0415
+        with urllib.request.urlopen(url, timeout=20.0) as resp:  # noqa: S310 — a fixed https origin
+            return resp.read().decode("utf-8")
+
+    get = fetch if fetch is not None else _urlopen
+
+    def _resolve(rtype: str, host: str) -> list:
+        payload = json.loads(get("https://dns.google/resolve?" + urlencode({"name": host, "type": rtype})))
+        status = payload.get("Status") if isinstance(payload, dict) else None
+        if status == 3:
+            return []
+        if status != 0:
+            raise ApexBindingError(f"the resolver answered status {status!r}")
+        return [str(a.get("data") or "") for a in payload.get("Answer") or []
+                if a.get("type") == _DOH_TYPES[rtype]]
+
+    return _resolve

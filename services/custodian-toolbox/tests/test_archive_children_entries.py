@@ -41,6 +41,7 @@ class Stack(r3.Stack):
 
 def _setup(tmp_path):
     _ctx, ledger, chain = r3._setup(tmp_path)
+    chain.actants[8].add(r3.CUST)                            # both are older namespaces, where the custodian stands
     old = copy.deepcopy(NAMESPACE_CHILD_LOCAL_TYPE)          # a namespace book provisioned before R3b
     old["$version"] = "1.0.0"
     for k in ("lifecycle", "lifecycle_change"):
@@ -457,14 +458,16 @@ def test_sync_does_not_overwrite_a_fresher_own_record_state_written_mid_run(tmp_
 def _race_before_the_write(book, other, ns, fn):
     """Run `fn(other)` (a second writer on the same book) just before `book` files its first record: after it was
     opened and read, before it anchors."""
-    real, fired = book.file_record, []
+    fired = []
 
-    def racing(*a, **k):
-        if not fired:
-            fired.append(1)
-            fn(other)
-        return real(*a, **k)
-    book.file_record = racing
+    def before(real):
+        def racing(*a, **k):
+            if not fired:
+                fired.append(1)
+                fn(other)
+            return real(*a, **k)
+        return racing
+    book.file_record, book.file_records = before(book.file_record), before(book.file_records)
     return fired
 
 

@@ -171,6 +171,11 @@ class SudoDesk:
         self._submitting: set[str] = set()
         self._lock = threading.Lock()
 
+    def waiting(self) -> bool:
+        """Is a wallet being asked to sign something this console prepared, or is a signed act being sent?"""
+        now = self.clock()
+        return bool(self._submitting) or any(p.until > now for p in list(self._prepared.values()))
+
     @property
     def available(self) -> bool:
         if self._available is None:

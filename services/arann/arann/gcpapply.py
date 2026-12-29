@@ -29,7 +29,7 @@ import subprocess
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import gcpdoctor, gcpkeys, journal as jr
+from . import gcpdoctor, gcpkeys, gcptenant, journal as jr, nodewatcher
 from .doctor import ok as doctor_ok
 from .gcprender import GcpPlan, Item, dumps
 from .manifest import REPO_ROOT
@@ -42,6 +42,7 @@ _EXISTS = re.compile(r"already exists|ALREADY_EXISTS|alreadyExists|already own i
 #: gcloud's own words when the binding to remove is not in the policy (nothing broader: a project NOT_FOUND
 #: or a permission error is a failure)
 _BINDING_GONE = re.compile(r"Policy binding with the specified (principal|member), role, and condition not found")
+_TENANT = re.compile(r"<(context|build|run-url):([a-z][a-z0-9-]*)>")
 _PLACEHOLDER = re.compile(r"<[^<>\s][^<>]*>")
 
 
@@ -63,8 +64,19 @@ def folder_digest(root: Path) -> str:
     return h.hexdigest()
 
 
+#: a grant to a service account made a moment earlier can fail until IAM knows it; asking again is safe
+GRANT_TRIES, GRANT_WAIT = 12, 5
+_NOT_YET = re.compile(r"service account \S+ does not exist", re.I)
+
+
+#: a service deployed a moment after its account was let read a secret
+_NOT_READ_YET = re.compile(r"Permission denied on secret")
 class ApplyError(RuntimeError):
     """The apply stopped; the message says why and what to do. What ran before is in the journal."""
+
+
+class Busy(ApplyError):
+    """Another arann is running this apply right now. Nothing here was run or changed."""
 
 
 def _http_status(url: str) -> int:                       # pragma: no cover - the real thing
@@ -96,7 +108,7 @@ def agreement(plan: GcpPlan) -> dict:
 
 
 def _is_create(argv: list) -> bool:
-    return "create" in argv[1:5]
+    return "create" in argv[1:6]               # `compute networks vpc-access connectors create` is the longest
 
 
 def resource_key(argv: list) -> Optional[str]:
@@ -105,13 +117,15 @@ def resource_key(argv: list) -> Optional[str]:
     nothing. Flags that only describe the resource (labels, sizes) are left out, so a re-rendered plan still
     knows its own resources."""
     words = list(argv)
-    if "create" not in words[1:5]:
+    if not _is_create(words):
         return None
     i = words.index("create", 1)
     after = words[i + 1:]
     if not after:
         return None
-    name = after[:2] if after[0].startswith("--") and len(after) > 1 else after[:1]
+    # `scheduler jobs create http NAME`, `compute resource-policies create snapshot-schedule NAME`: the kind comes before the name
+    typed = after[0].startswith("--") or words[1:3] in (["scheduler", "jobs"], ["compute", "resource-policies"])
+    name = after[:2] if typed and len(after) > 1 else after[:1]
     project = words[words.index("--project") + 1] if "--project" in words else ""
     return " ".join(words[1:i + 1] + name + ["@", project])
 
@@ -155,6 +169,10 @@ class Ledger:
             if r.get("resource") == key:
                 return r
         return None
+
+    def made_kind(self, kind: str) -> bool:
+        """Whether arann made, or was making, a `kind` of thing here ("app create"), whatever flags it was made with."""
+        return any(str(r.get("resource")).startswith(kind + " ") for r in self._read()["resources"])
 
     def set_resource(self, key: str, state: Optional[str], made_with: Optional[str] = None) -> None:
         """`made_with`: the fingerprint of the full create command, so a resource is only ever adopted with the
@@ -227,13 +245,18 @@ def item_fingerprint(it: Item, resolved: list[list[str]], extra: Optional[dict] 
                            **(extra or {})})
 
 
-#: items that must run every time: they take a grant away that Google may have given back
-NEVER_CARRIED = ("default-accounts", "appengine-account")
+#: items that must run every time: the first two take a grant away that Google may have given back; the watcher's
+#: step asks the node itself, and going back to an earlier version is that version's own step again
+NEVER_CARRIED = ("default-accounts", "appengine-account", "watcher")
 
 
 def _last(out: str) -> str:
     lines = [l for l in out.strip().splitlines() if l.strip()]
     return lines[-1][:300] if lines else "(no output)"
+
+
+#: the items that put a service there, by the service's own name
+DEPLOYED = ("index", "media", "intake", "processor", "watcher")
 
 
 class Apply:
@@ -248,7 +271,8 @@ class Apply:
                  chain_where: str = "local", fetch: Optional[Callable[[str], int]] = None,
                  sleep: Callable[[float], None] = None,
                  validators: Optional[Callable[[], list]] = None,
-                 system: Optional[Callable[[], dict]] = None):
+                 system: Optional[Callable[[], dict]] = None,
+                 builder: Optional[Callable[[list], dict]] = None):
         self.plan, self.data, self.chain_root = plan, Path(data), Path(chain_root)
         #: `upgrade.system_view` for this deployment: a system service the LEDGER shows populated under /system (or
         #: this machine recorded so) deploys only from its code book's head, through `arann upgrade`. Its deploy item
@@ -256,6 +280,7 @@ class Apply:
         self.system = system
         self._system_view: Optional[dict] = None
         self.skipped: set = set()
+        self.builder = builder                   # `nodebuild`: waits for a build VM and checks what it made
         self.chain_where = chain_where           # the MANIFEST's `where` for the chain, not the render target
         #: a cloud node's plan (H3) reads the chain's validator set through this, to refuse a number already in it
         self.validators = validators
@@ -264,8 +289,8 @@ class Apply:
         import time
         self.sleep = sleep or time.sleep
         self.ask, self.run, self.run_stdin, self.phrase, self.say = ask, run, run_stdin, phrase, say
-        self.doctor = doctor or (lambda removing=frozenset(): gcpdoctor.checks(plan.deployment, plan.settings, run,
-                                                                             removing=removing))
+        self.doctor = doctor or (lambda removing=frozenset(): gcpdoctor.checks(
+            plan.deployment, plan.settings, run, removing=removing, **gcptenant.doctor_facts(data, plan.settings.project)))
         self._number: Optional[str] = None
         # `shared(cmd)`: why an existing resource this command would create is SHARED with another half of the same
         # installation (self-host: the console's Datastore), or None. A shared resource is used, never recorded as
@@ -309,7 +334,8 @@ class Apply:
             from . import gcpbuild
             try:
                 self._rendered = gcpbuild.assemble(self.data / "gcp" / "rendered" / self.plan.settings.project,
-                                                   deployment=self.plan.deployment, settings=self.plan.settings)
+                                                   deployment=self.plan.deployment, settings=self.plan.settings,
+                                                   pusher=gcpbuild.index_pusher(self.data))
             except gcpbuild.BuildError as e:
                 raise ApplyError(str(e)) from None
         return self._rendered
@@ -317,6 +343,30 @@ class Apply:
     def rendered_digest(self) -> str:
         """sha256 over every file of the assembled App Engine folders (names and bytes): what is deployed."""
         return folder_digest(self.rendered())
+
+    def staged(self, service: str) -> Path:
+        """The build folder of one tenant service, assembled once per apply (arann/tenantrun.py)."""
+        from . import tenantrun
+        made = self.__dict__.setdefault("_staged", {})
+        if service not in made:
+            try:
+                made[service] = tenantrun.stage(service, self.data / "gcp" / "contexts" / self.plan.settings.project)
+            except tenantrun.TenantError as e:
+                raise ApplyError(str(e)) from None
+        return made[service]
+
+    def _tenant_value(self, kind: str, service: str) -> str:
+        """`<context:svc>` its build folder, `<build:svc>` that folder's digest, `<run-url:svc>` its address."""
+        if kind == "context":
+            return str(self.staged(service))
+        if kind == "build":
+            return "b" + folder_digest(self.staged(service))[:12]
+        from . import tenantrun
+        s = self.plan.settings
+        try:
+            return tenantrun.service_url(self.run, s.project, s.region, service)
+        except tenantrun.TenantError as e:
+            raise ApplyError(str(e)) from None
 
     def version_id(self) -> str:
         """The App Engine version for this build: named by its content, so the same code is the same version."""
@@ -327,6 +377,11 @@ class Apply:
                for a in argv]
         out = [a.replace("<rendered>", str(self.rendered())) if "<rendered>" in a else a for a in out]
         out = [a.replace("<version>", self.version_id()) if "<version>" in a else a for a in out]
+        try:                       # first: the watcher's own two placeholders are not a service folder's
+            out = nodewatcher.resolve(out, self.plan, data=self.data, run=self.run)
+        except nodewatcher.NodeWatcherError as e:
+            raise ApplyError(str(e)) from None
+        out = [_TENANT.sub(lambda m: self._tenant_value(m.group(1), m.group(2)), a) for a in out]
         left = [m for a in out for m in _PLACEHOLDER.findall(a)]
         if left:
             raise ApplyError(f"the command still holds {', '.join(left)}; this item cannot run yet")
@@ -369,8 +424,7 @@ class Apply:
             raise ApplyError("the GCP doctor found problems (above); nothing was run. Fix them, then apply again")
 
     def _prompt(self, n: int, it: Item) -> str:
-        cost = f"about ${it.monthly_usd:,.2f} a month" if it.monthly_usd else "no standing cost"
-        lines = [f"[{n}/{len(self.plan.items)}] {it.title}", f"  creates: {it.creates}  ({cost})"]
+        lines = [f"[{n}/{len(self.plan.items)}] {it.title}", f"  creates: {it.creates}  ({it.price})"]
         if not it.reversible:
             lines.append("  THIS CANNOT BE UNDONE.")
         lines += ["  runs:"] + ["    $ " + " ".join(a) for a in it.argvs]
@@ -431,8 +485,24 @@ class Apply:
                                  f"{self.chain_root / gcpkeys.NODE_ONE_MARKER}; to run it on GCP, apply again")
         return mark
 
+    def _fresh_image(self, j: jr.Journal, it: Item) -> None:
+        """Before a service is deployed: its image is built by an item of its own, maybe by an earlier try with an older
+        Archivist. The deploy names the image of the code that is here now, so that one is built first."""
+        from . import installed
+        n, image = next(((n, i) for n, i in enumerate(self.plan.items, 1) if i.id == f"image-{it.id}"), (0, None))
+        if image and j.evidence(step(n)).get("made") != installed.made_now([it.id])[it.id]:     # or not noted at all
+            self.say(f"  {it.id}: the Archivist moved on since its image was built, so it is built again")
+            for argv in image.argvs:
+                if argv[1:3] == ("builds", "submit"):
+                    self._gcloud(image, argv)
+
     def _run_item(self, j: jr.Journal, it: Item, name: str) -> dict:
         ev = j.evidence(name)
+        service = it.id.removeprefix("image-")
+        # the first command that puts this release's code in the cloud: what is noted then is what the service is made
+        # from, also when a later try, by another release, only finishes what is left
+        makes = next((k for k, a in enumerate(it.argvs) if _makes(a)), None) if service in DEPLOYED else None
+        made = ev.get("made")
         done_cmds = list(ev.get("commands") or [])
         versioned = [k for k, a in enumerate(it.argvs) if any("<version>" in x for x in a)]
         if versioned:
@@ -446,14 +516,24 @@ class Apply:
         for k, argv in enumerate(it.argvs):
             if k < len(done_cmds):
                 continue                                         # done before an interruption
+            if k == makes:
+                from . import installed
+                if service == it.id:
+                    self._fresh_image(j, it)
+                made = installed.made_now([service])[service]
+                j.progress(name, {"made": made})
             if it.stdin_from:
                 if argv[1:4] != ("secrets", "versions", "add"):
                     result = self._gcloud(it, argv)
                 else:
+                    from . import tenantrun
                     try:
-                        res = gcpkeys.deliver(it, self._secret_payload(it), self.plan.settings, run=self.run,
-                                              run_stdin=self.run_stdin, before_send=self._before_send(it))
-                    except gcpkeys.KeyError_ as e:
+                        res = (tenantrun.send_secret(it, data=self.data, project=self.plan.settings.project,
+                                                     run=self.run, run_stdin=self.run_stdin)
+                               if self.plan.part else
+                               gcpkeys.deliver(it, self._secret_payload(it), self.plan.settings, run=self.run,
+                                               run_stdin=self.run_stdin, before_send=self._before_send(it)))
+                    except (gcpkeys.KeyError_, tenantrun.TenantError) as e:
                         raise ApplyError(str(e)) from None
                     result = {"how": "sent", "secret_name": res["secret"], "version": res["version"],
                               "fingerprint": res["fingerprint"]}
@@ -461,7 +541,7 @@ class Apply:
                 result = self._gcloud(it, argv)
             done_cmds.append(result)
             j.progress(name, {"commands": done_cmds, **({"version": self.version_id()} if versioned else {})})
-        return {"commands": done_cmds}
+        return {"commands": done_cmds, **({"made": made} if made else {})}
 
     def _item_fp(self, it: Item) -> Optional[str]:
         """The fingerprint of what an item RUNS (its commands, resolved; what goes over stdin). None when it
@@ -534,6 +614,13 @@ class Apply:
         cmd = self._resolve(argv)
         if cmd[:2] == ["arann", "verify-version"] and len(cmd) == 5:
             return self._verify_version(it, cmd[2], cmd[3], cmd[4])
+        if cmd[:2] == ["arann", "node-watcher"]:
+            try:
+                return nodewatcher.step(cmd, run=self.run, say=self.say)
+            except nodewatcher.NodeWatcherError as e:
+                raise ApplyError(f"{it.id}: {e}") from None
+        if cmd[:2] == ["arann", "build-wait"] and self.builder is not None:
+            return self.builder(cmd)
         if cmd[0] != "gcloud":
             raise ApplyError(f"{it.id}: only gcloud commands run here")
         if "--quiet" not in cmd:
@@ -544,6 +631,12 @@ class Apply:
         if key and not known:
             self.ledger.set_resource(key, "attempting", made_with)   # BEFORE the call: a crash leaves it known
         rc, out = self.run(cmd)                                  # an exception here leaves `attempting`
+        soon = _NOT_YET if "add-iam-policy-binding" in cmd else _NOT_READ_YET if cmd[1:3] == ["run", "deploy"] else None
+        for _ in range(GRANT_TRIES if soon else 0):
+            if rc == 0 or not soon.search(out):                  # Google has a new account, or its new grant, everywhere only after a while
+                break
+            self.sleep(GRANT_WAIT)
+            rc, out = self.run(cmd)
         if rc == 0:
             if key:
                 self.ledger.set_resource(key, "made", made_with)
@@ -565,7 +658,15 @@ class Apply:
             self.ledger.set_resource(key, None)                  # it was there before arann's call: not ours
             raise ApplyError(f"{it.id}: {key} already exists and arann did not make it. Look at it first: "
                              f"delete it if it is a leftover, or stop if it is someone else's. Nothing was adopted")
-        if key and not known and not _AMBIGUOUS.search(out):
+        if cmd[1:4] == ["compute", "disks", "add-resource-policies"]:      # there already, when an earlier answer was lost?
+            at = [cmd[4], *(x for f in ("--zone", "--project") for x in (f, cmd[cmd.index(f) + 1]))]
+            has = self.run(["gcloud", "compute", "disks", "describe", *at, "--format=value(resourcePolicies)", "--quiet"])
+            if has[0] == 0 and cmd[cmd.index("--resource-policies") + 1] in re.split(r"[/;,\s'\"\[\]]+", has[1] or ""):
+                return {"how": "already there", "command": cmd}
+        # a build VM bills from the moment it exists and gcloud can lose the answer in ways _AMBIGUOUS does not know:
+        # its claim stays until `nodebuild` has looked for the VM itself
+        looks = self.plan.build is not None and cmd[1:4] == ["compute", "instances", "create"]
+        if key and not known and not looks and not _AMBIGUOUS.search(out):
             self.ledger.set_resource(key, None)                  # a certain no: it was not made
         if cmd[1:3] == ["projects", "remove-iam-policy-binding"] and _BINDING_GONE.search(out):
             return {"how": "already gone", "command": cmd}
@@ -588,7 +689,7 @@ class Apply:
         total = sum(it.monthly_usd for it in self.plan.items)
         left = [it for n, it in enumerate(self.plan.items, 1) if j.state(step(n)) != "done"]
         self.say(f"{len(left)} of {len(self.plan.items)} items to run, about ${total:,.2f} a month in all once "
-                 f"everything is up ({self.plan.settings.project}, {self.plan.settings.region}).")
+                 f"everything is up{self.plan.once} ({self.plan.settings.project}, {self.plan.settings.region}).")
         if self.plan.node:
             from .gcprender import NO_LINK
             self.say(f"  {NO_LINK}.")
@@ -627,7 +728,7 @@ class Apply:
                 raise
             j.finish(name, ev)
             if fp:
-                self.ledger.record_item(fp, {"item": it.id, "at": jr._now()})
+                self.ledger.record_item(fp, {"item": it.id, "at": jr._now(), **({"made": ev["made"]} if ev.get("made") else {})})
             ran.append(it.id)
             self.say(f"  done: {it.title}")
         if j.status == "verified" and self.plan.node:
@@ -640,7 +741,10 @@ class Apply:
                      f"arann chain nodes lists it; the chain here keeps running as written")
             from .gcprender import NO_LINK
             self.say(f"  REMEMBER: {NO_LINK}.")
-        elif j.status == "verified":
+        elif j.status == "verified" and (self.plan.row or self.plan.part):
+            if not self.plan.row:                # one row of the checklist, or the services: never a placement of parts
+                self.say("  the archive's services are installed; the console is next")
+        elif j.status == "verified" and self.plan.build is None:      # a build places nothing
             from . import gcpplace
             rc, acct = self.run(["gcloud", "config", "get-value", "account", "--quiet"])
             try:
@@ -653,8 +757,22 @@ class Apply:
             else:
                 self.say("  these parts are on GCP, but the deployment keeps running here as written until the "
                          "bucket, Datastore, the index and the media server are all there")
+            from . import installed
+            self.made = _made_by({it.id: j.evidence(step(n)) for n, it in enumerate(self.plan.items, 1)},
+                                 installed.read(self.data)["services"])
             self._record_installed()
         return {"apply": j.move_id, "status": j.status, "ran": ran}
+
+
+def _made_by(evidence: dict, recorded: dict) -> dict:
+    """{service: what it was made from}. An item carried from an earlier apply deployed nothing now, and the service may have
+    been updated since: its note counts only when nothing is recorded of the service."""
+    return {n: ev["made"] for n, ev in evidence.items()
+            if n in DEPLOYED and ev.get("made") and not (ev.get("carried") and n in recorded)}
+
+
+def _makes(argv: tuple) -> bool:
+    return tuple(argv[1:3]) in (("builds", "submit"), ("run", "deploy"), ("app", "deploy")) or argv[1] == "node-watcher"
 
 
 def _record_installed_parts(apply_run: "Apply") -> None:
@@ -676,7 +794,8 @@ def _record_installed_parts(apply_run: "Apply") -> None:
                                             node_digest=nb.sha256 if nb is not None else None)
             entries = _keep_code_books(installed.read(apply_run.data)["services"], entries,
                                        skipped=getattr(apply_run, "skipped", set()))
-            installed.record(apply_run.data, apply_run.plan.deployment, entries, by="arann apply")
+            installed.record(apply_run.data, apply_run.plan.deployment, entries, by="arann apply",
+                             made=getattr(apply_run, "made", {}))
             from .systemsvc import mark_populated_at
             booked = [n for n, e in entries.items() if (e.get("detail") or {}).get("code_book")]
             if booked:                       # every code book record write keeps the marker
@@ -714,7 +833,7 @@ def _one_run(j: jr.Journal):
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise ApplyError(f"another arann is running apply {j.move_id} right now; let it finish first") \
+                raise Busy(f"another arann is running apply {j.move_id} right now; let it finish first") \
                     from None
             yield
         finally:

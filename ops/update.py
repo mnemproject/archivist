@@ -27,11 +27,13 @@ What --apply does, in order, stopping and rolling back at the first failure:
 --rollback works only while the clone is exactly where the last --apply left it. It moves the code only: the
 migrations that apply ran stay applied, and it lists them.
 
-Two install shapes, one command:
+Three install shapes, one command:
   * a GIT CLONE (how the public repos are used): handled here, from the release tags;
   * a RELEASE INSTALL (no `.git`; a signed release under `~/Projects/.releases/<product>/<version>/`, made by
     `ops/mnem-update.py` from the code channel): handed to `ops/mnem-update.py`, which verifies the signature
-    and the chain's proof before it installs anything.
+    and the chain's proof before it installs anything;
+  * a DOWNLOADED ZIP (no `.git`, a RELEASE.json): handed to `arann.zipinstall`, which installs the release the signed
+    feed names beside this one, checked by its sha256, and switches to it.
 
 Releases are the annotated `vM.N.0` tags that `ops/version.py` makes; their message carries the notes and a
 `breaking:` line. Stdlib only; Python 3.9+.
@@ -49,6 +51,8 @@ from pathlib import Path
 from typing import Optional
 
 ROOT = Path(__file__).resolve().parent.parent
+#: what `--apply --exit-code` exits with when the code did not move (`arann.zipinstall.NOTHING_APPLIED`)
+NOTHING_APPLIED = 3
 
 WARNING = ("Experimental software (version 0.x). New versions can include breaking changes. We work hard to "
            "prevent them, but the risk is real and it is yours. Your data's structure is versioned: every record "
@@ -67,11 +71,11 @@ V = _load_version()
 
 
 def _load_suite_pin():
-    """ops/suite-pin.py (the release machine's tool, not in every tree), or None where it is absent: the pin is
-    then reported as not checked, never trusted. P3 moves the verify half into a shipped module."""
+    """ops/suite-pin.py, or None where it is absent (a download from before it shipped): the pin is then reported as
+    not checked, never trusted."""
     mod = None
     try:
-        spec = importlib.util.spec_from_file_location("mnem_ops_suite_pin", Path(__file__).with_name("suite-pin.py"))  # ship-closure: optional (a dev file; absent from a public snapshot, where the pin is reported as not checked)
+        spec = importlib.util.spec_from_file_location("mnem_ops_suite_pin", Path(__file__).with_name("suite-pin.py"))  # ship-closure: optional (absent from a download made before it shipped, where the pin is reported as not checked)
         mod = importlib.util.module_from_spec(spec)
         sys.modules.setdefault("mnem_ops_suite_pin", mod)
         spec.loader.exec_module(mod)
@@ -144,6 +148,9 @@ def _state_dir(repo: Path) -> Path:
 
 
 def _migrations_file(repo: Path) -> Path:
+    shared = repo.parent / ".archivist-install"       # a downloaded copy: its versions sit side by side and share
+    if V.zip_release(repo) and (shared / "state.json").exists():     # one record (services/arann/arann/zipinstall.py)
+        return shared / "migrations.json"
     return repo / ".mnem-update" / "migrations.json"
 
 
@@ -270,8 +277,8 @@ def _state_file(repo: Path) -> Path:
     return repo / ".mnem-update" / "last.json"
 
 
-def _run(cmd: list[str], cwd: Path) -> None:
-    out = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+def _run(cmd: list[str], cwd: Path, env: Optional[dict] = None) -> None:
+    out = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, env=env)
     if out.returncode != 0:
         tail = (out.stderr or out.stdout).strip().splitlines()[-5:]
         raise UpdateError(f"{' '.join(cmd)} failed:\n  " + "\n  ".join(tail))
@@ -471,16 +478,30 @@ def release_product(repo: Path) -> str:
     return repo.resolve().parent.name
 
 
-def mnem_update_cmd(repo: Path, *, apply_: bool, rollback_: bool, extra: Optional[list] = None) -> list[str]:
+def mnem_update_cmd(repo: Path, *, apply_: bool, rollback_: bool, extra: Optional[list] = None,
+                    exit_code: bool = False) -> list[str]:
     """The `ops/mnem-update.py` call that does the same job for a release install. `extra` passes its own flags
-    through (e.g. `--signature-only`, `--stop-room`, given after `--`)."""
+    through (e.g. `--signature-only`, `--stop-room`, given after `--`); `exit_code`, this tool's own `--exit-code`."""
     tool = [sys.executable, str(Path(__file__).with_name("mnem-update.py"))]
     product = release_product(repo)
     if apply_:
-        return tool + ["install", product, "--yes", *(extra or [])]
+        return tool + ["install", product, "--yes", *(["--exit-code"] if exit_code else []), *(extra or [])]
     if rollback_:
         return tool + ["rollback", product, "--yes", *(extra or [])]
     return tool + ["check", "--product", product, *(extra or [])]
+
+
+def _zip(repo: Path, a) -> int:
+    """A downloaded copy: `arann.zipinstall`, run by arann's own environment (the signature check needs it)."""
+    py = repo / "services" / "arann" / ".venv" / "bin" / "python"
+    if not py.exists():
+        raise UpdateError(f"this copy is not set up yet, so it cannot check a release's signature (no {py}). Nothing was "
+                          "changed. Run ops/setup.sh first")
+    act = "apply" if a.apply else "rollback" if a.rollback else "check"
+    return subprocess.run([str(py), "-P", "-m", "arann.zipinstall", act, *(["--yes"] if a.yes else []),
+                           *(["--to", a.to] if a.to and a.apply else []),
+                           *(["--pin", a.pin] if a.pin and a.apply else []), *(["--json"] if a.json else []),
+                           *(["--exit-code"] if a.exit_code and a.apply else [])]).returncode
 
 
 def _print_check(info: dict) -> None:
@@ -524,6 +545,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--skip-setup", action="store_true", help="do not re-run ops/setup.sh")
     ap.add_argument("--to", default=None, help="with --apply: move to exactly this release tag (refuse if it is not "
                     "a newer release here)")
+    ap.add_argument("--pin", default=None, help="with --apply, in a downloaded copy: the `pin` the check showed; refuse "
+                    "any other signed description of that release")
+    ap.add_argument("--exit-code", action="store_true", help=f"with --apply: exit {NOTHING_APPLIED} when the code did not "
+                    "move, so a caller does not undo what it did not do")
     ap.add_argument("passthrough", nargs="*", help="after `--`: flags for ops/mnem-update.py (release installs)")
     a = ap.parse_args(argv)
     repo = a.repo.resolve()
@@ -532,7 +557,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             raise UpdateError("an update changes the code you run: ask the person, then re-run with --yes")
         if is_release_install(repo):
             return subprocess.run(mnem_update_cmd(repo, apply_=a.apply, rollback_=a.rollback,
-                                                  extra=a.passthrough)).returncode
+                                                  extra=a.passthrough, exit_code=a.exit_code)).returncode
+        if V.zip_release(repo):
+            return _zip(repo, a)
         if not (repo / ".git").exists():
             raise UpdateError(f"{repo} is neither a git clone nor a release install; nothing to update here")
         if a.passthrough:
@@ -544,6 +571,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             res = (apply(repo, fetch=not a.no_fetch, remote=a.remote, run_setup=not a.skip_setup, to=a.to)
                    if a.apply else rollback(repo, run_setup=not a.skip_setup))
             print(json.dumps(res, indent=2) if a.json else "\n".join(f"{k}: {v}" for k, v in res.items()))
+            if a.exit_code and a.apply and res.get("from") == res.get("to"):     # nothing to do, or only migrations ran
+                return NOTHING_APPLIED
         else:
             info = check(repo, fetch=not a.no_fetch, remote=a.remote)
             if a.json:

@@ -374,7 +374,10 @@ class Executor:
                  request_book: Any = None, directory_env: Optional[Mapping[str, str]] = None,
                  machine_invite_minter: Optional[Callable[..., dict]] = None,
                  seat_channel: Optional[int] = None,
-                 deliver_response: Optional[Callable[[dict], bool]] = None) -> None:
+                 deliver_response: Optional[Callable[[dict], bool]] = None, by_hand: bool = False) -> None:
+        # True only where a PERSON approves each request this executor carries out (arann's Approve). The loop, whose
+        # authority is a standing rule, never sets it.
+        self._by_hand = by_hand
         self._submitter = submitter
         self._granter = granter
         self._state = state
@@ -951,6 +954,13 @@ class Executor:
             return ExecResult(ExecStatus.ROUTE,
                               "create_book names no owning project — create one with new_project or join "
                               "one with join_project, then re-file create_book naming its project_id")
+
+        if namespace is None and not self._by_hand:
+            # a rule's checks on the requester (the directory, the chain seat) are made against the namespace: with none
+            # named, a person whose access was revoked would still get a book from the rule
+            return ExecResult(ExecStatus.ROUTE,
+                              "create_book names no namespace — a standing rule only makes a book in one, because that "
+                              "is where the requester's standing is checked; the custodian decides by hand")
 
         tool_params: dict = {
             "requester": requester,

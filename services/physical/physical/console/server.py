@@ -45,7 +45,8 @@ from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import acts as actsmod
-from . import model, pages, signin
+from . import checklist as clmod
+from . import front, ideas, locallink, model, pages, signin
 from . import services as svcmod
 from . import sources as src
 from . import sudo as sudomod
@@ -96,7 +97,7 @@ def is_archivist_name(headers, *, port: int) -> bool:
     return host == ARCHIVIST_HOST and (hport if hport is not None else 80) == port
 _STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 STATIC = {"console.css": "text/css; charset=utf-8", "console.js": "text/javascript; charset=utf-8",
-          "theme.js": "text/javascript; charset=utf-8"}
+          "theme.js": "text/javascript; charset=utf-8", "front.js": "text/javascript; charset=utf-8"}
 SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     "X-Content-Type-Options": "nosniff",
@@ -122,6 +123,16 @@ def _split_host(value: str) -> tuple[str, Optional[int]]:
         return "", None
 
 
+def _cross_site(headers) -> bool:
+    sfs = headers.get("Sec-Fetch-Site")
+    return sfs is not None and sfs.strip().lower() not in ("same-origin", "none")
+
+
+def _page_load(headers) -> bool:
+    return (headers.get("Sec-Fetch-Mode") or "").strip().lower() == "navigate" and \
+        (headers.get("Sec-Fetch-Dest") or "").strip().lower() == "document"
+
+
 def gate(method: str, headers, *, port: int, path: str = "") -> Optional[tuple[int, str]]:
     """None if the request may proceed, else (status, reason)."""
     host, hport = _split_host(headers.get("Host", ""))
@@ -129,12 +140,10 @@ def gate(method: str, headers, *, port: int, path: str = "") -> Optional[tuple[i
     if host not in LOOPBACK_NAMES or (hport if hport is not None else 80) != port:
         return 421, "unrecognised Host"
     if method in ("GET", "HEAD"):
-        # the JSON reads cost toolbox runs: a page on another site (which a browser marks with Sec-Fetch-Site)
-        # must not be able to set them off, even though it could never read the answer
-        if path.startswith("/api/"):
-            sfs = headers.get("Sec-Fetch-Site")
-            if sfs is not None and sfs.strip().lower() not in ("same-origin", "none"):
-                return 403, "cross-site request refused"
+        # reads cost arann and toolbox runs: a page on another site (which a browser marks with Sec-Fetch-Site) must
+        # not be able to set them off, even though it could never read the answer. A link the person follows is fine.
+        if _cross_site(headers) and (path.startswith("/api/") or not _page_load(headers)):
+            return 403, "cross-site request refused"
         return None
     sfs = headers.get("Sec-Fetch-Site")
     if sfs is not None:
@@ -218,9 +227,14 @@ class Console:
         self.acts = actsmod.Acts(os.path.join(paths.archivist, "console", "acts.jsonl"), clock=clock)
         self._tls = threading.local()
         self._reveals: list[str] = []
+        self._notice_lock = threading.Lock()
+        self._notices: dict[str, str] = {}        # what a page says after an act, by an id the address carries
+        self.code, self.by_ui = "", False         # set by claim_port()
         self.block_hash = _block_hash      # (url, height) -> hash; a test passes its own
         self.arann = arann or svcmod.Arann(svcmod.arann_bin(repo_root=repo_root),
                                            home=paths.arann)    # the same home identities are read from
+        self.console_dir = os.path.join(paths.archivist, "console")
+        self.alive_key: Optional[str] = None      # set by claim_port(): proves to `arann ui` whose page this is
 
     @property
     def cookie_name(self) -> str:
@@ -229,6 +243,21 @@ class Console:
 
     def who(self, cookies: Optional[dict], *, touch: bool = True) -> Optional[str]:
         return self.signin.who((cookies or {}).get(self.cookie_name), touch=touch)
+
+    def local(self, cookies: Optional[dict], *, touch: bool = True) -> bool:
+        """Did a one-time local link open this browser's session? Never an identity: `who` stays None for it."""
+        return self.signin.local((cookies or {}).get(self.cookie_name), touch=touch)
+
+    @property
+    def ui_command(self) -> str:
+        """What opens THIS page signed in, for a person to copy."""
+        return "arann ui" if self.port == 8000 else f"arann ui --port {self.port}"
+
+    def claim_port(self, *, by_ui: bool = False) -> None:
+        """After the port is bound: leave the key `arann ui` checks before it opens a link here. `by_ui`: it was started
+        by `arann ui`, which may then start it again after an update."""
+        self.code, self.by_ui = locallink.code_version(), by_ui
+        self.alive_key = locallink.write_key(self.console_dir, self.port)
 
     def _cookie(self, value: str, *, clear: bool = False) -> str:
         tail = "; Max-Age=0" if clear else ""
@@ -328,7 +357,7 @@ class Console:
                               nodes_ps=self.nodes_ps, clock=self.clock, show_retired=retired)
 
     # each route returns (status, content-type, body, extra headers)
-    def get(self, path: str, query: dict, cookies: Optional[dict] = None) -> tuple[int, str, bytes, dict]:
+    def get(self, path: str, query: dict, cookies: Optional[dict] = None, *, page_key: str = "") -> tuple[int, str, bytes, dict]:
         refresh = query.get("refresh", [""])[0] == "1"
         retired = query.get("retired", [""])[0] == "1"
         # per request thread: the header must never show another request's identity. Only a page under
@@ -336,7 +365,36 @@ class Console:
         self._tls.who = self.who(cookies, touch=path != "/acts/whoami")
         self.acts.sweep()                       # expired sheets leave memory on the next request, whatever it is
         if path in ("/", ""):
-            return self._page(200, "Archives", "/", self._home_page(refresh, query), {}, acts=True)
+            return self._front_home(refresh, query)
+        if path == "/new":
+            if self.installer.home().missing:
+                return self._to_overview()
+            return self._front(200, "New deployment", front.new_page(self.csrf))
+        if path.startswith("/d/") and path.count("/") == 2:
+            return self._front_deployment(path[3:], refresh, query)
+        if path.startswith("/d/") and path.endswith("/next") and path.count("/") == 3:
+            return self._front_next(path[3:-len("/next")])
+        if path == "/api/home":
+            parts, busy, say = self._home_parts(3.0)
+            return self._json(200, front.feed(parts, busy=busy, say=say))
+        if path.startswith("/api/d/") and path.count("/") == 3:
+            dep = path[len("/api/d/"):]
+            if not self._known(dep):
+                return self._json(404, {"error": "no such deployment"})
+            parts, busy, say = self._deployment_parts(dep, 1.5)
+            return self._json(200, front.feed(parts, busy=busy, say=say))
+        if path == "/api/alive":
+            nonce = query.get("nonce", [""])[0]
+            if not self.alive_key or not locallink.NONCE.fullmatch(nonce):
+                return self._json(404, {"error": "not found"})
+            return self._json(200, locallink.alive(self.alive_key, self.port, nonce, {
+                "version": self.code, "by_ui": self.by_ui, "pid": os.getpid(),
+                "busy": self.arann.working() or self.acts.in_hand > 0
+                or bool("_sudo" in self.__dict__ and self._sudo.waiting())}))
+        if path == "/signin/local":
+            return self._front(200, "Opening", front.local_sign_in_page(self.ui_command))
+        if path == "/overview":
+            return self._page(200, "Overview", "/overview", self._home_page(refresh, query), {}, acts=True)
         if path.startswith("/static/"):
             name = path[len("/static/"):]
             if name not in STATIC:
@@ -374,22 +432,45 @@ class Console:
             return self._page(200, f"{svc} logs", "/services", body, {})
         if path == "/signin":
             body = pages.signin_page(self.identities(), available=self.signin.available,
-                                     csrf=self.csrf, notice=query.get("notice", [""])[0][:200])
+                                     csrf=self.csrf, notice=self._notice(query))
             return self._page(200, "Sign in", "", body, {})
         if path == "/acts/whoami":
             # read by console.js on every page; does NOT touch the idle clock (the 30 s refresh would
             # otherwise keep an unattended console signed in until the 24-hour cap)
-            return self._json(200, {"address": self.who(cookies, touch=False)})
+            local = {"local": True} if self.local(cookies, touch=False) else {}
+            return self._json(200, {"address": self.who(cookies, touch=False), **local})
+        if path.startswith("/acts/log/"):
+            # what a command printed: only for the browser that signed in, and never with anything like a key in it
+            session, dep = (cookies or {}).get(self.cookie_name), path[len("/acts/log/"):]
+            if not self.signin.holds(session, page_key):
+                return self._json(403, {"error": f"To read this, open this page from your terminal: {self.ui_command}"})
+            if not svcmod.DEPLOYMENT.fullmatch(dep):
+                return self._json(404, {"error": "no such deployment"})
+            return self._json(200, {"log": svcmod.shown_log(self._job_log(dep))})
+        if path.startswith("/acts/details/"):
+            # commands, and what they printed, from the installer's own record: the same check as the log above
+            dep = path[len("/acts/details/"):]
+            if not self.signin.holds((cookies or {}).get(self.cookie_name), page_key):
+                return self._json(403, {"error": f"To read this, open this page from your terminal: {self.ui_command}"})
+            if dep and not self._known(dep):
+                return self._json(404, {"error": "no such deployment"})
+            r = self.installer.checklist(dep, max_age=1.5) if dep else self.installer.home(max_age=60)
+            rows = r.record["services"] if dep and r.record else []
+            return self._json(200, {"texts": {s["id"]: svcmod.without_keys("\n".join(s["details"])) for s in rows}
+                                    | {"": svcmod.without_keys(r.error or "")}})
         if path.startswith("/acts/"):
             act = self.acts.get(path[len("/acts/"):])
             if act is None:
                 return self._page(404, "Not found", "", pages.error_page(
                     "That sheet is unknown, already used or expired. Nothing was done."), {})
-            return self._page(200, act.title, "", pages.sheet_page(act, who=self._tls.who, csrf=self.csrf), {},
-                              acts=True)
+            sheet = pages.sheet_page(act, who=self._tls.who, csrf=self.csrf, local=self.local(cookies),
+                                     ui=self.ui_command)
+            if act.facts:
+                return self._front(200, act.title, sheet)
+            return self._page(200, act.title, "", sheet, {}, acts=True)
         snap = self.snapshot(refresh=refresh, retired=retired)
         if path == "/chains":
-            notice = query.get("notice", [""])[0][:200]
+            notice = self._notice(query)
             return self._page(200, "Chains", "/chains", pages.chains_page(snap, csrf=self.csrf, notice=notice), snap,
                               acts=True)
         if path.startswith("/chains/"):
@@ -400,7 +481,7 @@ class Console:
             return self._page(200, c["name"], "/chains" if c.get("local") else "/watching",
                               pages.chain_page(c, csrf=self.csrf), snap, acts=True)
         if path == "/watching":
-            notice = query.get("notice", [""])[0][:200]
+            notice = self._notice(query)
             return self._page(200, "Chains you watch", "/watching",
                               pages.watching_page(snap, csrf=self.csrf, notice=notice), snap, acts=True)
         if path == "/nodes":
@@ -416,6 +497,391 @@ class Console:
             title, active, body, snap=snap, csrf=self.csrf, who=getattr(self._tls, "who", None),
             signin_available=self.signin.available, show_who=acts,
             banner="" if active == "/updates" else pages.update_banner(self._updates_waiting())).encode(), {}
+
+    # ── the Archivist page: Home and one deployment (front.py, checklist.py) ────────────────────────────
+
+    @property
+    def installer(self) -> clmod.Installer:
+        """Over this console's arann (made again if a test swaps arann)."""
+        d = self.__dict__.get("_installer")
+        if d is None or d.arann is not self.arann:
+            d = self._installer = clmod.Installer(self.arann)
+        return d
+
+    @property
+    def checks(self) -> clmod.Checks:
+        """The checks this page starts by itself (made again if a test swaps arann)."""
+        d = self.__dict__.get("_checks")
+        if d is None or d.arann is not self.arann:
+            d = self._checks = clmod.Checks(self.arann)
+        return d
+
+    def _start_check(self, kind: str, dep: str, *, by_hand: bool = False) -> bool:
+        installer = self.installer
+        return self.checks.start(kind, dep, lambda: installer.forget(dep), by_hand=by_hand)
+
+    def _keep_page_checked(self, page: str) -> bool:
+        """An open, signed-in page read itself again. For what it shows: check the services when their last check is older
+        than ten minutes, and look for a newer release once a day. Nothing starts beside work that runs. Did one start?"""
+        if page == "/api/home":
+            r = self.installer.home(max_age=20.0)
+            deps = [] if r.error or not r.record else r.record["deployments"]
+            return any([self._keep_checked(d["name"], checked_at=d["checked_at"], look=d["where"] == "gcp"
+                                           and d["state"] != "paused" and d["services_well"] > 0) for d in deps])
+        dep = page.removeprefix("/api/d/")
+        if page == dep or not self._known(dep):
+            return False
+        r = self.installer.checklist(dep, max_age=20.0)
+        if r.error or not r.record or r.record["now"]:
+            return False
+        k = self.installer.copies(dep, max_age=20.0).record if clmod.can_look(r.record) else None
+        if k and k["now"]:                                   # a copy stops the chain for a moment
+            return False
+        u = r.record["updates"]
+        return self._keep_checked(dep, checked_at=r.record["checked_at"], look=clmod.can_look(r.record),
+                                  timer=bool(u and u["automatic"] and u["timer"]))
+
+    def _keep_checked(self, dep: str, *, look: bool, checked_at: Optional[str], timer: Optional[bool] = None) -> bool:
+        """`timer`: the daily automatic update looks for releases itself. A look of ours would put its own off by a day, so
+        there is none. None: not known here (Home), and then the setting decides."""
+        started = False
+        try:
+            if self._busy(dep):
+                return False
+            if look and min(clmod.age(checked_at, time.time()), self.checks.since(clmod.LOOK, dep)) > clmod.LOOK_EVERY:
+                started = self._start_check(clmod.LOOK, dep)
+            uc = self.arann.update_check(dep)
+            if timer or timer is None and self.arann.auto_mode(dep) == "nightly":
+                return started
+            failed = bool(uc and (uc["error"] or uc["fetch_error"]))
+            if clmod.age(uc and uc["checked_at"], time.time()) > (clmod.RETRY_UPDATES if failed else clmod.UPDATES_EVERY) \
+                    and self.checks.since(clmod.UPDATES, dep) > clmod.RETRY_UPDATES:
+                started = self._start_check(clmod.UPDATES, dep) or started
+        except svcmod.ServicesError:
+            pass
+        return started
+
+    def _may_check(self, mine: bool) -> None:
+        """A check starts a program, so it needs the session as Confirm does; it changes nothing, so it needs no sheet."""
+        if not mine:
+            raise svcmod.ServicesError(f"open this page from your terminal first: {self.ui_command}")
+
+    def _check_now(self, dep: str, mine: bool) -> tuple[int, str, bytes, dict]:
+        """"Check now"."""
+        try:
+            self._may_check(mine)
+            c = self._idle(dep)
+            if clmod.held_back(c):
+                raise svcmod.ServicesError("the archive is paused. Resume it first")
+            if not clmod.can_look(c):
+                raise svcmod.ServicesError("there is nothing to check yet")
+            self._start_check(clmod.LOOK, dep, by_hand=True)
+        except svcmod.ServicesError as ex:
+            return self._redirect(f"Nothing was checked: {ex}", f"/d/{dep}" if svcmod.DEPLOYMENT.fullmatch(dep) else "/")
+        return 303, "text/plain", b"", {"Location": f"/d/{dep}"}
+
+    def _check_updates_now(self, mine: bool) -> tuple[int, str, bytes, dict]:
+        """"Check for updates" on Home: every deployment keeps its own record of the newest release."""
+        try:
+            self._may_check(mine)
+            free = [d["name"] for d in (self.installer.home().record or {"deployments": []})["deployments"]
+                    if not self._busy(d["name"])]
+            if not free:
+                raise svcmod.ServicesError("something is being installed or updated; wait for it to finish")
+            for dep in free:
+                self._start_check(clmod.UPDATES, dep, by_hand=True)
+        except svcmod.ServicesError as ex:
+            return self._redirect(f"Nothing was checked: {ex}", "/")
+        return 303, "text/plain", b"", {"Location": "/"}
+
+    def _job_log(self, dep: str) -> str:
+        return os.path.join(self.console_dir, "jobs", dep + ".log")
+
+    def _log_size(self, dep: str) -> int:
+        try:
+            return os.stat(self._job_log(dep)).st_size
+        except OSError:
+            return 0
+
+    def _known(self, dep: str) -> bool:
+        """Is there, or is there about to be, a deployment of this name? A made-up one starts no arann and is not kept."""
+        if not svcmod.DEPLOYMENT.fullmatch(dep):
+            return False
+        if self.arann.job(dep) or dep in svcmod.local_deployments(self.arann.home) or self._log_size(dep) or self._busy(dep):
+            return True
+        r = self.installer.home(max_age=60.0)
+        return any(d["name"] == dep for d in (r.record or {"deployments": []})["deployments"])
+
+    @staticmethod
+    def _to_overview() -> tuple[int, str, bytes, dict]:
+        return 303, "text/plain", b"", {"Location": "/overview"}
+
+    def _busy(self, dep: str) -> bool:
+        return self.arann.busy(dep, self._job_log(dep))
+
+    def _front(self, status: int, title: str, body: str, active: str = "") -> tuple[int, str, bytes, dict]:
+        return status, "text/html; charset=utf-8", pages.layout(
+            title, active, body, snap={"machine": "", "read_at": ""}, csrf=self.csrf, show_read=False).encode(), {}
+
+    def _home_parts(self, max_age: float) -> tuple[list, bool, str]:
+        r = self.installer.home(max_age=max_age)
+        deps = (r.record or {"deployments": []})["deployments"]
+        busy = {d["name"] for d in deps if self._busy(d["name"])}
+        looking = frozenset(d["name"] for d in deps if self.checks.running(clmod.LOOK, d["name"]))
+        updates = ("looking" if any(self.checks.running(clmod.UPDATES, d["name"]) for d in deps) else
+                   "missed" if any(self.checks.missed(clmod.UPDATES, d["name"]) for d in deps) else "")
+        parts, say = front.home_parts(r, now=time.time(), busy=busy, csrf=self.csrf, looking=looking, updates=updates)
+        return parts, bool(busy or looking or updates == "looking"), say
+
+    def _copies(self, dep: str, c: Optional[dict], busy: bool) -> Optional[clmod.Reading]:
+        """The reading of the disks; None where there is no such section."""
+        founded = clmod.service(c, clmod.FOUNDING) if c else None
+        # before it is founded there is nothing to copy
+        if not founded or not (founded["status"] in (*clmod.READY, "paused") or clmod.backup_due(c)):
+            return None
+        job = self.arann.job(dep)
+        now = busy and job is not None and job.verb == "copy"
+        copies = self.installer.copies(dep, max_age=1.5 if now else 10.0)
+        return None if copies.missing else copies
+
+    def _deployment_parts(self, dep: str, max_age: float) -> tuple[list, bool, str]:
+        busy = self._busy(dep)                 # asked BEFORE the read: a job that ends in between is seen next time
+        r = self.installer.checklist(dep, max_age=max_age)
+        copies = self._copies(dep, r.record, busy)
+        copying = bool(copies and copies.record and copies.record["now"])
+        looking = self.checks.running(clmod.LOOK, dep)
+        parts, say = front.deployment_parts(dep, r, csrf=self.csrf, busy=busy, job=self.arann.job(dep),
+                                            log=self._log_size(dep), now=time.time(), copies=copies, looking=looking,
+                                            missed=self.checks.missed(clmod.LOOK, dep))
+        return parts, busy or copying or looking or bool(r.record and r.record["now"]), say
+
+    def _front_home(self, refresh: bool, query: dict) -> tuple[int, str, bytes, dict]:
+        if self.installer.home(max_age=0.0 if refresh else 10.0).missing:
+            # an arann from before the checklist: the page people had, not one that cannot be read
+            return self._page(200, "Overview", "/overview", self._home_page(refresh, query), {}, acts=True)
+        parts, _, _ = self._home_parts(10.0)
+        return self._front(200, "Home", front.screen(parts, src="/api/home", notice=self._notice(query), csrf=self.csrf,
+                                                      ui=self.ui_command), "/")
+
+    def _front_deployment(self, dep: str, refresh: bool, query: dict) -> tuple[int, str, bytes, dict]:
+        if not self._known(dep):
+            return self._page(404, "Not found", "/", pages.error_page("No such deployment."), {})
+        if self.installer.checklist(dep, max_age=0.0 if refresh else 1.5).missing:
+            return self._to_overview()
+        if refresh:
+            self.installer.forget_copies(dep)
+        parts, _, _ = self._deployment_parts(dep, 1.5)
+        return self._front(200, dep, front.screen(parts, src=f"/api/d/{dep}", notice=self._notice(query), csrf=self.csrf,
+                                                      ui=self.ui_command))
+
+    def _front_next(self, dep: str) -> tuple[int, str, bytes, dict]:
+        """"What you can do next": text to copy. It starts nothing, and is read by whoever may read the deployment's page."""
+        if not self._known(dep):
+            return self._page(404, "Not found", "/", pages.error_page("No such deployment."), {})
+        r = self.installer.checklist(dep)
+        if r.missing:
+            return self._to_overview()
+        return self._front(200, ideas.TITLE, ideas.next_page(dep, r.record, self._copies(dep, r.record, self._busy(dep)),
+                                                              csrf=self.csrf))
+
+    def _start_checklist_job(self, act: actsmod.Act, dep: str, verb: str, sid: str, argv: list) -> None:
+        try:
+            self.arann.start_job(
+                dep, verb, argv, subject=sid, log=self._job_log(dep), timeout=svcmod.NO_TIMEOUT,
+                on_end=lambda j, outcome: self.acts.record(act, act.confirmed_by, outcome,
+                                                           "" if outcome == "done" else f"exit {j.exit}"))
+        except svcmod.ServicesError as ex:
+            raise actsmod.ActRefused(str(ex)) from None
+
+    def _checklist_act(self, dep: str, sid: str, verb: str) -> actsmod.Act:
+        """Install, update, go back or try again, for one service or all. The sheet is made from a fresh checklist, and
+        Confirm makes it once more: if what it would do has changed, or something is running, nothing starts."""
+        if sid == clmod.FOUNDING:            # whatever a record offers: its owner signs those records in their own terminal
+            raise svcmod.ServicesError("founding is done in your own terminal, never from this page")
+        if not self._known(dep):
+            raise svcmod.ServicesError("there is no deployment of that name here")
+
+        def look() -> tuple[str, list, list]:
+            r = self.installer.checklist(dep, max_age=0.0)
+            if r.error or r.record is None:
+                raise svcmod.ServicesError("the checklist could not be read just now; try again in a moment")
+            if r.record["now"] or self._busy(dep):
+                raise svcmod.ServicesError(f"{dep} is already being worked on; wait for it to finish")
+            if clmod.held_back(r.record):
+                raise svcmod.ServicesError("the archive is paused. Resume it first")
+            try:
+                title, facts = front.plan(dep, r.record, verb, sid)
+            except ValueError as ex:
+                raise svcmod.ServicesError(str(ex)) from None
+            return title, facts, clmod.argv(self.arann, dep, verb, sid, r.record)
+        title, facts, argv = look()
+        # the local link reaches the services the contract names, and the chain upgrade (the person's decision of 27
+        # December 2026: one click, when the Archivist holds the archive's key; when it does not, the record offers no
+        # action and `look` has refused). Anything else keeps the wallet sign-in as one of the archive's own
+        # identities, matched by the chain's genesis.
+        local_ok = sid == "all" or sid in clmod.SERVICE_IDS or sid == clmod.CHAIN_UPGRADE
+        genesis = None
+        if not local_ok:
+            try:
+                genesis = self.arann.status(dep, refresh=True).get("genesis")
+            except svcmod.ServicesError:
+                genesis = None
+            if not genesis:
+                raise svcmod.ServicesError("which chain this is could not be checked, so this cannot start here")
+
+        def run() -> str:
+            try:
+                again = look()
+            except svcmod.ServicesError as ex:
+                raise actsmod.ActRefused(str(ex)) from None
+            if again != (title, facts, argv):
+                raise actsmod.ActRefused("something changed since you opened that sheet. Look at it again")
+            self._start_checklist_job(act, dep, verb, sid, argv)
+            return ""
+        act = actsmod.Act(kind=f"checklist.{verb}", target=f"{dep}/{sid}", title=title, lines=[], facts=facts, run=run,
+                          command=argv, needs_sign_in=True, local_ok=local_ok, back=f"/d/{dep}", background=True,
+                          allowed=frozenset(self._identities_for(dep, genesis)))
+        return act
+
+    def _idle(self, dep: str) -> dict:
+        """The checklist read afresh, with nothing under way in this deployment."""
+        if not self._known(dep):
+            raise svcmod.ServicesError("there is no deployment of that name here")
+        r = self.installer.checklist(dep, max_age=0.0)
+        if r.error or r.record is None:
+            raise svcmod.ServicesError("the checklist could not be read just now; try again in a moment")
+        if r.record["now"] or self._busy(dep):
+            raise svcmod.ServicesError(f"{dep} is already being worked on; wait for it to finish")
+        return r.record
+
+    def _power_act(self, dep: str, verb: str) -> actsmod.Act:
+        """Pause or resume the whole archive. The sheet is the installer's own plan, and the job carries that plan's
+        fingerprint: it reads the project again and stops if anything is not as it was shown. Confirm does not read the
+        project here, which takes a while; it looks that the archive is still as it was and that nothing is under way."""
+        def offered() -> None:
+            p = self._idle(dep)["pause"]
+            if verb not in ("pause", "resume") or not p or verb not in p["actions"]:
+                raise svcmod.ServicesError("that is not on offer any more")
+        offered()
+        plan = self.arann.gcp_plan(dep, verb)
+        if not plan["todo"]:
+            raise svcmod.ServicesError(f"there is nothing to {verb}")
+        title, facts = front.power_facts(dep, verb, plan)
+        argv = self.arann.gcp_argv(dep, verb, plan["fingerprint"])
+        return self._page_act(dep, verb, clmod.ARCHIVE, title, facts, argv, offered, lines=plan["lines"])
+
+    def _copy_act(self, dep: str, volume: str) -> actsmod.Act:
+        """Copy the archive onto one of the person's disks: the archive is only read, and the disk is never erased."""
+        def look() -> tuple[str, list]:
+            if clmod.held_back(self._idle(dep)):
+                raise svcmod.ServicesError("the archive is paused. Resume it first")
+            r = self.installer.copies(dep, max_age=0.0)
+            if r.error or r.record is None:
+                raise svcmod.ServicesError("your copies could not be read just now; try again in a moment")
+            d = next((d for d in r.record["disks"] if d["volume"] == volume), None)
+            if d is None or "copy" not in d["actions"]:
+                raise svcmod.ServicesError("that disk cannot be copied to now. Is it connected?")
+            return front.copy_facts(d, r.record)
+        title, facts = look()
+
+        def same() -> None:
+            if look() != (title, facts):
+                raise svcmod.ServicesError("something changed since you opened that sheet. Look at it again")
+        return self._page_act(dep, "copy", volume, title, facts, clmod.copy_argv(self.arann, dep, volume), same)
+
+    def _automatic_act(self, dep: str, on: bool) -> actsmod.Act:
+        """Updates that install by themselves, on or off. It is a setting on this computer; nothing is updated now."""
+        def offered() -> None:
+            u = self._idle(dep)["updates"]
+            if u is None:
+                raise svcmod.ServicesError("updates cannot install by themselves here")
+            if u["automatic"] == on and (not on or u["timer"]):
+                raise svcmod.ServicesError(f"automatic updates are already {'on' if on else 'off'}")
+        offered()
+        title, facts = front.automatic_facts(dep)
+        return self._page_act(dep, clmod.AUTO_ON if on else clmod.AUTO_OFF, clmod.ARCHIVE, title, facts,
+                              clmod.automatic_argv(self.arann, dep, on), offered)
+
+    def _finish_act(self, dep: str, step: str, state: str) -> actsmod.Act:
+        """A step after the services: ticked or skipped, a note on this computer; or the chain's source, filed for real."""
+        def offered() -> None:
+            s = next((x for x in clmod.finishing(self._idle(dep)) if x["id"] == step), None)
+            if s is None or s["state"] == state or state not in clmod.FINISH_STATES or (step == clmod.SOURCE and s["state"] == "done"):
+                raise svcmod.ServicesError("that step is not on offer any more")
+        offered()
+        title, facts = front.source_facts() if (step, state) == (clmod.SOURCE, "done") else ("Save this step", [("What changes", "A note on this computer.")])
+        return self._page_act(dep, "finish", step, title, facts, clmod.finish_argv(self.arann, dep, step, state), offered)
+
+    def _finish_step(self, rest: str, who: Optional[str], local: bool) -> tuple[int, str, bytes, dict]:
+        """Ticked, skipped, or to do again: without a sheet, as `_automatic_off`. Filing the source always has its sheet."""
+        dep, _, more = rest.partition("/")
+        step, _, state = more.partition("/")
+        back = f"/d/{dep}" if svcmod.DEPLOYMENT.fullmatch(dep) else "/"
+        try:
+            if (step, state) == (clmod.SOURCE, "done"):
+                raise svcmod.ServicesError("filing the source is confirmed on its own sheet")
+            self.acts.confirm(self.acts.prepare(self._finish_act(dep, step, state)).id, who, local=local)
+        except (svcmod.ServicesError, actsmod.ActRefused) as ex:
+            return self._redirect(f"Nothing was changed: {ex}", back)
+        return 303, "text/plain", b"", {"Location": f"{back}#finish"}
+
+    def _automatic_off(self, dep: str, who: Optional[str], local: bool) -> tuple[int, str, bytes, dict]:
+        """Without a sheet, but held to the same sign-in as one, and written in the same record."""
+        try:
+            self.acts.confirm(self.acts.prepare(self._automatic_act(dep, False)).id, who, local=local)
+        except (svcmod.ServicesError, actsmod.ActRefused) as ex:
+            return self._redirect(f"Nothing was changed: {ex}", f"/d/{dep}" if svcmod.DEPLOYMENT.fullmatch(dep) else "/")
+        return 303, "text/plain", b"", {"Location": f"/d/{dep}"}
+
+    def _page_act(self, dep: str, verb: str, subject: str, title: str, facts: list, argv: list, still: Callable[[], None],
+                  lines: Optional[list] = None) -> actsmod.Act:
+        """An act of the archive as a whole that the one-time link may confirm. `still` raises when it no longer holds."""
+        def run() -> str:
+            try:
+                still()
+            except svcmod.ServicesError as ex:
+                raise actsmod.ActRefused(str(ex)) from None
+            self._start_checklist_job(act, dep, verb, subject, argv)
+            return ""
+        act = actsmod.Act(kind=f"checklist.{verb}", target=f"{dep}/{subject}", title=title, lines=lines or [], facts=facts,
+                          run=run, command=argv, needs_sign_in=True, local_ok=True, back=f"/d/{dep}", background=True,
+                          allowed=frozenset(self._identities_for(dep, None)))
+        return act
+
+    def _new_post(self, f: Callable[[str], str]) -> tuple[int, str, bytes, dict]:
+        v = {k: f(k) for k in ("name", "project", "region")}
+        try:
+            argv = clmod.new_argv(self.arann, v["name"], v["project"], v["region"])
+            self._name_is_free(v["name"])
+        except svcmod.ServicesError as ex:
+            return self._front(400, "New deployment", front.new_page(self.csrf, values=v, error=str(ex)))
+        dep = v["name"]
+
+        def run() -> str:
+            try:
+                self._name_is_free(dep)
+            except svcmod.ServicesError as ex:
+                raise actsmod.ActRefused(str(ex)) from None
+            self._start_checklist_job(act, dep, "new", "new", argv)
+            return ""
+        act = actsmod.Act(kind="checklist.new", target=dep, title=f"Set up {dep}", lines=[], run=run, command=argv,
+                          facts=front.new_facts(dep, v["project"], v["region"]), needs_sign_in=True, local_ok=True,
+                          back=f"/d/{dep}", background=True,
+                          allowed=frozenset(i["address"] for i in self.identities()))
+        try:
+            self.acts.prepare(act)
+        except actsmod.ActRefused as ex:
+            return self._front(400, "New deployment", front.new_page(self.csrf, values=v, error=str(ex)))
+        return 303, "text/plain", b"", {"Location": "/acts/" + act.id}
+
+    def _name_is_free(self, dep: str) -> None:
+        r = self.installer.home(max_age=0.0)
+        if r.error or r.record is None:
+            raise svcmod.ServicesError("your deployments could not be read just now; try again in a moment")
+        if any(d["name"] == dep for d in r.record["deployments"]) or dep in svcmod.local_deployments(self.arann.home):
+            raise svcmod.ServicesError(f"you already have a deployment called {dep}; choose another name")
+        if self._busy(dep):
+            raise svcmod.ServicesError(f"{dep} is already being set up")
 
     def _updates_waiting(self) -> list[dict]:
         """Deployments whose last update check found something to move (file reads only; never fetches)."""
@@ -449,7 +915,7 @@ class Console:
 
         # ── the Sudo tab (decision 11, SU2) ──
         if path.startswith("/acts/sudo/") or path.startswith("/sudo/"):
-            return self._sudo_post(path, f, who)
+            return self._sudo_post(path, f, who, mine=self.signin.holds(session, f("page_key")))
 
         # ── sign-in (F2.1) ──
         if path in ("/acts/signin/challenge", "/acts/signin/verify"):
@@ -459,15 +925,36 @@ class Console:
                     nonce, message = self.signin.challenge(f("address"), allowed)
                     return self._json(200, {"nonce": nonce, "message": "0x" + message.hex(),
                                             "text": message.decode()})
-                tok = self.signin.verify(f("nonce"), f("address"), f("signature"), allowed)
+                tok = self.signin.verify(f("nonce"), f("address"), f("signature"), allowed, old=session)
             except signin.SignInError as ex:
                 return self._json(403, {"error": str(ex)})
-            self.signin.sign_out(session)                 # a new sign-in replaces this browser's old session
-            return self._json(200, {"ok": True, "address": f("address")}, {"Set-Cookie": self._cookie(tok)})
+            return self._json(200, {"ok": True, "address": f("address"), "page_key": self.signin.page_key(tok)},
+                              {"Set-Cookie": self._cookie(tok)})
+        if path == "/acts/local":               # the one-time link of `arann ui` (locallink.py)
+            if not locallink.consume(self.console_dir, self.port, f("token"), clock=self.clock):
+                return self._json(403, {"error": "This link was already used, or it is too old."})
+            tok = self.signin.open_local(session)
+            return self._json(200, {"ok": True, "page_key": self.signin.page_key(tok)}, {"Set-Cookie": self._cookie(tok)})
         if path == "/acts/signout":
             self.signin.sign_out(session)
-            return 303, "text/plain", b"", {"Location": "/signin?notice=" + _q("Signed out."),
+            return 303, "text/plain", b"", {"Location": self._with_notice("/signin", "Signed out."),
                                             "Set-Cookie": self._cookie("", clear=True)}
+
+        # ── the checks of the Archivist page: under /acts/, where the session's cookie is sent ──
+        if path in ("/acts/keep-checked", "/acts/check-updates") or path.startswith("/acts/check/"):
+            mine = self.signin.holds(session, f("page_key"))
+            if path == "/acts/keep-checked":
+                return self._json(200, {"started": mine and self._keep_page_checked(f("page"))})
+            if path == "/acts/check-updates":
+                return self._check_updates_now(mine)
+            return self._check_now(path[len("/acts/check/"):], mine)
+        if path.startswith(f"/acts/{clmod.AUTO_OFF}/"):
+            mine = self.signin.holds(session, f("page_key"))
+            return self._automatic_off(path[len(f"/acts/{clmod.AUTO_OFF}/"):], who if mine else None, mine and self.local(cookies))
+
+        if path.startswith("/acts/finish/"):
+            mine = self.signin.holds(session, f("page_key"))
+            return self._finish_step(path[len("/acts/finish/"):], who if mine else None, mine and self.local(cookies))
 
         # ── sheets (F2.1) ──
         if path.startswith("/acts/") and path.count("/") == 3:
@@ -478,14 +965,21 @@ class Console:
             if verb == "confirm":
                 pending = self.acts.get(act_id)
                 back = pending.back if pending else "/chains"
+                # the cookie alone is not enough: any other program on 127.0.0.1 this browser visits is sent it too
+                mine = self.signin.holds(session, f("page_key"))
                 try:
-                    act, notice = self.acts.confirm(act_id, who)
+                    act, notice = self.acts.confirm(act_id, who if mine else None, local=mine and self.local(cookies))
                 except actsmod.ActRefused as ex:
                     if act_id in self._reveals and "already used" in str(ex):
                         return self._redirect("That password was already made and shown once. If you did not see it "
                                               "(a double click, a dropped connection), make another from the "
-                                              "Overview.", "/")
-                    return self._redirect(f"Not done: {ex}", back)
+                                              "Overview.", "/overview")
+                    ran = self.acts.ran(act_id) if pending is None else None
+                    if ran and ran[1]:             # a second tab, or Back: the first Confirm is what counts
+                        return self._redirect("That was already confirmed. This page shows where it is.", ran[0])
+                    return self._redirect(f"Not done: {ex}", ran[0] if ran else back)
+                if act.facts:                      # the page it goes back to says what is happening
+                    return 303, "text/plain", b"", {"Location": act.back}
                 if act.reveal:
                     self._reveals.append(act_id)      # remembered once it RAN (ids only): a replay can say what happened
                     del self._reveals[:-64]
@@ -497,13 +991,29 @@ class Console:
                 return self._redirect(notice, back)
             return 404, "text/plain; charset=utf-8", b"not found", {}
 
+        # ── the Archivist page: a new deployment, and the checklist's actions ──
+        if path == "/new":
+            return self._new_post(f)
+        if path.startswith("/d/") and path.count("/") == 4:
+            _, _, dep, sid, verb = path.split("/")
+            back = f"/d/{dep}" if svcmod.DEPLOYMENT.fullmatch(dep) else "/"
+            try:
+                make = (self._automatic_act(dep, True) if (sid, verb) == (clmod.ARCHIVE, clmod.AUTO_ON)
+                        else self._power_act(dep, verb) if sid == clmod.ARCHIVE else self._copy_act(dep, sid) if verb == "copy"
+                        else self._finish_act(dep, sid, "done") if (sid, verb) == (clmod.SOURCE, "file")
+                        else self._checklist_act(dep, sid, verb))
+                act = self.acts.prepare(make)
+            except (svcmod.ServicesError, actsmod.ActRefused) as ex:
+                return self._redirect(f"Nothing was started: {ex}", back)
+            return 303, "text/plain", b"", {"Location": "/acts/" + act.id}
+
         # ── the local custodian console's login (S4c) ──
         if path.startswith("/console/") and path.count("/") == 3 and path.endswith("/password"):
             dep = path.split("/")[2]
             try:
                 act = self.acts.prepare(self._console_password_act(dep, f("owner"), who))
             except (svcmod.ServicesError, actsmod.ActRefused) as ex:
-                return self._redirect(f"Not done: {ex}", "/")
+                return self._redirect(f"Not done: {ex}", "/overview")
             return 303, "text/plain", b"", {"Location": "/acts/" + act.id}
 
         # ── one service at a time (auto-update S5): /updates/<dep>/<service-update|service-rollback>/<svc> ──
@@ -541,7 +1051,7 @@ class Console:
                 try:
                     act = self.acts.prepare(self._gcp_act(dep, "pause" if verb == "gcp-pause" else "resume"))
                 except (svcmod.ServicesError, actsmod.ActRefused) as ex:
-                    return self._redirect(f"Not done: {ex}", "/")
+                    return self._redirect(f"Not done: {ex}", "/overview")
                 return 303, "text/plain", b"", {"Location": "/acts/" + act.id}
             if verb not in ("start", "stop", "keep-on", "keep-off", "door-open", "door-close"):
                 return 404, "text/plain; charset=utf-8", b"not found", {}
@@ -562,9 +1072,11 @@ class Console:
                 entry = src.validate_watch_entry(entry)
             except ValueError as ex:
                 return self._redirect(f"Not added: {ex}", "/watching")
-            entries = [x for x in entries if x["name"] != entry["name"]] + [entry]
-            src.save_watch_list(self.paths, entries)
-            return self._redirect(f"Watching {entry['name']}.", "/watching")
+            try:
+                act = self.acts.prepare(self._watch_act(entry))
+            except actsmod.ActRefused as ex:
+                return self._redirect(f"Not done: {ex}", "/watching")
+            return 303, "text/plain", b"", {"Location": "/acts/" + act.id}
         if path == "/chains/node":
             try:
                 act = self.acts.prepare(self._node_join_act(f("name"), spec=f("spec"), rpc=f("rpc"),
@@ -593,7 +1105,7 @@ class Console:
         return d
 
     def _sudo_get(self, path: str, query: dict) -> tuple[int, str, bytes, dict]:
-        notice = query.get("notice", [""])[0][:200]
+        notice = self._notice(query)
         if path == "/sudo":
             body = pages.sudo_page(self.sudo.overview(), available=self.arann.available, notice=notice)
             return self._page(200, "Sudo", "/sudo", body, {})
@@ -614,29 +1126,31 @@ class Console:
         return frozenset(self._identities_for(dep, rec.get("genesis") if isinstance(rec.get("genesis"), str)
                                               else None))
 
-    def _sudo_post(self, path: str, f: Callable[[str], str], who: Optional[str]) -> tuple[int, str, bytes, dict]:
+    def _sudo_post(self, path: str, f: Callable[[str], str], who: Optional[str], *,
+                   mine: bool) -> tuple[int, str, bytes, dict]:
         """`/acts/sudo/<dep>/<id>/prepare|submit|release` (JSON, for console.js) and `/sudo/<dep>/<id>/refuse` (a
         sheet). The gate and the form token have already been checked. Prepare needs a sign-in as one of the
         archive's identities (so nobody else can hold claims and keep the person from signing); the wallet's
-        signature over the act is what proves the sudo key. Refuse needs the same sign-in, at its sheet's Confirm."""
+        signature over the act is what proves the sudo key. All three need the page's half of the sign-in (`mine`), as
+        every Confirm does: the cookie alone goes to any program on 127.0.0.1. Refuse needs the same sign-in, at its
+        sheet's Confirm."""
         parts = path.split("/")
         if path.startswith("/acts/sudo/") and len(parts) == 6:
             _, _, _, dep, act_id, verb = parts
             try:
+                if verb not in ("prepare", "submit", "release"):
+                    return 404, "text/plain; charset=utf-8", b"not found", {}
+                if not mine or (verb == "prepare" and (not who or who not in self._sudo_allowed(dep, act_id))):
+                    return self._json(403, {"error": "sign in with your wallet as one of this archive's identities first",
+                                            "signin": f"/signin?next=/sudo/{dep}/{act_id}"})
                 if verb == "prepare":
-                    if not who or who not in self._sudo_allowed(dep, act_id):
-                        return self._json(403, {"error": "sign in with your wallet as one of this archive's "
-                                                         "identities first", "signin": f"/signin?next=/sudo/{dep}/"
-                                                                                       f"{act_id}"})
                     return self._json(200, self.sudo.prepare(dep, act_id))
                 if verb == "submit":
                     return self._json(200, self.sudo.submit(dep, act_id, signature=f("signature"), nonce=f("nonce"),
                                                             claim=f("claim")))
-                if verb == "release":
-                    return self._json(200, {"released": self.sudo.release(dep, act_id, f("claim"))})
+                return self._json(200, {"released": self.sudo.release(dep, act_id, f("claim"))})
             except sudomod.SudoTabError as ex:
                 return self._json(409, {"error": str(ex)})
-            return 404, "text/plain; charset=utf-8", b"not found", {}
         if len(parts) == 5 and parts[4] == "refuse":
             _, _, dep, act_id, _ = parts
             back = f"/sudo/{dep}/{act_id}"
@@ -755,10 +1269,10 @@ class Console:
             act = holder["act"]
             self.arann.start_job(dep, words, argv, on_end=lambda j, outcome: self.acts.record(
                 act, act.confirmed_by, outcome, "" if outcome == "done" else f"exit {j.exit}"))
-            return f"{title}: started. The Archives page shows when it is done."
+            return f"{title}: started. The Overview shows when it is done."
 
         act = actsmod.Act(kind=f"gcp.{verb}", target=dep, title=title, lines=lines, run=run, command=argv,
-                          needs_sign_in=True, allowed=allowed, back="/", background=True)
+                          needs_sign_in=True, allowed=allowed, back="/overview", background=True)
         holder["act"] = act
         return act
 
@@ -814,7 +1328,7 @@ class Console:
                    "It can be done for any owner of the console: the custodian's wallet sign-in is the check.",
                    "The password is never written to a log, a file or a web address, and the Archivist keeps nothing "
                    "of it after the page is sent. It writes nothing to any chain."],
-            run=run, needs_sign_in=True, allowed=allowed, back="/", reveal=True)
+            run=run, needs_sign_in=True, allowed=allowed, back="/overview", reveal=True)
 
     def _home_page(self, refresh: bool, query: Optional[dict] = None) -> str:
         rows = self._deployment_rows(refresh)
@@ -839,7 +1353,7 @@ class Console:
                 r["console"] = {"card": card, "state": self.arann.console_state(card, r["status"]),
                                 "custodians": self._custodians_for(r["name"], r["status"].get("genesis"))}
         return pages.home_page(rows, available=self.arann.available, consoles=consoles, csrf=self.csrf,
-                               notice=(query or {}).get("notice", [""])[0][:200])
+                               notice=self._notice(query))
 
     def _chain_sheet(self, path: str, query: dict) -> tuple[int, str, bytes, dict]:
         """A chain option's sheet (hybrid H4): read-only. It shows what would happen and the commands for the person's
@@ -854,7 +1368,7 @@ class Console:
             c = self.arann.chain_nodes(dep) if self.arann.available else None
         except svcmod.ServicesError:
             c = None
-        return self._page(200, known[verb], "/", pages.chain_sheet_page(dep, verb, c, node=node), {})
+        return self._page(200, known[verb], "/overview", pages.chain_sheet_page(dep, verb, c, node=node), {})
 
     def _services_page(self, refresh: bool, query: dict) -> str:
         rows = []
@@ -868,7 +1382,7 @@ class Console:
             entry["identities"] = self._identities_for(dep, (entry["status"] or {}).get("genesis"))
             rows.append(entry)
         return pages.services_page(rows, available=self.arann.available, home=self.arann.home,
-                                   who=self._tls.who, csrf=self.csrf, notice=query.get("notice", [""])[0][:200])
+                                   who=self._tls.who, csrf=self.csrf, notice=self._notice(query))
 
     # ── updates (S6 U6) ────────────────────────────────────────────────────────────────────────────────
 
@@ -879,25 +1393,50 @@ class Console:
                 uc = self.arann.update_check(dep)
             except svcmod.ServicesError:
                 uc = None
-            rows.append({"name": dep, "check": uc, "job": self.arann.job(dep)})
+            rows.append({"name": dep, "check": uc, "job": self.arann.job(dep), "google": self._on_google(dep)})
         return pages.updates_page(rows, available=self.arann.available, csrf=self.csrf,
-                                  notice=query.get("notice", [""])[0][:200])
+                                  notice=self._notice(query))
+
+    def _on_google(self, dep: str) -> bool:
+        """Is this an archive whose every service runs on Google Cloud, its toolbox too? Its checklist says so: `updates` is
+        there exactly for those (arann's `upgrade.on_google`). One set up in the cloud that cannot be read now counts too."""
+        home = self.installer.home(max_age=20.0).record
+        if not any(d["name"] == dep and d["where"] == "gcp" for d in (home or {"deployments": []})["deployments"]):
+            return False
+        c = self.installer.checklist(dep, max_age=20.0).record
+        return c is None or c["updates"] is not None
+
+    def _not_beside_other_work(self, dep: str) -> None:
+        """As the checklist's sheets: work an earlier page server started, or that Home started, counts too."""
+        if self._busy(dep):
+            raise svcmod.ServicesError(f"{dep} is already being worked on; wait for it to finish")
+
+    def _start_update_job(self, dep: str, verb: str, argv: list, **kw) -> None:
+        try:
+            self._not_beside_other_work(dep)
+            self.arann.start_job(dep, verb, argv, **kw)
+        except svcmod.ServicesError as ex:
+            raise actsmod.ActRefused(str(ex)) from None
 
     def _update_act(self, dep: str, verb: str) -> actsmod.Act:
         """Check (fetches release tags, moves nothing), Apply or Roll back: a background `arann upgrade` job that
-        runs only from its sheet. Apply and Roll back need a sign-in as one of the deployment's identities."""
+        runs only from its sheet, on a sign-in as one of the deployment's identities. The one-time link may Check."""
         argv = self.arann.upgrade_argv(dep, "check") if verb == "check" else None
+        self._not_beside_other_work(dep)
         if verb == "check":
             title = f"Check for updates for {dep}"
             lines = ["Fetches the Archivist's release tags and records what an update would move "
                      f"(`arann upgrade {dep} --check`). No service is touched and nothing is deployed.",
                      "It writes nothing to any chain."]
-            needs, allowed, timeout = False, frozenset(), 300.0
+            try:
+                st = self.arann.status(dep, refresh=True)
+            except svcmod.ServicesError:             # a check must work then too: the link can still confirm it
+                st = None
+            timeout = 300.0
         else:
             st = self.arann.status(dep, refresh=True)
-            allowed = frozenset(self._identities_for(dep, st.get("genesis"),
-                                                     node_only=st.get("joined") is True and not st.get("founded")))
-            needs, timeout = True, svcmod.UPGRADE_TIMEOUT
+            timeout = svcmod.UPGRADE_TIMEOUT
+            google = self._on_google(dep)
             uc = self.arann.update_check(dep)
             if verb == "apply":
                 if not uc or not uc["available"]:
@@ -919,8 +1458,11 @@ class Console:
                     lines.append("On Google Cloud a new version or revision is deployed with no traffic, its own address "
                                  "is checked, and only then does it take the traffic; the one it replaces is kept. "
                                  "Deploying and building cost a little on the project's bill.")
-                lines.append("If any service fails its check, every service that moved is put back, and the code goes "
-                             "back to the version it was on.")
+                lines += (["The services move one after another, and it stops at the first that fails. That one keeps its "
+                           "old version. Those that already moved stay on the new one, and so does the Archivist's code.",
+                           f"Each service can go back by itself, on the page of {dep}."] if google else
+                          ["If any service fails its check, every service that moved is put back, and the code goes "
+                           "back to the version it was on."])
                 if rel.get("breaking"):
                     lines.append("This release is marked BREAKING: read its notes before you confirm.")
                 if rel.get("migrations"):
@@ -933,6 +1475,9 @@ class Console:
                 lines.append("If the plan has changed by the time you confirm (a newer release, a service moved), "
                              "nothing is applied: check again and read the new plan.")
             else:
+                if google:
+                    raise svcmod.ServicesError(f"this archive runs on Google Cloud, where each service goes back by itself. "
+                                               f"Open {dep} from Home and choose Roll back beside the service")
                 argv = self.arann.upgrade_argv(dep, "rollback")
                 title = f"Roll back {dep}'s last update"
                 lines = ["The code goes back to where the last update started (`ops/update.py --rollback`); if it "
@@ -941,17 +1486,19 @@ class Console:
                          "back to the versions that were kept (nothing new is deployed), and local services restart.",
                          "Migrations that the update ran stay applied.", "It writes nothing to any chain."]
 
+        allowed = frozenset() if st is None else frozenset(self._identities_for(
+            dep, st.get("genesis"), node_only=st.get("joined") is True and not st.get("founded")))
         holder: dict = {}
 
         def run() -> str:
             act = holder["act"]
-            self.arann.start_job(dep, f"upgrade-{verb}", argv, timeout=timeout,
-                                 on_end=lambda j, outcome: self.acts.record(
-                                     act, act.confirmed_by, outcome, "" if outcome == "done" else f"exit {j.exit}"))
+            self._start_update_job(dep, f"upgrade-{verb}", argv, timeout=timeout,
+                                   on_end=lambda j, outcome: self.acts.record(
+                                       act, act.confirmed_by, outcome, "" if outcome == "done" else f"exit {j.exit}"))
             return f"{title}: started. This page shows when it is done."
 
         act = actsmod.Act(kind=f"update.{verb}", target=dep, title=title, lines=lines, run=run, command=argv,
-                          needs_sign_in=needs, allowed=allowed, back="/updates", background=True)
+                          needs_sign_in=True, local_ok=verb == "check", allowed=allowed, back="/updates", background=True)
         holder["act"] = act
         return act
 
@@ -960,6 +1507,7 @@ class Console:
         `arann upgrade <dep> --service <svc>` job that runs only from its sheet, on a sign-in as one of the deployment's
         identities. arann re-verifies the feed itself and refuses if it names another release than the sheet showed."""
         uc = self.arann.update_check(dep)
+        self._not_beside_other_work(dep)
         fd = (uc or {}).get("feed") or {}
         row = next((r for r in fd.get("services") or [] if r["name"] == svc), None)
         if row is None or not row["movable"]:
@@ -995,9 +1543,9 @@ class Console:
 
         def run() -> str:
             act = holder["act"]
-            self.arann.start_job(dep, f"upgrade-service-{verb}", argv, timeout=svcmod.UPGRADE_TIMEOUT,
-                                 on_end=lambda j, outcome: self.acts.record(
-                                     act, act.confirmed_by, outcome, "" if outcome == "done" else f"exit {j.exit}"))
+            self._start_update_job(dep, f"upgrade-service-{verb}", argv, timeout=svcmod.UPGRADE_TIMEOUT,
+                                   on_end=lambda j, outcome: self.acts.record(
+                                       act, act.confirmed_by, outcome, "" if outcome == "done" else f"exit {j.exit}"))
             return f"{title}: started. This page shows when it is done."
 
         act = actsmod.Act(kind=f"update.service-{verb}", target=f"{dep}/{svc}", title=title, lines=lines, run=run,
@@ -1369,8 +1917,27 @@ class Console:
                           needs_sign_in=True, allowed=allowed, back="/services", background=True)
         return act
 
+    def _anyone_here(self) -> frozenset:
+        """Every identity this machine holds: who may change what is only this console's own."""
+        return frozenset(i["address"] for i in self.identities())
+
+    def _watch_act(self, entry: dict) -> actsmod.Act:
+        """Watch a chain: from then on this console calls the address given, so a sheet and a sign-in, as for forget."""
+        name = entry["name"]
+
+        def run() -> str:
+            entries = src.watch_list(src.Reader(self.paths))     # read again: it may have changed since
+            src.save_watch_list(self.paths, [x for x in entries if x["name"] != name] + [entry])
+            return f"Watching {name}."
+        return actsmod.Act(
+            kind="watch.add", target=name, title=f"Watch {name}", run=run, back="/watching",
+            needs_sign_in=True, local_ok=True, allowed=self._anyone_here(),
+            lines=[f"Adds {name} to this console's own list ({self.paths.watch_file}), or replaces the entry of that name.",
+                   f"From then on this console reads the chain at {', '.join(entry['rpc'])}.",
+                   "Starts no node and writes nothing to any chain."])
+
     def _forget_act(self, name: str) -> actsmod.Act:
-        """Stop watching a chain: local bookkeeping (§5), so a sheet but no sign-in."""
+        """Stop watching a chain: this console's own list, so either sign-in here may do it."""
         def run() -> str:
             entries = src.watch_list(src.Reader(self.paths))     # read again: it may have changed since
             if not any(x["name"] == name for x in entries):
@@ -1379,20 +1946,29 @@ class Console:
             return f"Stopped watching {name}. No node or chain was touched."
         return actsmod.Act(
             kind="watch.forget", target=name, title=f"Stop watching {name}", run=run, back="/watching",
+            needs_sign_in=True, local_ok=True, allowed=self._anyone_here(),
             lines=[f"Removes {name} from this console's own list ({self.paths.watch_file}).",
                    "Starts or stops no node, deletes no data and writes nothing to any chain.",
                    "If another record on this machine also names the chain, it stays on the Watching page."])
 
-    @staticmethod
-    def _redirect(notice: str, back: str = "/chains") -> tuple[int, str, bytes, dict]:
+    def _with_notice(self, path: str, notice: str) -> str:
+        """`path` with an id that stands for `notice`. The words stay here: a page never shows words an address brought,
+        because anyone can write an address."""
+        key = secrets.token_urlsafe(9)
+        with self._notice_lock:
+            self._notices[key] = notice[:300]
+            while len(self._notices) > 64:
+                del self._notices[next(iter(self._notices))]
+        return path + ("&" if "?" in path else "?") + "notice=" + key
+
+    def _notice(self, query: Optional[dict]) -> str:
+        with self._notice_lock:
+            return self._notices.get((query or {}).get("notice", [""])[0], "")
+
+    def _redirect(self, notice: str, back: str = "/chains") -> tuple[int, str, bytes, dict]:
         if not _BACK.fullmatch(back or ""):      # fullmatch: `$` alone would let "/x\n" through
             back = "/chains"
-        return 303, "text/plain", b"", {"Location": back + ("&" if "?" in back else "?") + "notice=" + _q(notice)}
-
-
-def _q(s: str) -> str:
-    from urllib.parse import quote
-    return quote(s)
+        return 303, "text/plain", b"", {"Location": self._with_notice(back, notice)}
 
 
 def make_handler(app: Console):
@@ -1449,9 +2025,12 @@ def make_handler(app: Console):
             if self._refuse():
                 return
             parts = urlsplit(self.path)
+            query = parse_qs(parts.query)
+            if _cross_site(self.headers):
+                query.pop("refresh", None)           # another site's link opens the page; it does not make it read again
             try:
-                status, ctype, body, extra = app.get(parts.path, parse_qs(parts.query),
-                                                     parse_cookies(self.headers.get("Cookie")))
+                status, ctype, body, extra = app.get(parts.path, query, parse_cookies(self.headers.get("Cookie")),
+                                                     page_key=self.headers.get("X-Page-Key") or "")
             except Exception as ex:  # noqa: BLE001 — a reader bug is a 500 page, never a crashed server
                 status, ctype, body, extra = 500, "text/plain; charset=utf-8", f"console error: {type(ex).__name__}".encode(), {}
             self._send(status, ctype, body, extra, head=head)

@@ -19,6 +19,8 @@ Before the first release tag exists the version is 0.0.0; the first nightly tags
     ops/version.py notes                the notes the next nightly would carry
     ops/version.py stamp --out FILE     write the version JSON for a build (images have no .git)
 
+A DOWNLOADED copy (the release zip: no `.git`) reads its version from the `RELEASE.json` the release put in it.
+
 Stdlib only; runs on Python 3.9+.
 """
 from __future__ import annotations
@@ -82,8 +84,39 @@ def release_tags(repo: Path, *, merged_into: Optional[str] = None) -> list[tuple
     return sorted(found)
 
 
+RELEASE_FILE = "RELEASE.json"
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def zip_release(repo: Path) -> Optional[dict]:
+    """`{product, version, commit}` when `repo` is a downloaded release (no `.git` of its own, and a RELEASE.json that
+    names a release), else None. The file says what the copy IS; it is no proof (the signed suite pin is)."""
+    if (repo / ".git").exists():
+        return None
+    try:
+        body = json.loads((repo / RELEASE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(body, dict):
+        return None
+    product, version, commit = body.get("product"), body.get("version"), body.get("source_commit")
+    if not (isinstance(product, str) and product and isinstance(version, str) and isinstance(commit, str)
+            and _COMMIT_RE.match(commit)):
+        return None
+    try:
+        return {"product": product, "version": fmt(parse(version)), "commit": commit}
+    except VersionError:
+        return None
+
+
 def current(repo: Path = ROOT, ref: str = "HEAD") -> dict:
-    """The version of `ref`: the newest release tag it contains, plus PATCH = first-parent commits since it."""
+    """The version of `ref`: the newest release tag it contains, plus PATCH = first-parent commits since it. In a
+    downloaded release (`zip_release`), the release it is: git is never asked (it would answer for a repository the
+    download happens to sit in)."""
+    rel = zip_release(repo) if ref == "HEAD" else None
+    if rel:
+        return {"version": rel["version"], "base_tag": f"v{rel['version']}", "patch": 0, "commit": rel["commit"],
+                "dirty": False}
     commit = git(repo, "rev-parse", ref)
     tags = release_tags(repo, merged_into=ref)
     if tags:
@@ -167,6 +200,9 @@ def tag_message(product: str, version: tuple[int, int, int], kind: str, n: dict,
 
 
 def _product(repo: Path) -> str:
+    rel = zip_release(repo)
+    if rel:
+        return rel["product"]
     url = git(repo, "remote", "get-url", "origin", check=False)
     name = url.rstrip("/").rsplit("/", 1)[-1] if url else repo.name
     return name[:-4] if name.endswith(".git") else name

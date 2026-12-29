@@ -89,7 +89,7 @@ def world(tmp_path, monkeypatch):
                   "digest": "1" * 64},
         "console": {"where": "appengine", "source": "console", "version": "0.3.0", "commit": "d" * 40}}, by="t")
 
-    def fake_assemble(dest, *, deployment, settings):
+    def fake_assemble(dest, *, deployment, settings, pusher=None):
         (Path(dest) / "index").mkdir(parents=True, exist_ok=True)
         (Path(dest) / "index" / "app.yaml").write_text("service: index\n")
         return Path(dest)
@@ -143,6 +143,8 @@ def test_converge_moves_each_service_after_its_check(world):
     # Cloud Run: an image named by the tree, a revision with no traffic, Ready, then traffic
     [deploy] = g.did("run deploy media")
     assert "--no-traffic" in deploy and deploy[deploy.index("--image") + 1].endswith(":t-new-tree-i")
+    # who may call it stays as it is: with this flag gcloud takes `allUsers` off the whole service at once
+    assert "--no-allow-unauthenticated" not in deploy and "--allow-unauthenticated" not in deploy
     assert g.did("--to-revisions=media-00002-new=100")
     s = ins.read(m.data)["services"]
     assert s["index"]["version"] == "0.4.0" and s["index"]["previous"]["detail"]["version"] == "aold"
@@ -222,7 +224,22 @@ def test_orchestrate_code_then_converge_and_rollback_on_failure():
     calls.clear()
     call.rc = [0, 0]                                         # the code goes to exactly the planned tag
     up.orchestrate("dep", code_moves=True, to="v0.4.0", call=call, say=lambda s: None)
-    assert calls[0].endswith("--apply --yes --to v0.4.0")
+    assert calls[0].endswith("--apply --yes --to v0.4.0 --exit-code")
+
+
+def test_a_failed_converge_never_takes_back_code_it_did_not_move():
+    """Two archives, one install: the other one's update moved the code first, and that archive runs on it."""
+    from arann import zipinstall as zi
+    calls, rc = [], [zi.NOTHING_APPLIED, 1]
+
+    def call(argv):
+        calls.append(" ".join(argv[1:]))
+        return rc.pop(0)
+    with pytest.raises(up.UpgradeError, match="moved were put back. Another update had already moved the code, so the code stays"):
+        up.orchestrate("dep", code_moves=True, call=call, say=lambda s: None)
+    assert len(calls) == 2 and not any("--rollback" in c for c in calls)
+    rc[:] = [zi.NOTHING_APPLIED, 0]
+    assert up.orchestrate("dep", code_moves=True, call=call, say=lambda s: None) == {"applied": True}
 
 
 def test_converge_refuses_without_yes(tmp_path, monkeypatch, capsys):
@@ -254,18 +271,222 @@ def test_converge_moves_the_console_to_the_pinned_commit_and_puts_it_back_on_a_l
     assert seen == [("d" * 40, True)] and back == ["console → dddddddddddd"]
 
 
+def local_media(m):
+    """The media server on this machine, a binary the release may rebuild."""
+    ins.record(m.data, "dep", {"media": {"where": "local", "source": "binary:mnem-media-server", "version": "0.3.0",
+                                         "commit": OLD, "digest": "1" * 64}}, by="t")
+
+
+def _named(source, sha="2" * 64):
+    """A pin that names a build of `source` for this machine."""
+    from arann.manifest import host_platform
+    return {**HERE["pin"], "repo": "o/r", "sources": {**HERE["pin"]["sources"], source: {
+        "platforms": {host_platform(): {"asset": "x", "sha256": sha}}}}}
+
+
+@pytest.mark.parametrize("install", [None, "zip"])
+def test_an_update_never_swaps_the_chains_node_by_any_route(world, install):
+    """The node is the chain's own step, with its own yes: not in the plan, not in converge, not automatically."""
+    from arann import feed
+    m, _ = world
+    pin = {**_named("binary:metarium-node"), "version": "0.5.0", "_signed": True, "_signature": "s", "_tag": "v0.5.0"}
+    here = {**HERE, "pin": pin, **({"install": install} if install else {})}
+    for plan in (up.make_plan(m, latest=pin, here=here), up.make_plan(m, latest=None, here=here)):
+        row = {r["name"]: r for r in plan.services}["chain"]
+        assert "never moves the chain's node" in row["action"] and row["to"] == row["from"] and "chain" not in plan.behind()
+        up.refuse_zip(plan, here)                                     # nothing to refuse either
+    c = conv(m, Gcloud(), download=lambda *a: pytest.fail("the node is never downloaded"))
+    c.here = here
+    assert c.binaries(ins.read(m.data)["services"]) == [] and c.moved == [] and c.backend.stopped == []
+    assert not {r["name"]: r for r in feed.service_rows(ins.read(m.data), pin)}["chain"]["behind"]
+
+
+def _new_media(**source):
+    pin = {**_named("binary:mnem-media-server"), "version": "0.5.0", "_signed": True, "_signature": "s", "_tag": "v0.5.0"}
+    pin["sources"]["binary:mnem-media-server"].update(source)
+    return pin
+
+
+def _auto(plan):
+    return up.auto_allowed({"available": True, "code_moves": True, "install": "zip", "latest": "0.5.0", "services": plan.services,
+                            "needs_program": plan.needs, "release": {"signed": True, "tag": "v0.5.0"}})
+
+
+def test_a_program_a_download_cannot_fetch_is_kept_and_named_and_the_rest_is_updated(world):
+    from arann import feed
+    m, _ = world
+    local_media(m)
+    pin, here = _new_media(), {**HERE, "install": "zip"}
+    plan = up.make_plan(m, latest=pin, here=here)
+    row = {r["name"]: r for r in plan.services}["media"]
+    assert row["action"] == "unchanged (kept on the program it runs)" and row["to"] == row["from"] == "0.3.0"
+    assert plan.kept() == ["media"] == plan.as_json()["kept_programs"] and "media" not in plan.behind() and "index" in plan.behind()
+    assert "media is kept on the program it runs" in plan.render()
+    up.refuse_zip(plan, here)
+    assert _auto(plan)[0]
+    c = conv(m, Gcloud(), download=lambda *a: pytest.fail("a download fetches nothing"))
+    c.here = {**here, "pin": pin}
+    res = c.all()
+    assert res["kept_programs"] == ["media"] and "media" not in res["converged"] and "index" in res["converged"]
+    after = up.make_plan(m, latest=None, here={**here, "pin": pin})                # nor is it behind once the rest is there
+    assert after.kept() == ["media"] and "media" not in after.behind()
+    assert feed.service_rows(ins.read(m.data), pin)                                # (feed.check: test_feed.py)
+    # a clone fetches it, as before
+    assert "media" in up.make_plan(m, latest=pin, here=HERE).behind()
+
+
+def test_a_release_that_requires_its_new_program_is_refused_in_a_download_and_only_there(world):
+    m, _ = world
+    local_media(m)
+    pin, here = _new_media(required=True), {**HERE, "install": "zip"}
+    plan = up.make_plan(m, latest=pin, here=here)
+    assert "0.5.0 runs only with the new program that comes with it (mnem-media-server)" in plan.needs and "--apply refuses" in \
+        plan.render()
+    with pytest.raises(up.UpgradeError, match="cannot fetch a program. Nothing was changed.*git checkout"):
+        up.refuse_zip(plan, here)
+    up.refuse_zip(plan, here, rollback=True)                          # going back never needs one
+    up.refuse_zip(up.make_plan(m, latest=pin, here=HERE), HERE)       # a clone can fetch it
+    ok, why = _auto(plan)
+    assert not ok and "cannot fetch a program" in why
+    # the chain's node, marked by mistake: still the chain's own step, and never a reason to stop
+    node = {**_named("binary:metarium-node"), "version": "0.5.0", "_signed": True, "_signature": "s", "_tag": "v0.5.0"}
+    node["sources"]["binary:metarium-node"]["required"] = True
+    plan = up.make_plan(m, latest=node, here=here)
+    assert plan.needs is None and plan.kept() == [] and "chain" not in plan.behind()
+
+
+def test_a_required_program_stops_the_services_too_when_the_code_is_here_already(world):
+    """A copy of the release unzipped by hand: the services may not move to code that cannot run with the program here."""
+    m, _ = world
+    local_media(m)
+    pin = {**_new_media(required=True), "version": HERE["version"]}
+    here = {**HERE, "install": "zip", "pin": pin}
+    plan = up.make_plan(m, latest=None, here=here)
+    assert not plan.code["moves"] and plan.needs
+    ins.record(m.data, "dep", {"media": {"where": "local", "source": "binary:mnem-media-server", "version": "0.3.0",
+                                         "commit": OLD, "digest": "2" * 64}}, by="t")          # it runs that build
+    assert up.make_plan(m, latest=None, here=here).needs is None
+
+
+def test_a_required_program_this_archive_does_not_run_stops_nothing_when_the_code_is_here(world):
+    m, _ = world
+    local_media(m)
+    pin = {**_new_media(), "version": HERE["version"]}
+    pin["sources"]["binary:another-program"] = {**pin["sources"]["binary:mnem-media-server"], "required": True}
+    plan = up.make_plan(m, latest=None, here={**HERE, "install": "zip", "pin": pin})
+    assert plan.kept() == ["media"] and plan.needs is None
+
+
+def test_the_plan_and_the_checks_count_what_is_built_from_the_archivist(world):
+    """The same console commit in both releases: the session still moves, the console does not."""
+    from arann import feed
+    m, _ = world
+    want = HERE["pin"]["sources"]["console"]["commit"]
+    e = {"where": "cloudrun", "source": "console", "version": "0.3.0", "commit": want}
+    ins.record(m.data, "dep", {"custodian-session": e, "console": e}, by="t")
+    pin = {**HERE["pin"], "version": "0.5.0", "commit": "f" * 40, "_signed": True, "_signature": "s", "_tag": "v0.5.0"}
+    pin["sources"] = {**pin["sources"], "archivist": {"commit": "f" * 40}}
+
+    def moved(plan):
+        return [n for n in ("console", "custodian-session") if n in plan.behind()]
+    plan = up.make_plan(m, latest=None, here=HERE)
+    assert moved(plan) == ["custodian-session"]
+    row = {r["name"]: r for r in plan.services}["custodian-session"]
+    assert row["action"].endswith("built with the new Archivist's services") and row["to"] == "0.4.0"
+    ins.record(m.data, "dep", {"custodian-session": {**e, "version": "0.4.0", "detail": {"archivist_commit": NEW}}}, by="t")
+    assert moved(up.make_plan(m, latest=None, here=HERE)) == []
+    assert moved(up.make_plan(m, latest=pin, here=HERE)) == ["custodian-session"]
+    for rows in (feed.service_rows(ins.read(m.data), pin), ins.compare(ins.read(m.data), pin)):
+        behind = {r["name"]: r["behind"] for r in rows}
+        assert behind["custodian-session"] and not behind["console"]
+    for rows in (feed.service_rows(ins.read(m.data), HERE["pin"]), ins.compare(ins.read(m.data), HERE["pin"])):
+        assert not {r["name"]: r["behind"] for r in rows}["custodian-session"]
+
+
+def test_putting_the_console_back_asks_once_for_each_commit_its_parts_ran(world):
+    m, _ = world
+    asked = []
+    c = conv(m, Gcloud(), console=lambda es, pin, force=False: asked.append((sorted(es), pin["sources"]["console"]["commit"], force)))
+    c.moved = [{"kind": "console", "entries": {"console": {"commit": "d" * 40}, "selfhost-relay": {"commit": "e" * 40}}}]
+    assert c.put_back() == ["console → " + "d" * 12, "console → " + "e" * 12]
+    assert asked == [(["console"], "d" * 40, True), (["selfhost-relay"], "e" * 40, True)]
+
+
+@pytest.fixture
+def downloaded(world, monkeypatch):
+    """`arann upgrade dep …` in a downloaded copy at this version, with services behind; what it started is in the list."""
+    from arann import cli, gcppause
+    from arann import zipinstall as zi
+    m, _ = world
+    local_media(m)
+    here, started = {**HERE, "install": "zip", "pin": {**_new_media(), "version": HERE["version"]}}, []
+    monkeypatch.setattr(cli, "open_manifest", lambda d: m)
+    monkeypatch.setattr(gcppause, "state", lambda data: None)
+    monkeypatch.setattr(up, "checkout", lambda repo=None: here)
+    monkeypatch.setattr(up, "feed_check", lambda *a, **k: {})
+    monkeypatch.setattr(up, "system_view", lambda *a, **k: None)
+    monkeypatch.setattr(up, "zip_latest", lambda *a: {**here["pin"], "_signed": True, "_signature": "s", "_tag": HERE["tag"]})
+    monkeypatch.setattr(up, "refresh", lambda m: None)
+    monkeypatch.setattr(up, "orchestrate", lambda d, **k: started.append(k) or {"applied": True, "rolled_back": True})
+    monkeypatch.setattr(zi, "edited", lambda *a: [])
+    return m, here, started
+
+
+def test_edited_files_are_never_deployed_as_the_release(downloaded, monkeypatch, capsys):
+    from arann import cli
+    from arann import zipinstall as zi
+    m, here, started = downloaded
+    monkeypatch.setattr(zi, "edited", lambda *a: ["services/index/index/app.py"])
+    assert "they are in no release, so --apply refuses" in " ".join(up.plan_for(m, here).notes)
+    assert cli.main(["upgrade", "dep", "--apply", "--yes", "--allow-unverified"]) == 1 and started == []
+    assert "(services/index/index/app.py), so the services would run code that is in no release. Nothing moved" in \
+        capsys.readouterr().err
+    assert cli.main(["upgrade", "dep", "--rollback", "--yes"]) == 0 and len(started) == 1       # going back must still work
+    # an update to a newer version leaves this one, with the edits, beside it: nothing of them is deployed
+    newer = {**here["pin"], "version": "0.9.0", "_signed": True, "_signature": "s", "_tag": "v0.9.0"}
+    monkeypatch.setattr(up, "zip_latest", lambda *a: newer)
+    assert "This one is kept beside it, with them" in " ".join(up.plan_for(m, here).notes)
+    assert cli.main(["upgrade", "dep", "--apply", "--yes", "--allow-unverified"]) == 0 and len(started) == 2
+
+
+def test_the_final_result_names_the_program_that_was_kept(downloaded, capsys):
+    from arann import cli
+    _m, _here, started = downloaded
+    assert cli.main(["upgrade", "dep", "--apply", "--yes", "--allow-unverified"]) == 0 and len(started) == 1
+    assert "upgraded; media kept on the program it runs" in capsys.readouterr().out
+    assert cli.main(["upgrade", "dep", "--apply", "--yes", "--allow-unverified", "--json"]) == 0
+    assert '"kept_programs": ["media"]' in capsys.readouterr().out
+
+
+def test_a_copy_whose_files_cannot_be_compared_says_so(downloaded, monkeypatch):
+    from arann import zipinstall as zi
+    m, here, _started = downloaded
+    monkeypatch.setattr(zi, "edited", lambda *a: None)
+    plan = up.plan_for(m, here)
+    assert "this copy was unzipped by hand, so changes to its files cannot be seen" in plan.notes and plan.edited == []
+
+
+def test_a_download_does_not_file_a_release_into_a_code_book(world):
+    plan = up.Plan("dep", {"from": "0.4.0", "to": "0.5.0", "moves": True}, None, services=[
+        {"name": "index", "action": "file the release", "files_into": "/system/services/index/code"}])
+    with pytest.raises(up.UpgradeError, match="index is kept in its own code book"):
+        up.refuse_zip(plan, {**HERE, "install": "zip"})
+    up.refuse_zip(plan, HERE)
+
+
 def test_a_local_binary_the_release_rebuilt_is_downloaded_checked_swapped_and_put_back(world, monkeypatch, tmp_path):
     import hashlib
     from arann.manifest import host_platform, tool_bin
     m, fake_up = world
-    tool = m.toolchain["metarium-node"]
+    local_media(m)
+    tool = m.toolchain["mnem-media-server"]
     cur = tool_bin(m.tools_dir, tool, host_platform())
     cur.parent.mkdir(parents=True, exist_ok=True)
-    cur.write_bytes(b"old-node")
-    new = b"new-node"
+    cur.write_bytes(b"old-media")
+    new = b"new-media"
     sha = hashlib.sha256(new).hexdigest()
-    pin = {**HERE["pin"], "repo": "o/r", "sources": {**HERE["pin"]["sources"], "binary:metarium-node": {
-        "platforms": {host_platform(): {"asset": "metarium-node-0.4.0-x", "sha256": sha}}}}}
+    pin = {**HERE["pin"], "repo": "o/r", "sources": {**HERE["pin"]["sources"], "binary:mnem-media-server": {
+        "platforms": {host_platform(): {"asset": "mnem-media-server-0.4.0-x", "sha256": sha}}}}}
     here = {**HERE, "pin": pin}
     got = []
 
@@ -274,22 +495,23 @@ def test_a_local_binary_the_release_rebuilt_is_downloaded_checked_swapped_and_pu
         (d / asset).write_bytes(new)
         return d / asset
     plan = up.make_plan(m, latest=None, here=here)
-    assert {r["name"]: r for r in plan.services}["chain"]["action"].startswith("swap the binary")
+    assert {r["name"]: r for r in plan.services}["media"]["action"].startswith("swap the binary")
     c = up.Converge(m=m, here=here, run=Gcloud(), fetch=lambda u: 200, backend=Backend(), say=lambda s: None,
                     sleep=lambda s: None, download=dl)
     monkeypatch.setattr(ins, "record_local", lambda mm, names=None: None)
-    assert c.binaries(ins.read(m.data)["services"]) == ["chain"]
-    assert got == [("o/r", "v0.4.0", "metarium-node-0.4.0-x")] and cur.read_bytes() == new
-    assert c.put_back() == ["chain → its previous binary"] and cur.read_bytes() == b"old-node"
+    assert c.binaries(ins.read(m.data)["services"]) == ["media"]
+    assert got == [("o/r", "v0.4.0", "mnem-media-server-0.4.0-x")] and cur.read_bytes() == new
+    assert c.put_back() == ["media → its previous binary"] and cur.read_bytes() == b"old-media"
 
 
 def test_a_download_with_the_wrong_digest_swaps_nothing(world):
     from arann.manifest import host_platform, tool_bin
     m, _ = world
-    cur = tool_bin(m.tools_dir, m.toolchain["metarium-node"], host_platform())
+    local_media(m)
+    cur = tool_bin(m.tools_dir, m.toolchain["mnem-media-server"], host_platform())
     cur.parent.mkdir(parents=True, exist_ok=True)
-    cur.write_bytes(b"old-node")
-    pin = {**HERE["pin"], "repo": "o/r", "sources": {"binary:metarium-node": {
+    cur.write_bytes(b"old-media")
+    pin = {**HERE["pin"], "repo": "o/r", "sources": {"binary:mnem-media-server": {
         "platforms": {host_platform(): {"asset": "a", "sha256": "0" * 64}}}}}
     def evil(repo, tag, asset, d):
         (d / asset).write_bytes(b"evil")
@@ -298,7 +520,7 @@ def test_a_download_with_the_wrong_digest_swaps_nothing(world):
                     say=lambda s: None, download=evil)
     with pytest.raises(up.UpgradeError) as e:
         c.binaries(ins.read(m.data)["services"])
-    assert "nothing was swapped" in str(e.value) and cur.read_bytes() == b"old-node"
+    assert "nothing was swapped" in str(e.value) and cur.read_bytes() == b"old-media"
 
 
 def test_a_tar_gz_asset_is_unpacked_and_its_binary_checked(world, monkeypatch):
@@ -307,14 +529,15 @@ def test_a_tar_gz_asset_is_unpacked_and_its_binary_checked(world, monkeypatch):
     import tarfile
     from arann.manifest import host_platform, tool_bin
     m, _ = world
-    cur = tool_bin(m.tools_dir, m.toolchain["metarium-node"], host_platform())
+    local_media(m)
+    cur = tool_bin(m.tools_dir, m.toolchain["mnem-media-server"], host_platform())
     cur.parent.mkdir(parents=True, exist_ok=True)
-    cur.write_bytes(b"old-node")
+    cur.write_bytes(b"old-media")
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as t:
-        info = tarfile.TarInfo("dir/metarium-node")
-        info.size = 8
-        t.addfile(info, io.BytesIO(b"new-node"))
+        info = tarfile.TarInfo("dir/mnem-media-server")
+        info.size = 9
+        t.addfile(info, io.BytesIO(b"new-media"))
     tgz = buf.getvalue()
 
     def dl(repo, tag, asset, d):
@@ -323,16 +546,16 @@ def test_a_tar_gz_asset_is_unpacked_and_its_binary_checked(world, monkeypatch):
     monkeypatch.setattr(ins, "record_local", lambda mm, names=None: None)
 
     def converge(bin_sha):
-        pin = {**HERE["pin"], "repo": "o/r", "sources": {"binary:metarium-node": {"platforms": {host_platform(): {
-            "asset": "metarium-node-0.4.0-x.tar.gz", "sha256": hashlib.sha256(tgz).hexdigest(),
+        pin = {**HERE["pin"], "repo": "o/r", "sources": {"binary:mnem-media-server": {"platforms": {host_platform(): {
+            "asset": "mnem-media-server-0.4.0-x.tar.gz", "sha256": hashlib.sha256(tgz).hexdigest(),
             "bin_sha256": bin_sha}}}}}
         return up.Converge(m=m, here={**HERE, "pin": pin}, run=Gcloud(), fetch=lambda u: 200, backend=Backend(),
                            say=lambda s: None, sleep=lambda s: None, download=dl)
     with pytest.raises(up.UpgradeError) as e:                 # the asset is right but the binary inside is not
         converge("0" * 64).binaries(ins.read(m.data)["services"])
-    assert "nothing was swapped" in str(e.value) and cur.read_bytes() == b"old-node"
-    assert converge(hashlib.sha256(b"new-node").hexdigest()).binaries(ins.read(m.data)["services"]) == ["chain"]
-    assert cur.read_bytes() == b"new-node"
+    assert "nothing was swapped" in str(e.value) and cur.read_bytes() == b"old-media"
+    assert converge(hashlib.sha256(b"new-media").hexdigest()).binaries(ins.read(m.data)["services"]) == ["media"]
+    assert cur.read_bytes() == b"new-media"
 
 def test_a_local_service_is_recorded_unknown_before_it_stops(world):
     """A converge that dies between stop and start leaves the service marked as on no code, so the next converge

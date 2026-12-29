@@ -6,7 +6,8 @@ description: >-
   custodian console, in CLOUD mode (their own Google Cloud project, on App Engine) or LOCAL mode (the same
   services on this computer). Use it WHENEVER the person says "set up my own archive", "self-host mnem",
   "run the Archivist", "deploy mnem cloud to my Google Cloud", "cloud mode", "local mode", "make my console
-  login", "I pasted the Archivist prompt", or asks what self-hosting costs or needs. It walks the two halves in
+  login", "I pasted the Archivist prompt", "pause my archive", "resume my archive", "stop paying while I am away", "copy my
+  archive to a disk", "back up to a hard drive", or asks what self-hosting costs or needs. It walks the two halves in
   order (the archive half by mnem-arann's engine, then the console half by mnem-cloud's ops/selfhost tools), shows every
   plan and price before anything is made, and leaves every spend, sign-in and recovery-word step to the
   person. It never handles key material.
@@ -60,12 +61,48 @@ deploy the person works their custodian roles there, as a mnem.com custodian doe
 | `wire.py show / export` (S2d) | built |
 | the GCP doctor accepts and checks the console half (S2e) | built: `arann doctor <dep> --target gcp --console` |
 | the archive half on GCP (`arann render / doctor / apply / found`, A7.1–A7.5) | built |
-| a Linux `metarium-node` for the GCE node (Q7: a temporary build VM) | **not automated**: `arann apply` stops at the node items until one is supplied as `--node-binary gs://…#<sha256>`. By hand (proved 2026-12-07, ~12 min): a temporary Debian VM in the project builds MetariumProject/Metarium at the commit `arann.yaml` pins, copies the binary to `gs://staging.<project>.appspot.com/arann-build/`, prints its sha256; then DELETE the VM before `arann doctor` (it fails on any VM not the deployment's) |
+| a Linux `metarium-node` for the GCE node (Q7: a temporary build VM) | built, run on a real project on 2026-12-28: `arann chain build <dep> --project <project>`; `arann apply` then uses that node (`--node-binary gs://…#<sha256>` still names another). By hand (proved 2026-12-07, ~12 min): a temporary Debian VM in the project builds MetariumProject/Metarium at the commit `arann.yaml` pins, copies the binary to `gs://staging.<project>.appspot.com/arann-build/`, prints its sha256; then DELETE the VM before `arann doctor` (it fails on any VM not the deployment's) |
 | the live check on a throwaway project (S2f, A7.6) | **run 2026-12-07**: archive half, founding, `arann eval` 5/5 on GCP, console signed in and reading the archive; the fixes it needed are mnem-archivist #1231 and mnem-cloud #462 |
 | local mode (S4) | **not built** |
 | Concierge | later; its prompt on mnem.com is empty on purpose |
 
-Until S2f has passed, cloud mode is for a **throwaway project** the person is happy to delete. Say so before they start.
+Use a Google project that holds nothing else. A chain upgrade, a pause and a restore have not been run on a real project yet:
+say so before the person relies on one.
+
+## The short way: one list, everything on Google Cloud
+
+For a NEW archive that runs whole on Google Cloud, from a release that carries the console (`services/_cloudkit/`). No
+mnem-cloud checkout, Node, Rust or Docker is needed; `gcloud` is. Run whole on a real project on 2026-12-28 and 29, chain
+build to a saved file and a service of the person's own; a chain upgrade, a pause and a restore were not.
+
+1. `arann new <dep> --project <id> --region <region>` writes the plan. Nothing is made.
+2. `arann checklist <dep>` lists every service: what it is, what it costs, what comes first, and whose turn it is. It is
+   the truth about what is installed; read it before and after every step (`--json` for you).
+3. `arann install <dep> <service>` (or `--all`) installs the next ones after the person's yes to what the list says it
+   makes and costs. It stops at a step that is the person's: relay its one line of why, and its one command, for THEIR
+   OWN terminal. Those are the Google sign-in, the recovery words, the backup, the founding and the first console login.
+4. `arann update <dep> <service>` and `arann rollback <dep> <service>` move one service forward and back.
+
+**This archive has one key** (`chain init --one-key`): the custodian key is also the chain's sudo key and lives in the
+person's own Secret Manager, so whoever controls the Google project controls the chain. Say that in plain words before
+the keys step, and that the 24 recovery words on paper are the only way back. None of the steps below is for it.
+
+### What the first real setup taught
+
+Each of these stopped a real person. The setup handles them; know them, so that you explain them and never mend by hand.
+
+| what the person meets | what is true, and what to do |
+|---|---|
+| "Google asks you to sign in again", some hours in | Google ends the sign-in by itself. Nothing is lost: they sign in with the command shown, then **Try again** |
+| The key backup needs an encrypted disk and their USB disk is a plain one | `arann install <dep> keys-backup` offers to make a **locked box** on it. macOS asks them for its password; they write it down with the 24 words. The same command opens the box again for a later copy, such as the one after founding |
+| "The chain does not answer" on a phone's hotspot or a hotel network | That network blocks or drops the connection. Try another one; a founding that stopped goes on from where it was |
+| A service says it is **not complete yet** | It lacks something an install makes (a queue, a list Google must build, a right). **Try again** on the page, or `arann install <dep> <service>`, makes it. An update does not |
+| A service offers an **update** after a new release | `arann update <dep> <service>`, on their yes |
+| A step is waiting for a decision | It waits in their own console. Open that page for them; they decide |
+
+**Never mend an archive with a `gcloud` command of your own.** If a queue, a right or a setting is missing, run the setup's
+own install or update again and read its check. If that does not mend it, the setup is what is wrong: say so and file it,
+because the next person will meet the same thing.
 
 ## Where the tools are
 
@@ -105,11 +142,13 @@ and a chain runtime are not moved by an upgrade.
 4. **The archive half** (arann, the A7.6 order; `docs/arann-gcp-build-plan.md` §2.1):
    1. `arann init <dep>`, then set `services.chain.where: gcp` in `~/.mnem-archivist/<dep>/arann/arann.yaml` (node 1 then
       never starts here). You may run these.
-   2. `arann fetch <dep>` (you may), then `arann chain init <dep>` — **theirs**: the recovery words, in their terminal.
+   2. `arann fetch <dep>` (you may), then `arann chain build <dep> --project <project>` — **theirs**: a yes per item, a
+      temporary VM (`--plan` shows it and its price; you may run that). Give it, and `chain init`, `--console` when the
+      console half is already in the project (else the doctor refuses it). Then `arann chain init <dep>` — **theirs**: the recovery words, in their terminal.
    3. `arann render <dep> --target gcp --project <project>` (you may; it runs nothing). Read the plan and its prices with them.
    4. `arann doctor <dep> --target gcp --project <project>` (you may; read-only). Fix what it names.
-   5. `arann apply <dep> --target gcp --project <project> --node-binary gs://…#<sha256>` — **theirs**: a yes per item, and the
-      keystore item asks for the words. Without a node binary it stops at the node items: say that is the Q7 step (table).
+   5. `arann apply <dep> --target gcp --project <project>` — **theirs**: a yes per item, and the
+      keystore item asks for the words. It uses the node step 2 built; a chain made another way needs `--node-binary gs://…#<sha256>`, or it stops at the node items.
       **If the console half is already in the project** (deployed first, or any later apply), add `--console` (needs
       mnem-archivist #1231): the project's one App Engine app and its `(default)` Datastore are then shared with the
       console instead of refused.
@@ -119,7 +158,9 @@ and a chain runtime are not moved by an upgrade.
    6. `arann up <dep>` (you may), then `arann found <dep>` — **theirs** (words), then `arann up <dep>` again.
    7. `arann where <dep>` shows every component placed and healthy. (`arann eval` writes a book and signs on chain: run it
       only on a throwaway deployment, with `--confirm <dep>`, on their word.)
-5. **The console half** (mnem-cloud `ops/selfhost/`):
+5. **The console half** (mnem-cloud `ops/selfhost/`). **STOP if `founding.json` says `"authority": "single"`** (made with
+   `chain init --one-key`): its custodian key is its chain's sudo. Never run `wire.py export` on it and never pass
+   `--runtime-key-is-not-sudo`; that would give the console's session the sudo key. arann installs its console itself.
    1. `python $MNEM_CLOUD/ops/selfhost/wire.py show --data ~/.mnem-archivist/<dep>/arann` (you may; no key). It prints the
       archive-link flags for `deploy.py` and names any gap (the media address, the node's private address).
    2. `wire.py export --data ~/.mnem-archivist/<dep>/arann --out <a new private folder>` — **theirs**: it reads the custodian's
@@ -179,16 +220,16 @@ when it is a look-alike: letters of another script, a symbol standing for a lett
    and the plan neither lists nor touches it. Read the list the plan prints, not this one, and never ask them to click
    a namespace the plan did not list. On
    their yes, `arann first-user apply <archive> --name "<name>" --yes --expect <fingerprint>` FILES each one; it makes none.
-   They open the console's Namespaces page and click each, with a fresh authenticator code. You never run `create_namespace`
+   Open the console's Namespaces page for them in the browser panel (the rule in step 9). They click each, with a fresh authenticator code. You never run `create_namespace`
    yourself and never look for a way round the click.
 4. **The repo `kilai/<archive>`.** A book under that namespace with purpose `code` (`create_book`, shown as its dry run), made
-   by the custodian's console click once the namespace exists. Then the person's own Reading Room initialises it (`vcs_init`
+   by the custodian's console click once the namespace exists (open it for them: step 9). Then the person's own Reading Room initialises it (`vcs_init`
    and the first commit). That needs an actant seat of their own and the book key, and the seat is not given by the invite in
    step 6 (it seats them on their own folder only): say so, and do not promise the first commit until they hold it.
 5. **The person and their folder, as ONE plan.** `arann org people-plan <archive> --add-person "<name>" [--email <email>]`
    shows four parts together (the person, `parann/<archive>/<slug>/`, their seat on that folder only, their invite) with one
    fingerprint. Read the folder's confirmation line back: the folder name is **permanent**, so ask "OK?" before anything is filed.
-   `arann org people-apply` with `--yes --expect <fingerprint>` files the folder for their click; after the click, the same
+   `arann org people-apply` with `--yes --expect <fingerprint>` files the folder for their click (open it for them: step 9); after the click, the same
    command again adds the person and makes the invite.
 6. **The invite** carries the person's handle and an **actant** seat on their own folder only (`parann/<archive>/<slug>/`), not
    `/kilai` and not the parent. An actant seat on `/kilai` (to make repos and codebooks) is a separate invite, shown as its
@@ -208,6 +249,10 @@ when it is a look-alike: letters of another script, a symbol standing for a lett
    their own key on their machine. If they ask you to generate their words, decline: the 24-word recovery phrase is theirs.
 9. **The custodian approves the join.** It arrives in the console **Inbox** as one card (`join_accept`); the person, as the
    custodian, clicks it. Sudo steps are parked and signed by `arann sign`, never by you.
+   **Whenever something waits for them in the console**, open it in the app's browser panel at that very page, bring the
+   panel to the front, and say in one line what they are deciding; with no browser panel, give the link. Opening it is all
+   you do: never choose Approve or Decline, never type a password or a code, never read out what a sign-in page shows. If
+   it asks them to sign in, say so and wait.
 10. **Read it back.** `seat_status` and `list_namespace_seats` show the joiner's seat; tell them their folder
     (`parann/<archive>/<slug>/`) and what they may do now: use their own folder. They may create repos, codebooks and applications under `/kilai`
     only once that separate invite (step 6) has seated them there. They may
@@ -228,7 +273,7 @@ the person's console click, then their Reading Room, which needs the separate se
 **Keys.** Never read, print or copy recovery words, a vault, a keyring or a grant. If words appear in the chat, do not use
 them: say they are now exposed and follow `mnem-arann`, "Hard rules for this phase".
 
-## Pausing the cloud side
+## Pausing the cloud side (pause and resume an archive)
 
 To bring the cost down to storage while nobody uses the archive: `arann pause <dep> --target gcp` switches App Engine
 off (index, intake and the console's default/console/auth), closes the Cloud Run services (media, custodian-session,
@@ -247,6 +292,28 @@ side…** / **Start the cloud side…**, each through a signed sheet.
   plan warns when it sees more than one, or when it cannot read the validator set; say so to the person before the yes.
 - While paused, `arann where`, `status` and `doctor` say "paused" (the record is `gcp/paused.json`), and `arann up`
   refuses until the cloud side is started.
+
+## Copies on your own hard drives
+
+`arann copies <dep>` keeps encrypted copies of a cloud archive on the person's own disks. It reads the archive with their
+Google sign-in and changes nothing in it. `status --json` is what the Archivist page shows (`now`, `problem`, `your_turn`).
+
+1. **Status**: `arann copies <dep>`. Asks neither Google nor the chain; `--check` does, to learn how much there is.
+2. **Connect** (once, safe to repeat): `arann copies <dep> connect` tells this computer where to copy from. No disk is touched.
+3. **Setup is theirs.** `arann copies <dep> setup` prints, for each disk found, a dry run and then the command that ERASES the
+   disk. Show them the output. They choose the disk and run every command in their own terminal; never run `--apply` for them,
+   and never run `passphrase-show`: only they may see the passphrase.
+4. **Copy, on their word for that copy**: `arann copies <dep> copy <disk>` says what Google charges and copies nothing. Tell them
+   too that **the chain stops for a moment** while its node saves its history (`before_yes`); after their yes, add `--yes`. A stopped copy carries on when it is run again. Use `--disk-checked` only when they say they checked
+   the disk. They close the disk before unplugging it (the copy prints the command).
+
+A paused archive, or one in the middle of a chain upgrade, cannot be copied: resume it or finish that first, each a yes of its
+own. `complete: true` means every object the bucket held for the archive's
+books when the last copy began, and the chain's history up to then, are on that series of disks, each read back. It compares
+the disk with the bucket and opens nothing, so it cannot tell what the bucket itself had lost. When it is false, `note` says
+why: tell them plainly. An archive installed before this existed needs `arann apply <dep> --only chain-node` once, which they run.
+If it says YOUR CHAIN MAY BE STOPPED, nothing was copied: show them the command it gives before anything else. Working a disk
+by hand is `mnem-accession`, "Chain tapping disks". Restoring from disks is `mnem-restore`, Mode C.
 
 ## Not here
 

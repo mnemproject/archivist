@@ -42,9 +42,10 @@ _NAMESPACE_KEYS = {"path", "projects", "books", "names", "roles", "repos"}
 #: An estimate of extrinsics per act, ledger anchors included (each `file_*` anchors on chain), for the dry
 #: run's summary — the real count is in apply's audit. A namespace: channel create + uuid bind + its book's
 #: registration + parent (nested only, counted anyway) + mark + its namespace registration + key escrow ≈ 7;
-#: a placement: parent + registration ≈ 2; a project re-file ≈ 1; a pool release: seat changes + re-file ≈ 3.
+#: a placement: parent + registration ≈ 2; a project re-file with its details ≈ 11 (two
+#: temporary seats, noted and closed); a pool release: seat changes + re-file ≈ 3.
 #: One-time type upgrades on the ledger add a few more.
-_EXTRINSICS = {"create_namespace": 7, "place_book": 2, "refile_project": 1, "release_to_pool": 3,
+_EXTRINSICS = {"create_namespace": 7, "place_book": 2, "refile_project": 11, "release_to_pool": 3,
                "retire_book": 3, "register_book": 1, "create_repo": 7}
 _N2_ORIGIN = "n2:namespace:"
 
@@ -787,7 +788,8 @@ def create_namespace(ctx: Any, *, path: Any, configurator: Optional[str] = None,
 
     Idempotent and resumable, keyed on the path: an ACTIVE registration for `path` → only what is missing on
     chain (parent, mark) is done; a namespace book registered by an earlier, interrupted run (its
-    `origin_request` is `n2:namespace:<path>`) is adopted rather than a second channel made.
+    `origin_request` is `n2:namespace:<path>`) is adopted rather than a second channel made. A channel made by a run that
+    stopped before that is found by its note in the ledger (`bootstrap.making`), or this refuses and names it.
 
     Refused with nothing changed: a malformed path; a parent namespace the ledger does not hold or the chain
     does not mark; no chain support; `configurator` is not the signer.
@@ -861,6 +863,8 @@ def create_namespace(ctx: Any, *, path: Any, configurator: Optional[str] = None,
         from .governance import governor_audit  # noqa: PLC0415 — call-time (cycle)
         audit.append(governor_audit(stack, parent_ch, requester))
 
+    from .governance import _as_anchored, _not_made  # noqa: PLC0415 — call-time (cycle)
+    _as_anchored(inv)
     held = _active_ns(inv, path)
     if len(held) > 1:
         return _refuse(kind, f"{path} is held by more than one active registration — reconcile first",
@@ -896,11 +900,36 @@ def create_namespace(ctx: Any, *, path: Any, configurator: Optional[str] = None,
         if prior:
             cid, bk = int(prior[0]["channel_id"]), prior[0]["book_uuid"]
             audit.append({"step": "adopt_namespace_book", "channel_id": cid, "book_uuid": bk})
+            if not dry_run and hasattr(stack, "finish_book_key"):
+                stack.finish_book_key(bk, cid)         # made by the first run, maybe in another process; or not made yet
+                paths = [keyring_path] if keyring_path else list(getattr(stack, "keyring_paths", None) or [])
+                if paths and not all(acts.key_is_in(p, stack, bk) for p in paths):
+                    acts.save_key(stack, paths)
+                custody_inv = _dedicated_custody_inventory(stack, custody_book_uuid=custody_book_uuid,
+                                                           custody_channel=custody_channel)
+                if custody_inv is not None:            # the same record again supersedes in place
+                    audit.append({"step": "register_key_custody", "adopted": True, "custody_ref": acts.record_custody(
+                        stack, custody_inv, bk, signer=signer, committed_at=now)})
         else:
             keyring_paths = [keyring_path] if keyring_path else list(getattr(stack, "keyring_paths", None) or [])
             if not keyring_paths:
                 return _refuse(kind, "no keyring_path: the namespace book's key would have nowhere to persist — "
                                      "nothing changed")
+            from bootstrap import making  # noqa: PLC0415 — live-only, lazy
+            note = None
+            if making.keeps_notes(inv):
+                # an earlier try may have made the channel and stopped before recording its book: that one is finished, or
+                # this refuses and names it. (It is made at the root and placed later.)
+                try:
+                    note = making.look(inv, client, f"create_namespace:{origin}", me=configurator,
+                                       requester=requester if request_uuid else configurator, signer=signer,
+                                       once=bool(request_uuid) and making.for_one_request(request_uuid),
+                                       done=lambda: _active_ns(inv, path) or [
+                                           r for r in inv.list_book_registrations() if r.get("origin_request") == origin
+                                           and (r.get("status") or "active") == "active"])
+                except making.MakingRefused as exc:
+                    return _not_made(kind, exc, audit)
+            found = note.channel if note is not None else None
             if hasattr(stack, "require_escrow"):
                 stack.require_escrow(kind)                               # a check: refuses, never writes
             if dry_run:
@@ -913,28 +942,42 @@ def create_namespace(ctx: Any, *, path: Any, configurator: Optional[str] = None,
                     ["register_namespace"]
                 return _planned(kind, stamp, path=path, parent_path=parent_path, parent_ch=parent_ch,
                                 sealed=sealed, admin=admin, display=display, requester=requester,
-                                request_uuid=request_uuid, channel_id=None, book_uuid=None, audit=audit,
-                                steps=steps, mint={"channel": True, "book_key": True, "key_custody": custody,
+                                request_uuid=request_uuid, channel_id=found,
+                                book_uuid=acts.book_id(client, found) if found else None, audit=audit,
+                                steps=steps, mint={"channel": found is None, "book_key": True, "key_custody": custody,
                                                    "keyring_paths": keyring_paths})
-            cid = client.create_channel(configurator, signer=signer)     # no triage listener: see the docstring
+            def new_channel() -> int:                                    # no triage listener: see the docstring
+                return client.create_channel(configurator, signer=signer)
+            try:
+                cid = note.run(new_channel) if note is not None else new_channel()
+            except making.MakingRefused as exc:
+                return _not_made(kind, exc, audit)
             bk = acts.book_id(client, cid)
-            client.set_book_uuid(cid, bk, signer=signer)
-            audit.append({"step": "create_channel", "channel_id": cid, "book_uuid": bk})
-            stack.mint_book_key(bk)
-            acts.save_key(stack, keyring_paths)
-            audit.append({"step": "mint_book_key", "book_uuid": bk})
+            if found is None or client.book_uuid_of(cid) != bk:
+                client.set_book_uuid(cid, bk, signer=signer)
+            audit.append({"step": "create_channel", "channel_id": cid, "book_uuid": bk, **({"resumed": True} if found else {})})
+            unkeyed = None
+            try:
+                stack.mint_book_key(bk)
+                acts.save_key(stack, keyring_paths)
+                audit.append({"step": "mint_book_key", "book_uuid": bk})
+            except Exception as exc:  # noqa: BLE001 — raised below, once the book is recorded for the next run to adopt
+                unkeyed = exc
             custody_inv = _dedicated_custody_inventory(stack, custody_book_uuid=custody_book_uuid,
                                                        custody_channel=custody_channel)
-            if custody_inv is not None:
+            if custody_inv is not None and unkeyed is None:         # no record of a key that is not there
                 audit.append({"step": "register_key_custody", "custody_ref": acts.record_custody(
                     stack, custody_inv, bk, signer=signer, committed_at=now)})
-            # The book's registration is the COMPLETION record of the book itself (key minted + persisted),
-            # stamped with the origin so an interrupted run adopts it instead of making a second channel.
+            # The book's registration is stamped with the origin so an interrupted run adopts it instead of making a
+            # second channel. A book whose key could not be made or saved is recorded too: the adoption finishes the key.
             inv.ensure_book_registration_type(signer=signer, committed_at=now)
             inv.file_book_registration(acts.namespace_book_record(
                 bk, cid, path, parent=parent_ch, origin=origin, requester=requester if request_uuid else None),
                 signer=signer, committed_at=now)
             audit.append({"step": "register_namespace_book", "channel_id": cid})
+            if unkeyed is not None:
+                raise RuntimeError(f"the namespace book was made (ch{cid}, {bk}) and recorded, but has no key yet; the same "
+                                   f"act again adopts it and finishes: {unkeyed}") from unkeyed
 
     # chain: parent first (only a childless channel moves, and a fresh one is), then the mark
     current = client.channel_parent(cid)
@@ -945,6 +988,11 @@ def create_namespace(ctx: Any, *, path: Any, configurator: Optional[str] = None,
     if dry_run:
         # an existing or adoptable namespace: only what is missing (reads only, exactly the real call's tests)
         steps = [a["step"] for a in audit]
+        adopts = any(a["step"] == "adopt_namespace_book" for a in audit)        # a first run stopped: its key and custody too
+        no_key = adopts and hasattr(stack, "finish_book_key") and bk not in stack.keyring.book_uuids()
+        custody = adopts and _dedicated_custody_inventory(stack, custody_book_uuid=custody_book_uuid,
+                                                          custody_channel=custody_channel) is not None
+        steps += (["finish_book_key"] if no_key else []) + (["register_key_custody"] if custody else [])
         steps += (["set_parent"] if current != parent_ch else []) + \
             (["mark_namespace"] if not client.is_namespace(cid) else []) + \
             (["seal"] if sealed and not (client.is_sealed(cid) if hasattr(client, "is_sealed") else False) else []) + \
@@ -953,7 +1001,7 @@ def create_namespace(ctx: Any, *, path: Any, configurator: Optional[str] = None,
         return _planned(kind, stamp, path=path, parent_path=parent_path, parent_ch=parent_ch, sealed=sealed,
                         admin=admin, display=display, requester=requester, request_uuid=request_uuid,
                         channel_id=cid, book_uuid=bk, audit=audit, steps=steps,
-                        mint={"channel": False, "book_key": False, "key_custody": False})
+                        mint={"channel": False, "book_key": no_key, "key_custody": custody})
     if current != parent_ch:
         client.set_channel_parent(cid, parent_ch, signer=signer)
         audit.append({"step": "set_parent", "channel_id": cid, "parent": parent_ch})
@@ -1063,15 +1111,27 @@ def place_in_namespace(ctx: Any, *, channel_id: Any, namespace_path: Any, role: 
 
 
 @tool("set_project_namespace")
-def set_project_namespace(ctx: Any, *, project_id: Any, namespace_path: Any = None,
+def set_project_namespace(ctx: Any, *, project_id: Any, namespace_path: Any = None, details_from: Any = None,
                           committed_at: Optional[str] = None, inventory_book_uuid: Optional[str] = None,
                           inventory_channel: Any = None) -> dict:
     """Re-file a project's ledger record with the namespace it lives in (`namespace_channel`), or without one
-    when `namespace_path` is None (the rollback). A ledger write only — no chain call. Every other field of the
-    project record is kept. Idempotent."""
+    when `namespace_path` is None (the rollback). Every other field of the project record is kept. No book moves.
+
+    The project's own details (its manifest) go along into the new namespace's own book, so it can still be archived
+    there, also after the old namespace is retired (`project_details`): copy, then ledger, then the old copy leaves the old
+    book's list. An old copy that could not be taken off changes nothing about the project: `done`, with a `warning`.
+    A temporary seat of the custodian that did not come off is said in `seat_left`. `failed`: the details could not be
+    written, and the project is where it was. A project without details is re-filed in the ledger alone, and so is one that
+    goes to no namespace (its details stay where they are, and the next move finds them). `details` says which it was:
+    moved, there, none or stay. `details_from` (a namespace's channel) says whose copy counts when this tool cannot
+    tell; every other copy then goes. Idempotent: running it again finishes a run that died (it then reads every namespace's
+    book once), and brings along the details an earlier version of this tool left behind."""
     from physical.app_registry import project_id_of  # noqa: PLC0415
 
     from ..design.acts import project_record_like  # noqa: PLC0415
+    from ..design.contents import manifest_at  # noqa: PLC0415
+    from .. import project_details as details  # noqa: PLC0415 — call-time (cycle)
+    from .governance import NamespaceSeatLeft, _signer_address  # noqa: PLC0415
 
     kind = "set_project_namespace"
     now = committed_at or _now()
@@ -1087,21 +1147,77 @@ def set_project_namespace(ctx: Any, *, project_id: Any, namespace_path: Any = No
         return _refuse(kind, f"project {project_id!r} has {len(found)} active records — nothing changed",
                        code="not_found")
     ns_ch = None
+    if namespace_path is None and details_from is not None:
+        return _refuse(kind, "details_from says whose details go along, and to no namespace none do — nothing changed",
+                       code="invalid")
     if namespace_path is not None:
         held = _active_ns(inv, str(namespace_path))
         if len(held) != 1:
             return _refuse(kind, f"namespace {namespace_path!r} is not (uniquely) in the ledger — nothing changed",
                            code="not_found")
         ns_ch = _ns_channel(held[0].get("channel_id"))
-    p = found[0]
-    if _ns_channel(p.get("namespace_channel")) == ns_ch:
-        return {"tool": kind, "status": "done", "ledger": stamp, "project_id": str(project_id),
-                "namespace_channel": ns_ch, "audit": [{"step": "already_filed"}]}
-    inv.ensure_project_type(signer=ctx.signer, committed_at=now)
-    rec = project_record_like(p, namespace_channel=ns_ch)
-    inv.file_project(rec, signer=ctx.signer, committed_at=now)
-    return {"tool": kind, "status": "done", "ledger": stamp, "project_id": str(project_id),
-            "namespace_channel": ns_ch, "audit": [{"step": "refile_project", "namespace_channel": ns_ch}]}
+    p, pid = found[0], str(project_id)
+    was = _ns_channel(p.get("namespace_channel"))
+    out: dict = {"tool": kind, "status": "done", "ledger": stamp, "project_id": pid, "namespace_channel": ns_ch}
+    audit: list = []
+    held_at: Any = None
+    stands = False                                    # the details are in the new namespace's book already
+    if ns_ch is not None:
+        # EVERY gate before the first write: where the details are, and whether they may go
+        try:
+            held_at = details.find(_s, inv, pid, was,
+                                   chosen=None if details_from is None else _ns_channel(details_from) or 0,
+                                   settled=was == ns_ch)
+            stands = held_at.manifest is not None and held_at.channel == ns_ch and (
+                was == ns_ch or manifest_at(held_at.manifest, str(namespace_path), ns_ch) == held_at.manifest)
+            why = None if held_at.manifest is None or stands else \
+                details.refusal(_s, inv, held_at.channel, ns_ch, _signer_address(ctx.signer))
+        except details.Unclear as exc:
+            return _refuse(kind, f"{exc} — nothing changed", code="details_unclear")
+        except Exception as exc:  # noqa: BLE001
+            return _refuse(kind, f"could not read where the details of project {pid} are, or who may write in "
+                                 f"{namespace_path} ({type(exc).__name__}) — nothing changed", code="details_unclear")
+        if why:
+            return _refuse(kind, f"the project's own details go along with it, and they cannot: {why} — nothing changed",
+                           code="namespace_not_writable")
+    if held_at is None:
+        out["details"] = "stay"
+    elif held_at.manifest is None:
+        out["details"] = "none"
+        said = [f"the books of {', '.join(held_at.unread)} could not be read"] if held_at.unread else []
+        if held_at.foreign:
+            said.append(f"those under this id in {', '.join(held_at.foreign)} name no book of this project")
+        if said:
+            out["warning"] = (f"no details of project {pid} were found, and {'; '.join(said)}; without them the project "
+                              f"cannot be archived")
+    elif stands:
+        out["details"] = "there"
+    else:
+        try:
+            details.put(_s, inv, held_at.manifest, str(namespace_path), ns_ch, signer=ctx.signer, audit=audit,
+                        committed_at=now)
+        except Exception as exc:  # noqa: BLE001 — the ledger is untouched, so the old copy is still the one that counts
+            left = isinstance(exc, NamespaceSeatLeft)
+            return {**out, "status": "failed", "namespace_channel": was, "audit": audit,
+                    **({"seat_left": str(exc)} if left else {}),
+                    "reason": (f"the custodian's temporary seat on {namespace_path} did not come off, so the move stopped "
+                               f"there: {exc}" if left else
+                               f"the details of project {pid} could not be written in {namespace_path} "
+                               f"({type(exc).__name__}: {exc})")
+                              + ". The project is still recorded where it was; run this again"}
+        out["details"] = "moved"
+    if was == ns_ch:
+        audit.append({"step": "already_filed"})
+    else:
+        inv.ensure_project_type(signer=ctx.signer, committed_at=now)
+        inv.file_project(project_record_like(p, namespace_channel=ns_ch), signer=ctx.signer, committed_at=now)
+        audit.append({"step": "refile_project", "namespace_channel": ns_ch})
+    if held_at is not None and held_at.manifest is not None:
+        # a run that finds it all in place may be finishing one that died: it looks everywhere
+        out.update(details.settle(_s, inv, pid, str(namespace_path), ns_ch, held_at, signer=ctx.signer, audit=audit,
+                                  committed_at=now, sweep=stands and was == ns_ch and details_from is None,
+                                  seats=was == ns_ch))
+    return {**out, "audit": audit}
 
 
 @tool("unplace_from_namespace")
@@ -1173,6 +1289,11 @@ def retire_namespace(ctx: Any, *, path: Any, committed_at: Optional[str] = None,
     if inside or kids or chain_kids:
         return _refuse(kind, f"{path} still holds {len(inside)} book(s) and {len(kids)} namespace(s) in the ledger "
                              f"and {chain_kids} child channel(s) on chain — unplace them first; nothing changed")
+    projects = sorted(str(p.get("project_id")) for p in inv.list_projects()
+                      if (p.get("status") or "active") == "active" and _ns_channel(p.get("namespace_channel")) == cid)
+    if projects:
+        return _refuse(kind, f"{path} is still where project(s) {', '.join(projects)} are recorded — record them "
+                             f"in another namespace first, or in none (set_project_namespace); nothing changed")
     if client.channel_parent(cid) is not None:
         client.set_channel_parent(cid, None, signer=ctx.signer)
         audit.append({"step": "set_parent", "channel_id": cid, "parent": None})

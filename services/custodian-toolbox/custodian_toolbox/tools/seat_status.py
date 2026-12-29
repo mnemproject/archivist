@@ -49,11 +49,17 @@ def _safe(fn: Any, default: Any = None) -> tuple[Any, Optional[str]]:
         return default, type(exc).__name__
 
 
-def _words(state: str, nxt: str, missing: list[str], answer: str, intake: str, ambiguous: bool = False) -> str:
+def _words(state: str, nxt: str, missing: list[str], answer: str, intake: str, ambiguous: bool = False,
+           seated: bool = False) -> str:
     if state == "landed":
         if intake == "accepted" or answer == "kept_delivered":
             return "The seat is complete and the answer has already been delivered. Nothing to do."
+        if answer in ("none", "rebuildable"):      # no answer was kept, so nothing says the last steps ran
+            return ("Their book and its records are in place, and the answer to this person did not arrive. The directory "
+                    "record and an invite's access come after them, and were not checked.")
         return "The seat is complete. Only the answer to this person did not arrive."
+    if state == "not_landed" and seated:
+        return "No book of this archive has this person on it. Approving again is safe."
     if state == "not_landed":
         return "Nothing was made for this person yet. Approving again is safe."
     if state == "partial":
@@ -179,13 +185,12 @@ def seat_status_in(ctx: Any, *, request_uuid: str, joiner: str, deployment: dict
         else:
             book = {"channel_id": channel, "book_uuid": bu}
             acts, e1 = _safe(lambda: list(mb.channel_actants(channel)))
-            lis, e2 = _safe(lambda: list(mb.channel_listeners(channel)))
-            if e1 or e2:
+            if e1:
                 errors.append("book_acl")
-                step("book", None, f"ACL read failed ({e1 or e2})")
+                step("book", None, f"ACL read failed ({e1})")
             else:
-                ok = joiner in acts and joiner in lis
-                step("book", ok, f"found by {', '.join(sorted(found_by))}; joiner is actant and listener" if ok
+                ok = joiner in acts           # a writer reads too: `provision_book` gives them no listener seat
+                step("book", ok, f"found by {', '.join(sorted(found_by))}; joiner is actant" if ok
                      else f"found by {', '.join(sorted(found_by))}; joiner lacks a seat on it")
             root, err = _safe(lambda: mb.channel_custodian_metadata(channel))
             step("anchored", None if err else bool(root), "the book has an anchored root on the chain" if root
@@ -218,6 +223,7 @@ def seat_status_in(ctx: Any, *, request_uuid: str, joiner: str, deployment: dict
     step("directory", None, "not read here (a follow-up of a seat, not part of landed)")
 
     done = {s["step"]: s["done"] for s in steps}
+    loose: list = []                      # channels they write to that no record explains
     # a read that could have NAMED a candidate book failed: a second book may exist that we cannot see
     source_errors = [e for e in errors if e in _SOURCES]
     if source_errors:
@@ -226,25 +232,36 @@ def seat_status_in(ctx: Any, *, request_uuid: str, joiner: str, deployment: dict
         state, nxt = "unknown", "wait"
     elif not cands:
         started, err = (None, None)
-        if done.get("request_seat") is False and ch1_book and ch1_channel > 0:      # no ch1, no own request books
-            # A joiner who gets their own request book is never on the shared one, so not being on it proves nothing, and
+        seated, elsewhere, unlisted = done.get("request_seat") is True, True, None
+        if seated:                  # they are on the shared request book: is there any other channel they write to?
+            elsewhere, err = _safe(lambda: any(int(c) != rb_channel and joiner in mb.channel_actants(int(c))
+                                               for c, _role in mb.books_for_address(joiner) or []))
+        if not err and done.get("request_seat") is not None and elsewhere and ch1_book and ch1_channel > 0:
+            # (no ch1, no own request books)
+            # A joiner who gets their own request book as they join is not on the shared one, so not being on it proves nothing, and
             # whether they were to get one is not ours to know: the switch may have changed since, and callers do not send
             # it. The chain does know: a join that died before the seat was recorded left them writing to a channel of the
             # custodian's that no record explains.
             from .request_book_records import unexplained_for  # noqa: PLC0415
-            started, err = _safe(lambda: bool(unexplained_for(ctx, deployment, joiner)))
+            started, err = _safe(lambda: unexplained_for(ctx, deployment, joiner))
+            if err and seated:      # a channel of theirs is there and nothing says what it is
+                unlisted, err = err, None
         if err:
             errors.append("memberships")
             state, nxt = "unknown", "wait"
         elif started:
             state, nxt = "unknown", "ask_a_person"
-        elif done.get("request_seat") is False:
-            # the request-book seat (2a) comes BEFORE provision (3), so no book can exist yet: nothing to adopt
+            loose = [{"channel_id": int(c), "found_by": ["writes to it"]} for c in started]
+        elif done.get("request_seat") is False or (seated and (started is not None or not elsewhere)):
+            # the request-book seat (2a) comes BEFORE provision (3), so no book can exist yet: nothing to adopt. Or they are
+            # on it, and on no other channel: a join that stopped before it seated them left at most an empty channel of the
+            # custodian's own, which is nobody's book
             state, nxt = "not_landed", "re_approve"
         else:
-            # request_seat is done and no source names a book: the seat may have died between provision and the
-            # operator_seat filing (6b), and the chain offers no channel scan (the purpose is not written on-chain).
-            # Approving again would provision a SECOND principal book, so a person must look.
+            # They write to another channel and nothing could say which it is: approving again could provision a SECOND
+            # principal book, so a person must look.
+            if unlisted:
+                errors.append("memberships")
             state, nxt = "unknown", "ask_a_person"
     elif all(done.get(r) for r in _REQUIRED):
         state, nxt = "landed", ("none" if (intake == "accepted" or answer == "kept_delivered") else "resend")
@@ -254,7 +271,9 @@ def seat_status_in(ctx: Any, *, request_uuid: str, joiner: str, deployment: dict
     if state == "landed" and answer == "none" and packet_available:
         answer = "rebuildable"
     return {"tool": "seat_status", "state": state, "steps": steps, "book": book, "answer": answer, "intake": intake,
-            "request_book": request_book, "next": nxt, "errors": sorted(set(errors)), "words": _words(state, nxt, missing, answer, intake)}
+            "request_book": request_book, "next": nxt, "errors": sorted(set(errors)),
+            "words": _words(state, nxt, missing, answer, intake, seated=done.get("request_seat") is True),
+            **({"candidates": loose} if loose else {})}
 
 
 @tool("seat_status")

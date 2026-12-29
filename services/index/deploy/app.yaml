@@ -37,6 +37,13 @@ env_variables:
   #   INDEX_TRUSTED_PUSHERS       the keyless sr25519 pushers allowed on the watcher routes
   #   INDEX_TASKS_QUEUE           the projection-cascade Cloud Tasks queue …
   #   INDEX_TASKS_LOCATION        … and its location
+  #   INDEX_REQUIRE_LIST_AUTH     "1": /list, /recent, /row, /folders and /resolve answer only a signed reader of the
+  #                               book. Without it anybody who knows a book's uuid can read its paths. Before
+  #                               setting it on a live index read `<metric>_unsigned` in GET /metrics
+  #                               (/head and /root_kuri stay open: size and root, no paths; so does /public/feed,
+  #                               which gives the paths of records proven public)
+  #                               To turn it off again, clear INDEX_OPEN_LIST_BOOKS too, or the start is refused
+  #   INDEX_OPEN_LIST_BOOKS       the exceptions: uuids, comma separated, of books still listed unsigned
   #   INDEX_PUBLIC_ENDPOINT       this index's advertised origin (multi-index only; omit for single-index)
 
 # Note: NO INDEX_CHAIN_RPC, NO VPC connector — the index never talks to the chain. The watcher does.

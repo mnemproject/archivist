@@ -44,6 +44,8 @@ same test stayed GREEN under the identical mutation:
       the argument for its existence: nothing else in this suite advances A between the two drives, so
       nothing else can tell the two commit heads apart.
 """
+import json
+import sqlite3
 import os
 import sys
 
@@ -56,7 +58,7 @@ sys.path.insert(0, os.path.join(_REPO, "tests"))
 from _metarium_fake import MetariumFake  # noqa: E402
 
 from bootstrap.plan import default_config  # noqa: E402
-from bootstrap.share_folder import (AlreadyPromoted, PromotionDiverged,  # noqa: E402
+from bootstrap.share_folder import (AlreadyPromoted, LocalCopyDiffers, PromotionDiverged,  # noqa: E402
                                     parse_promotion_purpose, promotion_purpose, share_folder)
 from bootstrap.stack import build_stack  # noqa: E402
 from content.crypto import generate_key  # noqa: E402
@@ -506,6 +508,19 @@ def test_the_new_book_does_not_inherit_the_sources_commit_chain(tmp_path):
 
 # ---- idempotency: REFUSED, and the refusal names the existing book ------------------------------------
 
+@pytest.mark.parametrize("again", [None, REQ], ids=["anew", "the-same-request"])
+def test_re_promoting_a_folder_shared_with_everyone_names_the_existing_book_too(tmp_path, again):
+    """Its reference is in plaintext, which the sealed reader cannot open."""
+    s = _stack(tmp_path)
+    ch, book, out = _promote(s, tmp_path, acl_kind="public", origin_request=REQ)
+    before = _channels(s)
+    with pytest.raises(AlreadyPromoted) as exc:
+        share_folder(s, book, ch, "docs/shared", configurator="cust", signer="cust", committed_at="tp2",
+                     project_id=PROJECT, acl_kind="public", origin_request=again)
+    assert exc.value.book_uuid == out.book_uuid and exc.value.channel_id == out.channel_id
+    assert _channels(s) == before
+
+
 def test_re_promoting_a_promoted_folder_is_refused_and_names_the_existing_book(tmp_path):
     """The chosen semantics: REFUSE, not idempotent-adopt. A second promotion would mint a second
     channel/uuid/key before anything read the reference, and only one book can hang at the path — the
@@ -636,8 +651,7 @@ def _kill_at(monkeypatch, where):
         # BEFORE A is touched at all — A's tree and its projection are exactly as the promotion found them.
         monkeypatch.setattr("content.databook.Databook.unfile_records", boom)
     else:
-        # AFTER `unfile_records` cascaded. That cascade WRITES THROUGH to the lookup projection, so the
-        # vacate outlives the process even though nothing anchored — the harder resume.
+        # AFTER the files were taken out, in the session that is not anchored yet.
         monkeypatch.setattr("content.book_reference.file_book_reference", boom)
     return Died
 
@@ -665,10 +679,8 @@ def test_the_request_uuid_is_stamped_on_the_promoted_books_registration(tmp_path
 
 
 def test_a_re_drive_after_a_crash_before_the_reference_adopts_the_same_book(tmp_path, monkeypatch):
-    """THE PIN, at the harder crash point: the first drive dies filing the reference, i.e. AFTER B is
-    provisioned/keyed/registered AND after A's folder has been vacated in the local projection. So the
-    re-drive finds no reference to refuse on (`AlreadyPromoted` is silent by construction) and no folder to
-    promote either — the state the module docstring calls unresumable without a request key.
+    """THE PIN: the first drive dies filing the reference, i.e. AFTER B is provisioned/keyed/registered. So the re-drive
+    finds no reference to refuse on (`AlreadyPromoted` is silent by construction).
 
     With the key it resolves the registration the first drive filed, ADOPTS that book, and files the
     reference the dead drive owed: same book_uuid, same channel_id, NO second channel."""
@@ -682,13 +694,12 @@ def test_a_re_drive_after_a_crash_before_the_reference_adopts_the_same_book(tmp_
             share_folder(s, book, ch, "docs/shared", configurator="cust", signer="cust",
                          committed_at="tp", project_id=PROJECT, origin_request=REQ)
 
-    # the wreckage the re-drive has to cope with: B exists and is registered, A's projection has already
-    # lost the folder, and nothing points at B from anywhere.
+    # what the re-drive finds: B exists and is registered, and nothing points at it from anywhere.
     orphan = _registration(s, next(r["book_uuid"] for r in s.inventory.list_book_registrations()
                                    if r.get("origin_request") == REQ))
     assert orphan is not None
     channels_after_first = _channels(s)
-    assert "/docs/shared/a.txt" not in _a_paths(s, book, ch)      # vacated locally...
+    assert "/docs/shared/a.txt" in _a_paths(s, book, ch)          # A is as it was, in this machine's copy too
     assert "/docs/shared" not in _a_paths(s, book, ch)            # ...and no reference filed
 
     out = share_folder(s, book, ch, "docs/shared", configurator="cust", signer="cust",
@@ -706,8 +717,11 @@ def test_a_re_drive_after_a_crash_before_the_reference_adopts_the_same_book(tmp_
     # ...and the content is readable out of the adopted book under the key the FIRST drive minted
     assert s.retrieve(out.book_uuid, "a.txt", out.channel_id, key=out.key) == b"alpha"
     assert out.key == s.key_for(out.book_uuid) != s.key_for(book)
-    # this drive took nothing out of A (the dead one already had) and says so rather than inventing a kuri
-    assert out.promoted_paths == () and out.source_folder_kuri == ""
+    # this drive took the files out, and its one commit says so
+    assert out.promoted_paths == ("/docs/shared/a.txt", "/docs/shared/deep/b.txt") and out.source_folder_kuri
+    docs = json.loads(s.make_store(book).get(s.mnembook.channel_commit_head(ch)))["documents"]
+    assert {(d["path"], d["change"]) for d in docs} >= {("/docs/shared/a.txt", "removed"),
+                                                        ("/docs/shared/deep/b.txt", "removed"), ("/docs/shared", "added")}
     # exactly ONE registration carries the request — the adopt filed no second one
     assert [r["book_uuid"] for r in s.inventory.list_book_registrations()
             if r.get("origin_request") == REQ] == [out.book_uuid]
@@ -833,8 +847,13 @@ def test_an_adopt_with_no_explicit_keyring_entry_is_refused_not_silently_wrong(t
     # simulate the crash landing BEFORE the mint's `keyring.set()` was ever persisted: the registration
     # exists (filed first, per provision_book's own ordering) but this stack's ring has no explicit entry
     # for it — reaching into the ring directly because KeyRing exposes no public "forget this book" verb,
-    # and that is exactly the point: losing an entry is meant to be an incident, not an operation.
+    # and that is exactly the point: losing an entry is meant to be an incident, not an operation. "Never persisted"
+    # means the saved files too: a key that IS in one of them is found there (the next test).
     s.keyring._keys.pop(first_book, None)
+    for path in s.keyring_paths:
+        saved = type(s.keyring).load(path)
+        saved._keys.pop(first_book, None)
+        saved.save(path)
     assert first_book not in s.keyring.book_uuids()
 
     with pytest.raises(PromotionDiverged) as exc:
@@ -844,6 +863,540 @@ def test_an_adopt_with_no_explicit_keyring_entry_is_refused_not_silently_wrong(t
     # REFUSED, not silently adopted: A must still hold everything it held
     assert "/docs/shared/a.txt" in _a_paths(s, book, ch)
     assert "/docs/shared/deep/b.txt" in _a_paths(s, book, ch)
+
+
+def test_an_adopt_takes_the_key_that_another_process_saved(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    ch, book = _source(s, FILES)
+    _project(s)
+    with monkeypatch.context() as mp:
+        died = _kill_at(mp, "unfile")
+        with pytest.raises(died):
+            share_folder(s, book, ch, "docs/shared", configurator="cust", signer="cust",
+                         committed_at="tp", project_id=PROJECT, origin_request=REQ)
+    first_book = next(r["book_uuid"] for r in s.inventory.list_book_registrations()
+                      if r.get("origin_request") == REQ)
+    key = s.keyring._keys.pop(first_book)                        # this process started before the key was made
+    done = share_folder(s, book, ch, "docs/shared", configurator="cust", signer="cust",
+                        committed_at="tp2", project_id=PROJECT, origin_request=REQ)
+    assert done.book_uuid == first_book and s.keyring.key_for(first_book) == key != KEY
+
+
+# ---- NOTHING LEAVES THE SOURCE BEFORE IT WAS READ BACK FROM THE NEW BOOK -----------------------------
+
+def _share(s, book, ch, at="tp", req=REQ):
+    return share_folder(s, book, ch, "docs/shared", configurator="cust", signer="cust", committed_at=at,
+                        project_id=PROJECT, origin_request=req)
+
+
+def _died_at(s, monkeypatch, where):
+    """A first drive that died at `where`. Returns `(source channel, source book, new book, new channel)`."""
+    ch, book = _source(s, FILES)
+    _project(s)
+    with monkeypatch.context() as mp:
+        died = _kill_at(mp, where)
+        with pytest.raises(died):
+            _share(s, book, ch)
+    reg = next(r for r in s.inventory.list_book_registrations() if r.get("origin_request") == REQ)
+    return ch, book, reg["book_uuid"], reg["channel_id"]
+
+
+def _lose_key(s, book):
+    s.keyring._keys.pop(book, None)
+    for path in s.keyring_paths:
+        saved = type(s.keyring).load(path)
+        saved._keys.pop(book, None)
+        saved.save(path)
+
+
+def _on_chain(s, book, ch):
+    """`path -> bytes` of a book as the CHAIN holds it, by no local copy."""
+    from content.archiver import Archiver
+    from content.databook import Databook
+    b = Databook(Archiver(s.make_store(book), s.mnembook), channel_id=ch, book_uuid=book, key=s.key_for(book))
+    b.load(s.mnembook.channel_custodian_metadata(ch))
+    return {p: b.retrieve(p) for p, _k in b.walk() if not p.startswith("/.ytypes/")}
+
+
+def _untouched(s, book, ch, root, files=None):
+    assert s.mnembook.channel_custodian_metadata(ch) == root                          # nothing was saved
+    assert _on_chain(s, book, ch) == (files or {"/" + p: d for p, d in FILES})
+    assert set(_a_paths(s, book, ch)) >= {"/docs/shared/a.txt", "/docs/shared/deep/b.txt"}      # nor in the local copy
+
+
+@pytest.mark.parametrize("where", ["unfile", "reference"])
+def test_a_key_made_by_hand_for_the_new_book_does_not_empty_the_source(tmp_path, monkeypatch, where):
+    """The new book has the files, its key is lost, and a person makes another one. Every path is there and none opens."""
+    s = _stack(tmp_path)
+    ch, book, new, new_ch = _died_at(s, monkeypatch, where)
+    root = s.mnembook.channel_custodian_metadata(ch)
+    _lose_key(s, new)
+    with pytest.raises(PromotionDiverged) as lost:
+        _share(s, book, ch, "t1")
+    assert "Do not make a new key" in str(lost.value) and "mint_book_key" not in str(lost.value)
+    _untouched(s, book, ch, root)
+    s.mint_book_key(new)
+    with pytest.raises(PromotionDiverged) as wrong:
+        _share(s, book, ch, "t2")
+    assert (wrong.value.book_uuid, wrong.value.channel_id) == (new, new_ch) and new in str(wrong.value)
+    assert wrong.value.unreadable == ("/a.txt", "/deep/b.txt")
+    _untouched(s, book, ch, root)
+    # the advice works: a request of its own makes a new book that opens
+    out = _share(s, book, ch, "t3", "req-0001-again")
+    assert _on_chain(s, out.book_uuid, out.channel_id) == {"/a.txt": b"alpha", "/deep/b.txt": b"beta"}
+
+
+def test_putting_the_right_key_back_finishes_the_first_promotion(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    ch, book, new, new_ch = _died_at(s, monkeypatch, "unfile")
+    right = s.key_for(new)
+    s.keyring._keys[new] = generate_key()
+    with pytest.raises(PromotionDiverged):
+        _share(s, book, ch, "t1")
+    s.keyring._keys[new] = right
+    out = _share(s, book, ch, "t2")
+    assert (out.book_uuid, out.key) == (new, right) and "/docs/shared/a.txt" not in _on_chain(s, book, ch)
+
+
+@pytest.mark.parametrize("where", ["unfile", "reference"])
+def test_one_file_that_does_not_open_keeps_them_all_in_the_source(tmp_path, monkeypatch, where):
+    s = _stack(tmp_path)
+    ch, book, new, new_ch = _died_at(s, monkeypatch, where)
+    root = s.mnembook.channel_custodian_metadata(ch)
+    b = s.open_book(new, new_ch)
+    b.refresh()
+    gone = b.resolve("/deep/b.txt")
+    real = s.make_store
+
+    def make_store(uuid):
+        store = real(uuid)
+        if uuid == new:
+            get = store.get
+            store.get = lambda kuri, *a, **kw: (_ for _ in ()).throw(KeyError(kuri)) if kuri == gone else get(kuri, *a, **kw)
+        return store
+    s.make_store = make_store
+    with pytest.raises(PromotionDiverged) as exc:
+        _share(s, book, ch, "t1")
+    assert (exc.value.unreadable, exc.value.missing, exc.value.different) == (("/deep/b.txt",), (), ())
+    s.make_store = real
+    _untouched(s, book, ch, root)
+
+
+def test_a_file_changed_in_the_source_between_two_drives_stays_there(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    ch, book, new, _new_ch = _died_at(s, monkeypatch, "unfile")
+    s.commit(book, "docs/shared/a.txt", b"alpha, corrected", ch, key=s.key_for(book), signer="cust", committed_at="tl")
+    root = s.mnembook.channel_custodian_metadata(ch)
+    with pytest.raises(PromotionDiverged) as exc:
+        _share(s, book, ch, "t1")
+    assert exc.value.different == ("/a.txt",) and new in str(exc.value)
+    _untouched(s, book, ch, root, {**{"/" + p: d for p, d in FILES}, "/docs/shared/a.txt": b"alpha, corrected"})
+
+
+def test_a_file_changed_in_the_new_book_between_two_drives_is_refused_too(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    ch, book, new, new_ch = _died_at(s, monkeypatch, "unfile")
+    root = s.mnembook.channel_custodian_metadata(ch)
+    s.commit(new, "a.txt", b"someone else's", new_ch, key=s.key_for(new), signer="cust", committed_at="tl")
+    with pytest.raises(PromotionDiverged) as exc:
+        _share(s, book, ch, "t1")
+    assert exc.value.different == ("/a.txt",)
+    _untouched(s, book, ch, root)
+
+
+@pytest.mark.parametrize("req", [REQ, None])
+def test_a_first_drive_reads_back_too(tmp_path, monkeypatch, req):
+    """The new book's key is replaced while the first drive runs: the drive itself refuses."""
+    s = _stack(tmp_path)
+    ch, book = _source(s, FILES)
+    _project(s)
+    root = s.mnembook.channel_custodian_metadata(ch)
+    real = s.provision_book
+
+    def provision(*a, **kw):
+        out = real(*a, **kw)
+        s.keyring._keys[out[1]] = generate_key()
+        return out
+    s.provision_book = provision
+    with pytest.raises(PromotionDiverged) as exc:
+        _share(s, book, ch, req=req)
+    assert exc.value.unreadable == ("/a.txt", "/deep/b.txt")
+    _untouched(s, book, ch, root)
+
+
+def test_a_drive_that_died_with_the_reference_filed_and_not_saved_is_finished(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    ch, book = _source(s, FILES)
+    _project(s)
+    with monkeypatch.context() as mp:
+        from content.databook import Databook
+        real = Databook._anchor_from
+
+        def anchor(self, *a, **kw):
+            if self.book_uuid == book:
+                raise RuntimeError("died")
+            return real(self, *a, **kw)
+        mp.setattr(Databook, "_anchor_from", anchor)
+        with pytest.raises(RuntimeError, match="died"):
+            _share(s, book, ch)
+    _untouched(s, book, ch, s.mnembook.channel_custodian_metadata(ch))
+    out = _share(s, book, ch, "t1")
+    assert out.adopted and "/docs/shared/a.txt" not in _on_chain(s, book, ch)
+    assert _on_chain(s, out.book_uuid, out.channel_id) == {"/a.txt": b"alpha", "/deep/b.txt": b"beta"}
+    with pytest.raises(AlreadyPromoted):
+        _share(s, book, ch, "t2")
+
+
+def _other_machine(s, tmp_path):
+    cfg = default_config("local", storage_dir=str(tmp_path / "dep"), index_db_path=str(tmp_path / "other.db"),
+                         inventory_channel_id=1)
+    return build_stack(cfg, chain_client=s.mnembook._client, content_key=KEY)
+
+
+def test_a_local_copy_behind_the_chain_does_not_drop_what_others_saved(tmp_path):
+    s = _stack(tmp_path)
+    ch, book = _source(s, FILES)
+    _project(s)
+    other = _other_machine(s, tmp_path)
+    for path, data in (("docs/shared/new.txt", b"new"), ("elsewhere.txt", b"other")):
+        other.commit(book, path, data, ch, key=other.key_for(book), signer="cust", committed_at="to")
+    out = _share(s, book, ch)
+    assert _on_chain(s, out.book_uuid, out.channel_id)["/new.txt"] == b"new"
+    assert _on_chain(s, book, ch).keys() >= {"/elsewhere.txt", "/docs/private.txt", "/readme.md"}
+
+
+@pytest.mark.parametrize("path", ["/docs/shared/a.txt", "/docs/private.txt"])
+def test_a_local_copy_that_lacks_an_anchored_file_is_refused_before_a_book_is_made(tmp_path, path):
+    s = _stack(tmp_path)
+    ch, book = _source(s, FILES)
+    _project(s)
+    root, channels = s.mnembook.channel_custodian_metadata(ch), _channels(s)
+    a = s.open_book(book, ch)
+    a._ensure_current()
+    a.unfile_records([path])                                                  # taken out locally, never saved
+    with pytest.raises(LocalCopyDiffers) as exc:
+        _share(s, book, ch)
+    assert exc.value.paths == (path,) and _channels(s) == channels
+    assert s.mnembook.channel_custodian_metadata(ch) == root
+    s.open_book(book, ch).base_on_anchored()                                   # what the refusal says to do
+    _share(s, book, ch, "t1")
+    assert (_on_chain(s, book, ch).get(path) is None) == path.startswith("/docs/shared/")
+
+
+def _restart(s, tmp_path):
+    cfg = default_config("local", storage_dir=str(tmp_path / "dep"), index_db_path=str(tmp_path / "dep-i.db"),
+                         inventory_channel_id=1)
+    again = build_stack(cfg, chain_client=s.mnembook._client, content_key=KEY, escrow=False, keyring_paths=s.keyring_paths)
+    again.refresh_keyring()
+    return again
+
+
+@pytest.mark.parametrize("by_hand", [False, True])
+def test_the_key_that_opens_the_new_book_must_be_the_saved_one(tmp_path, monkeypatch, by_hand):
+    """This process still has the right key, and the saved keyring lost it, or got another one from a second process."""
+    s = _stack(tmp_path)
+    ch, book, new, new_ch = _died_at(s, monkeypatch, "unfile")
+    root, right = s.mnembook.channel_custodian_metadata(ch), s.key_for(new)
+    for path in s.keyring_paths:
+        saved = type(s.keyring).load(path)
+        saved._keys.pop(new)
+        saved.save(path)
+    if by_hand:
+        _restart(s, tmp_path).mint_book_key(new)
+        with pytest.raises(PromotionDiverged, match="different key"):
+            _share(s, book, ch, "t1")
+        _untouched(s, book, ch, root)
+        assert s.key_for(new) == right                                         # it may be the last copy: kept
+    else:
+        _share(s, book, ch, "t1")
+        assert _on_chain(_restart(s, tmp_path), new, new_ch) == {"/a.txt": b"alpha", "/deep/b.txt": b"beta"}
+
+
+@pytest.mark.parametrize("path", ["elsewhere.txt", "readme.md", "docs/shared/a.txt", "docs/shared/new.txt"])
+def test_what_others_saved_while_a_drive_died_stays_and_the_repeat_goes_on(tmp_path, monkeypatch, path):
+    s = _stack(tmp_path)
+    ch, book, _new, _new_ch = _died_at(s, monkeypatch, "reference")
+    other = _other_machine(s, tmp_path)
+    other.commit(book, path, b"theirs", ch, key=other.key_for(book), signer="cust", committed_at="to")
+    root = s.mnembook.channel_custodian_metadata(ch)
+    s = _restart(s, tmp_path)
+    if path.startswith("docs/shared"):                                         # the new book has no such file
+        with pytest.raises(PromotionDiverged):
+            _share(s, book, ch, "t1")
+        assert s.mnembook.channel_custodian_metadata(ch) == root
+    else:
+        assert _share(s, book, ch, "t1").adopted
+    assert _on_chain(s, book, ch)["/" + path] == b"theirs"
+
+
+def test_a_drive_that_lost_the_race_to_another_writer_can_be_repeated(tmp_path, monkeypatch):
+    from content.databook import Databook
+    s = _stack(tmp_path)
+    ch, book = _source(s, FILES)
+    _project(s)
+    other, real = _other_machine(s, tmp_path), Databook._anchor_from
+
+    def anchor(self, *a, **kw):
+        if self.book_uuid == book:
+            other.commit(book, "elsewhere.txt", b"x", ch, key=other.key_for(book), signer="cust", committed_at="to")
+        return real(self, *a, **kw)
+    with monkeypatch.context() as mp:
+        mp.setattr(Databook, "_anchor_from", anchor)
+        with pytest.raises(Exception, match="Mismatch"):
+            _share(s, book, ch)
+    assert _share(s, book, ch, "t1").adopted
+    assert _on_chain(s, book, ch).keys() >= {"/elsewhere.txt", "/readme.md"}
+
+
+@pytest.mark.parametrize("where", ["unfile", "reference"])
+def test_a_folder_that_was_never_saved_is_still_finished(tmp_path, monkeypatch, where):
+    s = _stack(tmp_path)
+    ch, book = _source(s, [("readme.md", b"top")])
+    _project(s)
+    s.open_book(book, ch).file_leaf("/docs/shared/local.txt", b"unsaved", signer="cust")
+    with monkeypatch.context() as mp:
+        died = _kill_at(mp, where)
+        with pytest.raises(died):
+            _share(s, book, ch)
+    out = _share(s, book, ch, "t1")
+    assert out.adopted and _on_chain(s, out.book_uuid, out.channel_id) == {"/local.txt": b"unsaved"}
+
+
+def _grafted(s, files, graft, of):
+    ch, book = _source(s, files)
+    _project(s)
+    a = s.open_book(book, ch)
+    a._ensure_current()
+    folder = a.resolve(of)
+    a.unfile_records([p for p in a.leaf_map() if p.startswith(of + "/")])
+    a._tree.apply_mounts(add=[(graft, folder)])
+    a.anchor(signer="cust", committed_at="tm")
+    return ch, book
+
+
+def test_a_linked_folder_elsewhere_does_not_stop_a_share(tmp_path):
+    s = _stack(tmp_path)
+    ch, book = _grafted(s, FILES + [("lib/x.txt", b"x")], "/linked", "/lib")
+    _share(s, book, ch)
+    a = s.open_book(book, ch)
+    a._ensure_current()
+    assert list(a._tree.mounts) == ["/linked"]
+
+
+def test_a_folder_that_holds_a_linked_one_is_refused_before_a_book_is_made(tmp_path):
+    s = _stack(tmp_path)
+    ch, book = _grafted(s, FILES + [("lib/x.txt", b"x")], "/docs/shared/linked", "/lib")
+    root, channels = s.mnembook.channel_custodian_metadata(ch), _channels(s)
+    with pytest.raises(ValueError, match="linked in from elsewhere"):
+        _share(s, book, ch)
+    assert (s.mnembook.channel_custodian_metadata(ch), _channels(s)) == (root, channels)
+
+
+def test_a_new_book_whose_list_of_files_does_not_open_is_named(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    ch, book, new, new_ch = _died_at(s, monkeypatch, "unfile")
+    root, gone, real = s.mnembook.channel_custodian_metadata(ch), s.mnembook.channel_custodian_metadata(new_ch), s.make_store
+
+    def make_store(uuid):
+        store = real(uuid)
+        if uuid == new:
+            get = store.get
+            store.get = lambda kuri, *a, **kw: (_ for _ in ()).throw(KeyError(kuri)) if kuri == gone else get(kuri, *a, **kw)
+        return store
+    s.make_store = make_store
+    with pytest.raises(PromotionDiverged) as exc:
+        _share(s, book, ch, "t1")
+    assert new in str(exc.value) and "Ask again first" in str(exc.value) and len(exc.value.unreadable) == 2
+    s.make_store = real
+    _untouched(s, book, ch, root)
+
+
+@pytest.mark.parametrize("where", ["unfile", "reference", "anchor"])
+def test_a_dead_drive_leaves_nothing_for_a_later_save_to_publish(tmp_path, monkeypatch, where):
+    from content.databook import Databook
+    s = _stack(tmp_path)
+    ch, book = _source(s, FILES)
+    _project(s)
+    local, real = s.repository.root_kuri(book), Databook._anchor_from
+
+    def anchor(self, *a, **kw):
+        if self.book_uuid == book:
+            raise RuntimeError("died")
+        return real(self, *a, **kw)
+    with monkeypatch.context() as mp:
+        died = RuntimeError if where == "anchor" else _kill_at(mp, where)
+        if where == "anchor":
+            mp.setattr(Databook, "_anchor_from", anchor)
+        with pytest.raises(died):
+            _share(s, book, ch)
+    assert s.repository.root_kuri(book) == local                               # this machine's copy, to the byte
+    s.commit(book, "note.txt", b"n", ch, key=s.key_for(book), signer="cust", committed_at="tn")
+    assert _on_chain(s, book, ch) == {**{"/" + p: d for p, d in FILES}, "/note.txt": b"n"}
+
+
+def test_after_a_share_this_machines_copy_is_the_saved_one(tmp_path):
+    s = _stack(tmp_path)
+    ch, book, _out = _promote(s, tmp_path)
+    assert s.repository.root_kuri(book) == s.mnembook.channel_custodian_metadata(ch)
+
+
+def test_what_this_copy_added_and_never_saved_is_named_in_the_commit(tmp_path):
+    s = _stack(tmp_path)
+    ch, book = _source(s, FILES)
+    _project(s)
+    s.open_book(book, ch).file_leaf("/unsaved.txt", b"u", signer="cust")
+    _share(s, book, ch)
+    assert _on_chain(s, book, ch)["/unsaved.txt"] == b"u"
+    docs = json.loads(s.make_store(book).get(s.mnembook.channel_commit_head(ch)))["documents"]
+    assert ("/unsaved.txt", "added") in {(d["path"], d["change"]) for d in docs}
+
+
+def test_what_others_took_out_while_a_drive_died_stays_out(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    ch, book, _new, _new_ch = _died_at(s, monkeypatch, "reference")
+    a = _other_machine(s, tmp_path).open_book(book, ch)
+    a._ensure_current()
+    a.unfile_records(["/docs/private.txt", "/docs/shared/deep/b.txt"])
+    a.anchor(signer="cust", committed_at="to")
+    assert _share(s, book, ch, "t1").adopted
+    assert _on_chain(s, book, ch).keys() == {"/docs/shared", "/readme.md"}
+
+
+def test_a_share_that_somebody_undid_on_purpose_is_not_done_again(tmp_path):
+    s = _stack(tmp_path)
+    ch, book = _source(s, FILES)
+    _project(s)
+    _share(s, book, ch)
+    a = s.open_book(book, ch)
+    a._ensure_current()
+    a.unfile_records(["/docs/shared"])
+    a.anchor(signer="cust", committed_at="tu")
+    root = s.mnembook.channel_custodian_metadata(ch)
+    with pytest.raises(ValueError, match="no folder at"):
+        _share(s, book, ch, "t1")
+    assert s.repository.root_kuri(book) == s.mnembook.channel_custodian_metadata(ch) == root
+
+
+def test_a_public_share_that_died_at_its_save_can_be_repeated(tmp_path, monkeypatch):
+    s = _stack(tmp_path)
+    ch, book = _source(s, FILES)
+    _project(s)
+
+    def share(at):
+        return share_folder(s, book, ch, "docs/shared", configurator="cust", signer="cust", committed_at=at,
+                            project_id=PROJECT, origin_request=REQ, acl_kind="public")
+    with monkeypatch.context() as mp:
+        died = _kill_at(mp, "reference")
+        with pytest.raises(died):
+            share("tp")
+    assert share("t1").adopted
+
+
+def test_queued_saves_are_sent_first_as_the_refusal_says(tmp_path):
+    s = _stack(tmp_path)
+    ch, book = _source(s, FILES)
+    _project(s)
+    s.commit(book, "docs/private.txt", b"queued", ch, key=s.key_for(book), signer="cust", committed_at="tq", async_chain=True)
+    with pytest.raises(LocalCopyDiffers, match="send them first .`drain_chain_writes`"):
+        _share(s, book, ch)
+    s.drain_chain_writes(ch, signer="cust")
+    _share(s, book, ch, "t1")
+    assert _on_chain(s, book, ch)["/docs/private.txt"] == b"queued"
+
+
+@pytest.mark.parametrize("by", ["databook", "stack", "read"])
+def test_a_share_the_custodian_reverted_stays_reverted(tmp_path, by):
+    s = _stack(tmp_path)
+    ch, book = _source(s, FILES)
+    _project(s)
+    before, commit = s.mnembook.channel_custodian_metadata(ch), s.mnembook.channel_commit_head(ch)
+    _share(s, book, ch)
+    s.mnembook.request_commit_lock(ch, signer="cust")
+    s.mnembook.update_custodian_metadata(ch, from_kuri=s.mnembook.channel_custodian_metadata(ch), to_kuri=before,
+                                         commit_kuri=commit, signer="cust", release_lock=True)
+    if by == "databook":
+        a = s.open_book(book, ch)
+        a._ensure_current()
+        a.file_leaf("/note.txt", b"n", signer="cust")
+        a.anchor(signer="cust", committed_at="tn")
+    elif by == "stack":
+        s.commit(book, "note.txt", b"n", ch, key=s.key_for(book), signer="cust", committed_at="tn")
+    else:
+        assert "/docs/shared/a.txt" in {p for p, _k in s._book(book, ch).walk()}
+    assert {"/docs/shared/a.txt", "/docs/shared/deep/b.txt"} <= _on_chain(s, book, ch).keys()
+
+
+@pytest.mark.parametrize("local_copy_fails", [False, True])
+def test_the_index_and_its_mirror_learn_of_the_share(tmp_path, monkeypatch, local_copy_fails):
+    from content.databook import Databook
+    from index.repository import InMemoryRepository
+    base, mirror = _stack(tmp_path), InMemoryRepository()
+    cfg = default_config("local", storage_dir=str(tmp_path / "dep"), index_db_path=str(tmp_path / "dep-i.db"),
+                         inventory_channel_id=1)
+    s = build_stack(cfg, chain_client=base.mnembook._client, content_key=KEY, escrow=False,
+                    keyring_paths=base.keyring_paths, index_pusher=mirror)
+    ch, book = _source(s, FILES)
+    _project(s)
+    before, real = s.mnembook.channel_custodian_metadata(ch), Databook.load
+
+    def load(self, root, *a, **kw):
+        if self.book_uuid == book and root == s.mnembook.channel_custodian_metadata(ch) != before:
+            raise OSError("disk")
+        return real(self, root, *a, **kw)
+    if local_copy_fails:
+        monkeypatch.setattr(Databook, "load", load)
+    _share(s, book, ch)
+    assert mirror.root_kuri(book) == s.mnembook.channel_custodian_metadata(ch)
+    assert "/docs/shared" in mirror.paths(book) and "/docs/shared/a.txt" not in mirror.paths(book)
+    rows = sqlite3.connect(str(tmp_path / "dep-i.db")).execute(
+        "SELECT changed_commit FROM paths WHERE book_uuid = ? AND path = '/docs/shared'", (book,)).fetchall()
+    assert rows == [(s.mnembook.channel_commit_head(ch),)]
+
+
+def test_an_open_session_does_not_bring_back_what_the_share_carried_and_was_then_deleted(tmp_path):
+    s = _stack(tmp_path)
+    ch, book = _source(s, FILES)
+    _project(s)
+    mine = s.open_book(book, ch)
+    mine._ensure_current()
+    mine.file_leaf("/draft.txt", b"d", signer="cust")
+    _share(s, book, ch)
+    a = _other_machine(s, tmp_path).open_book(book, ch)
+    a._ensure_current()
+    a.unfile_records(["/draft.txt"])
+    a.anchor(signer="cust", committed_at="td")
+    mine.anchor(signer="cust", committed_at="te")
+    assert "/draft.txt" not in _on_chain(s, book, ch)
+
+
+@pytest.mark.parametrize("home", ["one of two files", "the hosted secret", "the hosted secret refuses"])
+def test_a_key_missing_from_one_saved_home_is_saved_there_before_the_folder_is_emptied(tmp_path, monkeypatch, home):
+    s = _stack(tmp_path)
+    ch, book, new, _new_ch = _died_at(s, monkeypatch, "unfile")
+    root, saved = s.mnembook.channel_custodian_metadata(ch), []
+    if home == "one of two files":
+        ring = type(s.keyring).load(s.keyring_paths[0])
+        second = str(tmp_path / "second-keyring.json")
+        ring.save(second)
+        s.keyring_paths = (*s.keyring_paths, second)
+        ring._keys.pop(new)
+        ring.save(s.keyring_paths[0])
+        _share(s, book, ch, "t1")
+        assert all(new in type(s.keyring).load(p).book_uuids() for p in s.keyring_paths)
+        return
+
+    def saver(uuid):
+        if "refuses" in home:
+            raise OSError("no access")
+        saved.append(uuid)
+    s.keyring_saver = saver
+    if "refuses" in home:
+        with pytest.raises(PromotionDiverged, match="could not be saved"):
+            _share(s, book, ch, "t1")
+        _untouched(s, book, ch, root)
+    else:
+        _share(s, book, ch, "t1")
+        assert saved == [new]
 
 
 def test_a_request_uuid_reused_for_a_different_folder_is_refused_not_adopted(tmp_path):

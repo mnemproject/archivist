@@ -6,7 +6,7 @@ custodian approved it in the console; this tool files the records at their keyed
 
 WHAT IS TRUSTED, AND WHERE IT COMES FROM:
 - the request is RE-READ live from the request book (`read_live_leaf`), and must still say exactly what the
-  custodian approved (target and params equal the approved copy): a leaf rewritten after the click is refused;
+  custodian approved (`governance.ASK_FIELDS`, checked there): a leaf rewritten after the click is refused;
 - the requester's principal book is resolved FROM THE CHAIN (`PrincipalChannelOf` → the channel's book), never
   from the request, so a requester cannot point the custodian at a book of their choosing;
 - the bundle must hash to the approved `bundle_sha256` and hold exactly the approved paths, each record being
@@ -69,9 +69,6 @@ def file_shelf_records(ctx: Any, *, request: dict, request_book: str, request_ch
     now = committed_at or _now_iso()
     params = dict(live.get("params") or {})
     requester = live.get("requester")
-    if params != dict(request.get("params") or {}) or live.get("target") != request.get("target"):
-        return routed("the request in the book no longer says what was approved — nothing was written; approve "
-                      "it again if it is still wanted", uuid=uuid)
     try:
         sf.validate_params(params, live.get("target"))
     except ValueError as exc:

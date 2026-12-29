@@ -455,7 +455,11 @@ def _link_domain_tool(ctx: Any, **params: Any) -> dict:
 # owner could file the estate's zone root as belonging to somebody who never asked for it, and the record —
 # which the occupancy gate reads for every later write on that apex — would be immutable and honest-looking.
 BIND_APEX_TOOL_PARAMS = frozenset({"apex", "resource_id", "project", "service", "ae_env",
-                                   "dep_dir", "dispatch_path"})
+                                   "dep_dir", "dispatch_path", "record_existing", "also_hosts"})
+
+# What only the WRITING arm reads. Refused beside `record_existing` rather than ignored: a caller who passes a
+# dispatch file believes it will be deployed.
+_BIND_APEX_WRITE_ONLY_PARAMS = frozenset({"ae_env", "dep_dir", "dispatch_path"})
 
 
 def bind_apex(*, inventory: Any, dns: Any, runner: Any, sv: Any, apex: str, resource_id: str,
@@ -487,6 +491,27 @@ def bind_apex(*, inventory: Any, dns: Any, runner: Any, sv: Any, apex: str, reso
     return {"tool": "bind_apex", **out}
 
 
+def record_apex_binding(*, inventory: Any, runner: Any, resolve: Any, apex: str, resource_id: str,
+                        project: str, owner: str, service: Optional[str] = None, also_hosts: Any = (),
+                        signer: Any = None, committed_at: Optional[str] = None) -> dict:
+    """`bind_apex`'s record-only arm: file the record of an apex that is already live. Every gate is
+    `physical.apex_binding.record_apex_binding`'s; what is added is the freshened book, for `bind_apex`'s
+    reason."""
+    from physical.apex_binding import record_apex_binding as _record  # noqa: PLC0415 — live-only, kept lazy
+
+    out = _record(inventory=_current(inventory), apex=apex, resource_id=resource_id, project=project,
+                  runner=runner, resolve=resolve, service=service, also_hosts=also_hosts, owner=owner,
+                  signer=signer, committed_at=committed_at or _now_iso())
+    return {"tool": "bind_apex", **out}
+
+
+def live_public_dns() -> Any:
+    """The public-DNS read seam `(rtype, host) -> [data]`. No credential, and no way to write."""
+    from physical.apex_binding import public_dns_resolver  # noqa: PLC0415 — live-only, kept lazy
+
+    return public_dns_resolver()
+
+
 @tool("bind_apex")
 def _bind_apex_tool(ctx: Any, **params: Any) -> dict:
     """Dispatch adapter: `dispatch("bind_apex", ctx, body)` routes here — the act that replaces the four
@@ -513,7 +538,12 @@ def _bind_apex_tool(ctx: Any, **params: Any) -> dict:
     `dispatch.yaml` anywhere, its two live rules exist only inside App Engine, and this tool refused the
     exact bind it was built for. Without it the rule set is derived from the platform
     (`physical.apex_binding.resolve_dispatch_source`) and the merged result is written to a scratch file to
-    be deployed from."""
+    be deployed from.
+
+    **`record_existing=True` RECORDS AN APEX THAT IS ALREADY LIVE and changes nothing else** — `link_domain`'s
+    parameter, for the name `link_domain` refuses. The Cloudflare and Site Verification factories are then not
+    even built, so it works on a hand whose token covers another zone. `also_hosts` (`["www.<apex>"]`) records
+    the custodian's own hosts on the same service in the same act."""
     import os  # noqa: PLC0415 — only this arm builds file seams
     import tempfile  # noqa: PLC0415 — same
 
@@ -524,6 +554,27 @@ def _bind_apex_tool(ctx: Any, **params: Any) -> dict:
                          f"(allowed: {sorted(BIND_APEX_TOOL_PARAMS)})")
     if not params.get("apex"):
         raise ValueError("bind_apex needs `apex` — the zone root to bring online")
+
+    # A REAL BOOLEAN, never a truthy one: this flag decides whether live DNS is rewritten, and "false" and 0
+    # must not be left to Python to interpret on either side of that.
+    record_existing = params.get("record_existing", False)
+    if not isinstance(record_existing, bool):
+        raise ValueError(f"bind_apex `record_existing` must be true or false, not {record_existing!r}")
+    if record_existing:
+        stray = sorted(k for k in _BIND_APEX_WRITE_ONLY_PARAMS if params.get(k) is not None)
+        if stray:
+            raise ValueError(f"bind_apex with `record_existing` writes only the record, so it does not take "
+                             f"{stray}")
+        inventory = live_inventory(_audit_cfg(ctx), ctx)
+        return record_apex_binding(inventory=inventory, runner=live_text_runner(),
+                                   resolve=live_public_dns(), apex=params["apex"],
+                                   resource_id=params.get("resource_id"), project=params.get("project"),
+                                   service=params.get("service"), also_hosts=params.get("also_hosts") or (),
+                                   owner=_actor(getattr(ctx, "signer", None)),
+                                   signer=getattr(ctx, "signer", None))
+    if params.get("also_hosts"):
+        raise ValueError("bind_apex takes `also_hosts` only with `record_existing`: bringing a host online is "
+                         "`expose_service`")
 
     service = (params.get("service") or "").strip() or None
     dep_dir = params.get("dep_dir")

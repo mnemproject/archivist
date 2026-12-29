@@ -15,14 +15,20 @@ key. The flow:
    cookie. A session ends on sign-out, when the console restarts, after 12 hours idle, or 24 hours after
    it began.
 
+A LOCAL session (the one-time link of `arann ui`, locallink.py) uses the same cookie and the same limits, but it has no
+address: `who()` answers None for it, so every act that asks who is signed in refuses it. Only `local()` says it is
+there, and only an act marked `local_ok` asks. One browser can hold both: signing in with a wallet keeps the local half,
+and opening a link keeps the wallet half, from the time the older of the two began.
+
 The verifier imports `substrateinterface` lazily: arann's venv has it, the physical venv does not. Without
 it, `substrate_verifier()` returns None and sign-in says so; every read page still works.
 """
 from __future__ import annotations
 
+import hmac
 import secrets
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable, Optional, Protocol
 
@@ -84,9 +90,13 @@ class Challenge:
 
 @dataclass
 class Session:
-    address: str
+    address: Optional[str]       # None: a local session only
     started: float
     seen: float
+    local: bool = False
+    # the cookie also reaches every other server on 127.0.0.1 (cookies ignore the port). This value does not: the page
+    # keeps it in its own storage, which is per port, and Confirm asks for both
+    page_key: str = field(default_factory=lambda: secrets.token_urlsafe(32))
 
 
 def _iso(ts: float) -> str:
@@ -125,7 +135,8 @@ class SignIn:
             self._challenges[nonce] = Challenge(address, message, now + CHALLENGE_TTL)
         return nonce, message
 
-    def verify(self, nonce: str, address: str, signature: str, allowed: set[str]) -> str:
+    def verify(self, nonce: str, address: str, signature: str, allowed: set[str],
+               old: Optional[str] = None) -> str:
         """A session token, or SignInError. The nonce is spent first, whatever happens next."""
         with self._lock:
             ch = self._challenges.pop(nonce, None)
@@ -139,13 +150,26 @@ class SignIn:
             raise SignInError("that address is not one of this machine's identities")
         if not self.verifier or not self.verifier(address, ch.message, signature):
             raise SignInError("the signature does not match the address")
+        return self._open(address, False, old)
+
+    def open_local(self, old: Optional[str] = None) -> str:
+        """A session for a one-time link the caller has just consumed."""
+        return self._open(None, True, old)
+
+    def _open(self, address: Optional[str], local: bool, old: Optional[str]) -> str:
         now = self.clock()
         token = secrets.token_urlsafe(32)
         with self._lock:
             self._expire(now)
+            prev, started = self._sessions.pop(old or "", None), now
+            if prev is not None:
+                if local and prev.address:
+                    address, started = prev.address, prev.started
+                elif not local and prev.local:
+                    local, started = True, prev.started
             while len(self._sessions) >= MAX_SESSIONS:   # drop the oldest; nobody is locked out by a pile-up
                 del self._sessions[min(self._sessions, key=lambda k: self._sessions[k].seen)]
-            self._sessions[token] = Session(address, now, now)
+            self._sessions[token] = Session(address, started, now, local)
         return token
 
     def _expire(self, now: float) -> None:
@@ -154,7 +178,26 @@ class SignIn:
 
     def who(self, token: Optional[str], *, touch: bool = True) -> Optional[str]:
         """The signed-in address for this token (touching its idle clock unless `touch` is False); None when
-        there is no live one."""
+        there is no live one, or when it is a local session."""
+        s = self._live(token, touch)
+        return s.address if s else None
+
+    def local(self, token: Optional[str], *, touch: bool = True) -> bool:
+        """Is this a session a one-time link opened? It says nothing about who holds a key."""
+        s = self._live(token, touch)
+        return bool(s and s.local)
+
+    def page_key(self, token: Optional[str]) -> Optional[str]:
+        """What the page that just signed in keeps for itself."""
+        s = self._live(token, False)
+        return s.page_key if s else None
+
+    def holds(self, token: Optional[str], key: str) -> bool:
+        """Does this request come from the page the session was opened in, not only with its cookie?"""
+        s = self._live(token, False)
+        return s is not None and hmac.compare_digest(s.page_key.encode(), (key or "").encode())
+
+    def _live(self, token: Optional[str], touch: bool) -> Optional[Session]:
         if not token:
             return None
         now = self.clock()
@@ -165,7 +208,7 @@ class SignIn:
                 return None
             if touch:
                 s.seen = now
-            return s.address
+            return s
 
     def sign_out(self, token: Optional[str]) -> None:
         if token:

@@ -86,6 +86,12 @@ def custodian_recovery_public(m: Manifest) -> str:
     from substrateinterface import Keypair
 
     from content.escrow import recovery_public_from_seed, seed_of
+    rec = founding_record(m.data)
+    if rec.get("authority", "split") != "split":        # its key is never read here; founding recorded the public half
+        public = str(rec.get("custodian_pq_public") or "")
+        if len(public) != 64:
+            raise LaunchError("the founding record does not hold the custodian's recovery public key")
+        return public
     kp = Keypair.create_from_mnemonic(custodian_mnemonic(m), ss58_format=42)
     if kp.ss58_address != founding_record(m.data).get("custodian_addr"):
         raise LaunchError("the stored custodian seat is not this archive's custodian")
@@ -192,6 +198,9 @@ def founding_record(data: Path) -> dict:
 def custodian_mnemonic(m: Manifest) -> str:
     from content import operator_vault as ov
     rec = founding_record(m.data)
+    if rec.get("authority", "split") != "split":       # every service here that gets the key gets it here
+        raise LaunchError("this archive's custodian key is also its chain's sudo, so no service on this machine is "
+                          "given it: its processor and console run on Google Cloud")
     ident, root = rec.get("vault_identity"), rec.get("operator_vault")
     if not ident or not root:
         raise LaunchError("the founding record names no vault seat; run: arann begin <dep> --existing")
@@ -279,6 +288,9 @@ def prepared(m: Manifest, svc: Service, base_env: Mapping[str, str]) -> tuple[li
         raise LaunchError(f"{svc.name} is paused ({why}); it starts again when the pause is lifted")
     from .controller import service_env
     env = {k: resolve(m, v) for k, v in service_env(m, svc, base_env).items()}
+    token = Path(env.get("MNEM_SESSION_TOKEN_FILE") or "/")
+    if token.parent == m.data / "secrets" and not token.exists():
+        _make_key_file(token)            # a console installed before it had one; whichever service starts first makes it
     ours = builds_here(m, svc)
     if ours:
         # what build it runs (auto-update S2): `exec_service` writes this file just before exec(); the service's

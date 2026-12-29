@@ -60,6 +60,10 @@ Sudo decommission "family-archive"                        [2/6]
 ```
 
 ## The gate — every custodian has reported decommissioned
+**A one-key cloud archive has no sudo books** (`founding.json` says `"authority": "single"`): its one custodian is its
+sudo. There is no custodian report to wait for, so gate on that custodian's own two books being archived and verified, and
+on `arann backup <dep> now` holding the keys, before anything stops.
+
 Read **sudo's OWN request book** (ch2): every custodian (= the actant set of that book) must have filed a
 `decommissioned` report at `status=done`. If any is missing, **STOP** — that custodian still has live infra;
 run `mnem-custodian-decommission` for it (or wait for its report). Freeze new-custodian whitelisting during a

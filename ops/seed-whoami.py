@@ -65,12 +65,11 @@ def request_book_for(stack, signer, operator, request_book=None, request_channel
     the custodian's shared book from the registrations. The inventory must be the ch1 the chain's pointer names. A given
     pair that is not their own book REFUSES, and so do a list of own books that cannot be read and a successor of somebody
     who had one: each would send them to the shared one."""
-    from physical.request_books import own_request_books
+    from physical.request_books import own_request_books, request_book_before
     try:
         own = next((b for b in own_request_books(stack, stack.inventory.channel_id, signer.ss58_address)
                     if b["operator_address"] == operator), None)
-        before = next((s["operator_address"] for s in stack.inventory.list_operator_seats(subtree="rotated")
-                       if s.get("rotated_to") == operator and s.get("request_book")), None)
+        before = request_book_before(stack.inventory.list_operator_seats(subtree="rotated"), operator)
     except Exception as e:  # noqa: BLE001 — unread is never "they have none"
         raise SystemExit(f"cannot tell whether {operator} has their own request book ({e}) — run check_request_books, "
                          "then re-run") from None
@@ -83,7 +82,7 @@ def request_book_for(stack, signer, operator, request_book=None, request_channel
         return pair
     if before:
         raise SystemExit(f"{operator} took over from {before}, who had their own request book, and has none yet. That one is "
-                         "never passed on, and the shared book would show their asks to others: make them a new one first")
+                         "never passed on, and the shared book would show their asks to others: make them a new one first (the toolbox's give_request_book)")
     derived = given or _find_request_book(stack)
     if derived is None:
         raise SystemExit("could not derive the request book from the book registrations (no row whose "
@@ -121,6 +120,33 @@ def whoami_deployment_name(cfg: dict, override: "str | None" = None, env=None) -
                      "not the archive's name, and is never used for it.")
 
 
+def _still_asks_in(book, enc_public_hex, pair) -> "tuple[str, int] | None":
+    """The request book their whoami on file names, when that is not `pair` (their own, on record) and they hold no key for
+    `pair`: a run of give_request_book stopped before its key reached them. Their room files nothing while the whoami names
+    a book it has no key for, so a re-projection leaves them where they ask now, and that tool finishes it."""
+    from content.keygrants import KEYRING_FOLDER, merge_grants, select_grants_paths
+    from content.whoami import WHOAMI_PATH
+    if not book.has_path(WHOAMI_PATH):
+        return None
+    try:
+        paths = [p for p, _k in book.walk() if p.startswith(f"/{KEYRING_FOLDER}/") and p.endswith(".yobj")]
+        grants = merge_grants([json.loads(book.read_public(p)) for p in select_grants_paths(paths, pair[0])], pair[0])
+    except Exception:  # noqa: BLE001 — unread is never "they hold it"; the operator can write there, so it stops nothing
+        grants = None
+    if bytes.fromhex(enc_public_hex).hex() in (grants or {}).get("grants", {}):
+        return None
+    try:
+        try:
+            leaf = book.read_record(WHOAMI_PATH)
+        except Exception:  # noqa: BLE001 — one filed in the clear by an old path
+            leaf = json.loads(book.read_public(WHOAMI_PATH))
+        now = (leaf["custodian"]["request_book"], int(leaf["custodian"]["request_channel"]))
+    except Exception as e:  # noqa: BLE001
+        raise SystemExit(f"the operator holds no key yet for their own request book {pair[0]}, and which one their whoami "
+                         f"names now could not be read ({type(e).__name__}) — their whoami was not filed") from None
+    return None if now == pair else now
+
+
 def project_whoami(stack, signer, operator, *, index_url=None, request_book=None, request_channel=None,
                    deployment_name=None, seated_at=None) -> dict:
     """Project one operator's whoami from live sources — PURE resolution, no writes. Returns
@@ -156,7 +182,7 @@ def project_whoami(stack, signer, operator, *, index_url=None, request_book=None
     if not root:
         raise SystemExit(f"the operator's principal book (channel {pc}) has no anchored root yet — "
                          f"file + anchor their principal first")
-    book.load(root)
+    book.base_on_anchored()             # filed from here, it never undoes what another writer lands in the meantime
     principal = _find_principal(book, their_key)
     if principal is None:
         raise SystemExit(f"no principal yObj found in the operator's book {pb_uuid} (channel {pc}) — "
@@ -174,6 +200,10 @@ def project_whoami(stack, signer, operator, *, index_url=None, request_book=None
     cust_principal_book = book_uuid(stack.mnembook.genesis_hash(), cust_pc)
 
     req_book, req_chan = request_book_for(stack, signer, operator, request_book, request_channel)
+    from physical.request_books import own_request_books
+    if None in (request_book, request_channel) and any(
+            b["operator_address"] == operator for b in own_request_books(stack, stack.inventory.channel_id, signer.ss58_address)):
+        req_book, req_chan = _still_asks_in(book, enc_public_hex, (req_book, req_chan)) or (req_book, req_chan)
 
     cfg = stack.inventory.read_deployment_config()
     if not cfg:
@@ -239,10 +269,16 @@ def file_whoami(stack, signer, whoami, book, key, *, public: bool = False) -> "t
     address/enc_key/endpoints/projects. The operator reads it with their OWN book key (delivered on join in
     Packet 2), and the custodian re-projects it as an actant holding `key`. `book` is a `content.Databook`
     opened with the operator's book key, so `public=False` seals to it. Returns `(kuri, new_root)`."""
+    from content.databook import ChangedOnBothSides
     from content.whoami import WHOAMI_PATH, WHOAMI_YTYPE
 
-    kuri, _ = book.file_record(whoami, WHOAMI_PATH, signer=signer, ytype=WHOAMI_YTYPE, public=public)
-    book.anchor(signer=signer, committed_at=_now())
+    try:
+        kuri, _ = book.file_record(whoami, WHOAMI_PATH, signer=signer, ytype=WHOAMI_YTYPE, public=public)
+        book.anchor(signer=signer, committed_at=_now())
+    except ChangedOnBothSides:
+        operator = whoami.get("operator_address")
+        raise SystemExit(f"another writer changed the whoami of {operator} at the same moment, and theirs was kept. File it "
+                         f"again: ops/seed-whoami.py --operator {operator}") from None
     new_root = stack.mnembook.channel_custodian_metadata(whoami["principal_book"]["channel"])
     return kuri, new_root
 

@@ -469,6 +469,8 @@ class MetariumFake:
                          "historical_custodian_metadata": [
                              {"custodian_metadata": to} for (_f, to, _c, _s) in self.cas_history.get(params[0], [])]})
         if storage == "ChannelsPerListenerMap":                 # reverse index behind is_listener(cid, addr)
+            if params[0] is None:                              # as substrate-interface does when it encodes the key
+                raise TypeError("'NoneType' object is not subscriptable")
             return _Val([cid for cid, ls in self.listeners.items() if params[0] in ls])
         if storage == "ChannelCustodianMetadataCommitThreads":
             return _Val({"latest_commit_kuri": self.latest_commit.get(params[0]),

@@ -55,6 +55,14 @@ APIS = ("compute.googleapis.com", "iap.googleapis.com", "storage.googleapis.com"
         "firestore.googleapis.com", "appengine.googleapis.com", "run.googleapis.com",
         "secretmanager.googleapis.com", "cloudbuild.googleapis.com", "artifactregistry.googleapis.com",
         "iam.googleapis.com", "iamcredentials.googleapis.com")
+#: the queue a one-key archive's index works through when its access watcher reports, and the plan item that makes it
+INDEX_QUEUE, INDEX_QUEUE_ITEM = "index-projection", "index-queue"
+#: the plan item that lets the index hand out upload links, and the role it takes. A link does what the index's own account
+#: may do, so with read alone every push and request was refused by the bucket (403, found live 2026-12-28). Not
+#: objectCreator: that one refuses the same file sent twice, which is how an upload that was cut off is finished. Not
+#: objectAdmin: nothing here changes who may read a file
+INDEX_STORES_ITEM, INDEX_STORES_ROLE = "index-stores", "roles/storage.objectUser"
+TASKS_API = "cloudtasks.googleapis.com"
 #: env names that mean a service holds the keyring or the words, whatever the value looks like
 LOCAL_ONLY_ENV = re.compile(r"KEYRING|MNEMONIC|SEED|PHRASE")
 #: Google's published range for IAP TCP forwarding: the node takes SSH and RPC from it alone
@@ -66,9 +74,12 @@ IAP_RANGE = "35.235.240.0/20"
 PRICES_AS_OF = "2026-12, asia-southeast1 list prices"
 HOURS = 730
 PRICE = {
-    "e2-standard-2/h": 0.0826, "e2-standard-4/h": 0.1652, "e2-medium/h": 0.0413,
+    "e2-standard-2/h": 0.0826, "e2-standard-4/h": 0.1652, "e2-standard-8/h": 0.3304, "e2-medium/h": 0.0413,
     "pd-balanced/GB": 0.11, "gcs-standard/GB": 0.020, "secret-version": 0.06,
+    "external-ip/h": 0.005, "snapshot/GB": 0.065,
 }
+SNAPSHOT_GB = 10                          # a young chain's disk, with 14 days of changes
+PRICED_REGION = "asia-southeast1"
 
 _PROJECT = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
 _REGION = re.compile(r"^[a-z]+-[a-z]+[0-9]{1,2}$")
@@ -150,12 +161,24 @@ class Item:
     stdin_from: Optional[str] = None          # what is piped in (a NAME only, never a value), e.g. a secret
     waits_on: Optional[str] = None            # a later PR that supplies what this item still lacks
     note: str = ""
+    once_usd: Optional[float] = 0.0           # paid once, at most this (a temporary VM); None: it has a price, not known
+    once_about: bool = False                  # the prices are another region's: "about", never "at most"
+
+    @property
+    def price(self) -> str:
+        if self.once_usd is None:
+            return "price not known, once"
+        if self.once_usd:
+            return f"{'about' if self.once_about else 'at most'} ${self.once_usd:,.2f}, once"
+        return f"about ${self.monthly_usd:,.2f} a month" if self.monthly_usd else "no standing cost"
 
     def as_dict(self) -> dict:
         return {"id": self.id, "title": self.title, "argvs": [list(a) for a in self.argvs],
                 "creates": self.creates, "monthly_usd": round(self.monthly_usd, 2), "reversible": self.reversible,
                 "after": list(self.after), "stdin_from": self.stdin_from, "waits_on": self.waits_on,
-                "note": self.note}
+                "note": self.note, **({} if self.once_usd == 0 else
+                                      {"once_usd": None if self.once_usd is None else round(self.once_usd, 2)}),
+                **({"once_about": True} if self.once_about else {})}
 
 
 @dataclass
@@ -169,10 +192,28 @@ class GcpPlan:
     #: set only by `render_node` (hybrid H3): {"number": N, "role": "validator"|"node"}; a plan for ONE more
     #: node of a chain that keeps running here, never a placement of the chain
     node: Optional[dict] = None
+    #: set only by `gcptenant.render_services` ("services"): what comes after founding, never a placement of parts
+    part: Optional[str] = None
+    #: set only by `checklist.row_plan`: the items of ONE row of the checklist. Run by itself it places nothing;
+    #: the placement is recorded once every row of the base plan is done (`checklistrun`)
+    row: Optional[str] = None
+    #: set only by `nodebuild.plan`: {"id", "kind"}; a plan that builds files on a temporary VM and places nothing
+    build: Optional[dict] = None
 
     @property
     def monthly_usd(self) -> float:
         return round(sum(i.monthly_usd for i in self.items), 2)
+
+    @property
+    def once(self) -> str:
+        """What the plan costs once, as a phrase to follow the monthly figure; "" for a plan with no such item."""
+        items = [i for i in self.items if i.once_usd != 0]
+        if not items:
+            return ""
+        if any(i.once_usd is None for i in items):
+            return ", and a one-time price that is not known"
+        return (f", and {'about' if any(i.once_about for i in items) else 'at most'} "
+                f"${sum(i.once_usd for i in items):,.2f} once")
 
     @property
     def ready(self) -> bool:
@@ -193,20 +234,23 @@ class GcpPlan:
             out.append(f"  stays here: {name} ({why})")
         out += ["", f"Items ({len(self.items)}), in order. Nothing has run; `arann apply` runs them on your yes:"]
         for n, it in enumerate(self.items, 1):
-            cost = f"~${it.monthly_usd:,.2f}/month" if it.monthly_usd else "no standing cost"
+            cost = f"~${it.monthly_usd:,.2f}/month" if it.monthly_usd else it.price
             flags = ("" if it.reversible else "  CANNOT BE UNDONE") + (f"  waits on {it.waits_on}" if it.waits_on else "")
             out.append(f"  {n:>2}. {it.title}  [{cost}]{flags}")
             for a in it.argvs:
                 if a[:2] == ("arann", "verify-version"):
                     out.append(f"        (arann checks that version {a[3]} of {a[2]} answers {a[4]} on its own URL; "
                                f"only then does it get traffic)")
+                elif a[:2] == ("arann", "build-wait"):
+                    out.append("        (arann waits for the VM, checks every file it made against its sha256, "
+                               "and deletes the VM)")
                 else:
                     out.append("        $ " + " ".join(_q(x) for x in a))
             if it.stdin_from:
                 out.append(f"          (stdin: {it.stdin_from}; never on the command line)")
             if it.note:
                 out.append(f"          {it.note}")
-        out += ["", f"Estimated: ~${self.monthly_usd:,.2f} a month ({PRICES_AS_OF}; estimates, the billing "
+        out += ["", f"Estimated: ~${self.monthly_usd:,.2f} a month{self.once} ({PRICES_AS_OF}; estimates, the billing "
                     f"console is the truth)."]
         out += [f"Note: {n}" for n in self.notes]
         return "\n".join(out)
@@ -287,6 +331,39 @@ def names(dep: str, s: GcpSettings, node: int = 1) -> dict:
             "capability": f"arann-{dep}-capability-key", "keystore": f"arann-{dep}-node-{node}-keystore",
             "repo": "arann", "sa": sa, "labels": f"arann-deployment={dep},arann-managed=true",
             "network": f"arann-{dep}", "subnet": f"arann-{dep}-{s.region}"}
+
+
+#: the one permission that lets the chain node save its history for a copy on a disk (`chainexport`). An item of its own:
+#: an archive installed before it gets only this, by one more apply
+EXPORTS_ITEM = "node-exports"
+
+
+def node_exports_only(artifacts: str) -> str:
+    """Where the node may add files. The doctor holds the live grant to exactly this."""
+    return f'resource.name.startsWith("projects/_/buckets/{artifacts}/objects/blocks/ranges/")'
+
+
+#: daily copies of the chain disk, as a hosted tenant has. An item of its own: an archive installed before gets it by one more apply
+SNAPSHOTS_ITEM = "node-snapshots"
+SNAPSHOT_DAYS = 14
+
+
+def snapshot_policy(dep: str) -> str:
+    return f"arann-{dep}-chain-daily"
+
+
+def _snapshots_item(dep: str, s: GcpSettings, n: dict) -> Item:
+    P = ("--project", s.project)
+    policy = snapshot_policy(dep)
+    return Item(SNAPSHOTS_ITEM, f"a copy of the chain disk every day, kept {SNAPSHOT_DAYS} days",
+                (("gcloud", "compute", "resource-policies", "create", "snapshot-schedule", policy, "--region", s.region,
+                  "--daily-schedule", "--start-time", "18:00", "--max-retention-days", str(SNAPSHOT_DAYS),
+                  "--on-source-disk-delete", "keep-auto-snapshots", "--snapshot-labels", n["labels"], *P),
+                 ("gcloud", "compute", "disks", "add-resource-policies", n["chain_disk"], "--zone", s.node_zone,
+                  "--resource-policies", policy, *P)),
+                creates=f"snapshot schedule {policy}", monthly_usd=PRICE["snapshot/GB"] * SNAPSHOT_GB, after=("node",),
+                note="if the chain's disk is lost, your archive goes back to the day before and not to your last copy on a drive. "
+                     f"Only what changed is stored; the price is for about {SNAPSHOT_GB} GB")
 
 
 def _keystore_item(s: GcpSettings, n: dict) -> Item:
@@ -435,7 +512,7 @@ def render(m: Manifest, settings: GcpSettings, *, all_to_gcp: bool) -> GcpPlan:
              (("gcloud", "projects", "remove-iam-policy-binding", s.project, "--member",
                "serviceAccount:<project-number>-compute@developer.gserviceaccount.com", "--role", "roles/editor",
                "--condition", "None"),),
-             creates="no default compute account with Editor", after=("apis",),
+             creates="nothing: it takes a broad permission away from an account Google makes by itself", after=("apis",),
              note="turning Compute on makes Google give its default account Editor. Nothing here runs as it, "
                   "and `arann doctor --target gcp` fails until the grant is gone. <project-number> is filled in "
                   "when it runs; a grant that is already gone counts as done"))
@@ -449,7 +526,8 @@ def render(m: Manifest, settings: GcpSettings, *, all_to_gcp: bool) -> GcpPlan:
     if "object-store" in to_gcp:
         bucket = f"gs://{n['content']}"
         grants = [("gcloud", "storage", "buckets", "add-iam-policy-binding", bucket,
-                   "--member", f"serviceAccount:{n['sa'](sa_of[c])}", "--role", "roles/storage.objectViewer", *P)
+                   "--member", f"serviceAccount:{n['sa'](sa_of[c])}", "--role", "roles/storage.objectViewer",
+                   "--condition", "None", *P)                     # said: the intake's later grant here has a condition
                   for c in ("index", "media") if c in to_gcp]
         add(Item("bucket", "the content bucket: private, uniform access, public access prevented",
                  (("gcloud", "storage", "buckets", "create", bucket, "--location", s.region,
@@ -459,14 +537,21 @@ def render(m: Manifest, settings: GcpSettings, *, all_to_gcp: bool) -> GcpPlan:
                   *grants),
                  creates=bucket, monthly_usd=0.0, after=tuple(f"sa-{p}" for p in sa_parts),
                  note=f"storage is ~${PRICE['gcs-standard/GB']:.3f} per GB a month; read-only grants, on this "
-                      f"bucket only. Writes come from your own machine, signed by you."))
+                      f"bucket only. What may write here is granted by the items that need it."))
         if "index" in to_gcp:
             add(Item("index-signer", "let the index sign download links as itself, and nothing else",
                      (("gcloud", "iam", "service-accounts", "add-iam-policy-binding", n["sa"]("index"),
                        "--member", f"serviceAccount:{n['sa']('index')}",
                        "--role", "roles/iam.serviceAccountTokenCreator", *P),),
-                     creates="a grant on the index's own account (signBlob for V4 signed URLs)",
+                     creates="permission for the index to sign download links as itself",
                      after=("sa-index",)))
+            add(Item(INDEX_STORES_ITEM, "let the index hand out upload links, so that people can add files",
+                     (("gcloud", "storage", "buckets", "add-iam-policy-binding", bucket, "--member",
+                       f"serviceAccount:{n['sa']('index')}", "--role", INDEX_STORES_ROLE, "--condition", "None", *P),),
+                     creates="permission for the index to store files in this bucket", after=("bucket", "sa-index"),
+                     note="on this bucket only. The index gives an upload link only to someone your chain lets write in that "
+                          "book, for one encrypted file at a time. The index's account itself could also replace or delete files here, "
+                          "and cannot change who may read them"))
 
     if "datastore" in to_gcp:
         users = [c for c in ("index",) if c in to_gcp]
@@ -508,7 +593,10 @@ def render(m: Manifest, settings: GcpSettings, *, all_to_gcp: bool) -> GcpPlan:
                    "--uniform-bucket-level-access", "--public-access-prevention", *P),
                   ("gcloud", "storage", "buckets", "update", art, "--update-labels", n["labels"], *P),
                   ("gcloud", "storage", "buckets", "add-iam-policy-binding", art,
-                   "--member", f"serviceAccount:{n['sa']('node')}", "--role", "roles/storage.objectViewer", *P),
+                   "--member", f"serviceAccount:{n['sa']('node')}", "--role", "roles/storage.objectViewer",
+                   # said, since a build VM's grants on this bucket (nodebuild) have conditions: gcloud then refuses a
+                   # grant that does not say it has none
+                   "--condition", "None", *P),
                   ("gcloud", "storage", "cp", nb.url if nb else "<a linux-x86_64 metarium-node>",
                    f"{art}/metarium-node", *P),
                   ("gcloud", "storage", "cp", str(m.data / "chain" / "spec.raw.json"),
@@ -517,8 +605,14 @@ def render(m: Manifest, settings: GcpSettings, *, all_to_gcp: bool) -> GcpPlan:
                  waits_on=None if nb else "a node binary",
                  note=(f"the node is told sha256 {nb.sha256} and refuses any other binary" if nb else
                        "this machine's node binary is not a Linux one: give a linux-x86_64 build with "
-                       "--node-binary gs://…#<sha256> (spec.gcp.node.binary), until plan step M1 publishes "
-                       "one") + "; the chainspec is copied VERBATIM, so the genesis stays the same"))
+                       "--node-binary gs://…#<sha256> (spec.gcp.node.binary), or make the chain from one "
+                       "built in this project (arann chain build)") + "; the chainspec is copied VERBATIM, so the genesis stays the same"))
+        add(Item(EXPORTS_ITEM, "let the chain node save its history, for copies on your own disks",
+                 (("gcloud", "storage", "buckets", "add-iam-policy-binding", art,
+                   "--member", f"serviceAccount:{n['sa']('node')}", "--role", "roles/storage.objectCreator",
+                   "--condition", f"^;^expression={node_exports_only(n['artifacts'])};title=chain-history-only", *P),),
+                 creates="permission for the node to add files under blocks/ranges/ in that bucket", after=("artifacts",),
+                 note="it can add only, under that one name: never replace or delete a file, nor touch its own program"))
         add(_keystore_item(s, n))
         add(Item("network", "a network of the deployment's own, with no route in from the internet",
                  (("gcloud", "compute", "networks", "create", n["network"], "--subnet-mode", "custom", *P),
@@ -537,6 +631,7 @@ def render(m: Manifest, settings: GcpSettings, *, all_to_gcp: bool) -> GcpPlan:
                  note="no port is open to the internet: RPC and p2p are reached through `gcloud compute "
                       "start-iap-tunnel`"))
         add(_node_item(dep, s, n))
+        add(_snapshots_item(dep, s, n))
     if "index" in to_gcp:
         add(Item("appengine", "the App Engine application (holds the index)",
                  (tuple(gcloud_app_create_argv(region=_ae_region(s.region), project=s.project)),),
@@ -546,7 +641,7 @@ def render(m: Manifest, settings: GcpSettings, *, all_to_gcp: bool) -> GcpPlan:
                  (("gcloud", "projects", "remove-iam-policy-binding", s.project, "--member",
                    f"serviceAccount:{s.project}@appspot.gserviceaccount.com", "--role", "roles/editor",
                    "--condition", "None"),),
-                 creates="no App Engine default account with Editor", after=("appengine",),
+                 creates="nothing: it takes a broad permission away from an account App Engine makes by itself", after=("appengine",),
                  note="creating the App Engine app gives its default account Editor; no service runs as it, but "
                       "App Engine's BUILD does (next item)"))
         # Found on a live apply: App Engine builds every deploy with Cloud Build AS its default account. Without Editor
@@ -578,12 +673,26 @@ def render(m: Manifest, settings: GcpSettings, *, all_to_gcp: bool) -> GcpPlan:
                  creates="App Engine service default", after=("appengine", "appengine-build", "sa-index"),
                  note="assembled on this machine (arann/gcpbuild.py); runs as arann-index; scales to zero. "
                       "Deployed unpromoted, checked on its own URL, then given the traffic"))
+        from .found import one_key
+        queue = one_key(m.data)                  # only its watcher runs in the cloud and reports to the index
+        if queue:
+            at = ("--location", s.region, *P)
+            add(Item(INDEX_QUEUE_ITEM, "the index's work queue: what changed on the chain waits here until the index has read it",
+                     (("gcloud", "services", "enable", TASKS_API, *P),
+                      ("gcloud", "tasks", "queues", "create", INDEX_QUEUE, *at),
+                      ("gcloud", "tasks", "queues", "add-iam-policy-binding", INDEX_QUEUE, *at, "--member",
+                       f"serviceAccount:{n['sa']('index')}", "--role", "roles/cloudtasks.enqueuer")),
+                     creates=f"queue {INDEX_QUEUE}", after=("appengine", "sa-index"),
+                     note="the index may add work to this one queue and to no other. The first million operations a month are "
+                          "free"))
         add(Item("index", "the index on App Engine standard, service `index`, as arann-index — PUBLIC at "
                  f"index-dot-{s.project}.appspot.com",
                  (("gcloud", "datastore", "indexes", "create", "services/index/deploy/index.yaml", *P),
                   *blue_green("index", "/health")),
                  creates="App Engine service index (public)", monthly_usd=0.0,
-                 after=("appengine-default", "bucket", "datastore", "secret-capability-key", "index-signer"),
+                 after=("appengine-default", "bucket", "datastore", "secret-capability-key", "index-signer",
+                        *((INDEX_STORES_ITEM,) if "object-store" in to_gcp else ()),
+                        *((INDEX_QUEUE_ITEM,) if queue else ())),
                  note=f"reachable from the internet (your choice, 2026-12-04); it still answers reads only for "
                       f"a capability or signature it checks. Env: INDEX_CLOUD_STORE_REF=gs://{n['content']}, "
                       f"INDEX_DATASTORE_NAMESPACE={dep}, INDEX_CAPABILITY_KEY_SECRET={n['capability']} (the key "
@@ -599,11 +708,12 @@ def render(m: Manifest, settings: GcpSettings, *, all_to_gcp: bool) -> GcpPlan:
                    "--location", s.region, "--labels", n["labels"], *P),),
                  creates=f"registry {n['repo']}", after=("apis",), note="~$0.10 per GB of images a month"))
         run = deploy_argv(service="media", project=s.project, region=s.region, image_or_source=image, is_source=False,
-                          sa=n["sa"]("media"), env={"MS_LAN_ROOT": "/content", "MS_STORE_ROOT": "/tmp/media-store"},
+                          sa=n["sa"]("media"), env={"MS_LAN_ROOT": "/content", "MS_STORE_ROOT": "/tmp/media-store",
+                               "MS_STREAM_MIRROR_DIR": ""},          # no live streams: their reads need no pass
                           secrets={"MS_CAPABILITY_KEY": f"{n['capability']}:latest"})
         # the private bucket mounted READ-ONLY with the service's own account (Cloud Run's GCS volume); private:
         # reached through `gcloud run services proxy` with your own login, never open to the internet
-        run += ["--execution-environment", "gen2", "--no-allow-unauthenticated",
+        run += ["--execution-environment", "gen2", "--no-allow-unauthenticated", "--max-instances", "10",
                 "--add-volume", f"name=content,type=cloud-storage,bucket={n['content']},readonly=true",
                 "--add-volume-mount", "volume=content,mount-path=/content"]
         # Found on a live apply: with `--default-buckets-behavior regional-user-owned-bucket` Cloud Build made a bucket of

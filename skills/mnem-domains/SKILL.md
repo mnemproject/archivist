@@ -52,6 +52,7 @@ deploy mechanics** to `mnem-arann`.
 | Register a held apex (onboard a domain) | `physical.commission.commission_held_domain(inventory, apex=…, verify=<the zone-control proof>, signer=…, committed_at=…)` |
 | List held apexes / the gate's held set | `inventory.list_held_domains()` / `inventory.held_domains()` |
 | Map a resource to a host (atomic: DNS + record) | `physical.commission.commission_domain_mapping(inventory, host=…, resource_id=…, root_domain=…, tier="testnet", signer=…, committed_at=…, held_domains=inventory.held_domains(), provision=<the DNS create>)` |
+| Record an apex that is ALREADY live on App Engine (no DNS, routing or certificate change) | toolbox `bind_apex` with `{apex, resource_id, project, record_existing: true, also_hosts: ["www.<apex>"]}` — the apex must be held first (`attach_apex`) and the running deployment recorded. Refuses unless the mapping, public DNS and dispatch rules already agree |
 | File a mapping directly (gate runs at file time) | `build_domain_mapping(...)` → `inventory.file_domain_mapping(mapping, signer=…, committed_at=…, held_domains={…})` |
 | Look up "what's the URL for X" / list mappings | `inventory.list_domain_mappings()` → `host → resource_id, tier, status` |
 | **Promote to mainnet (freeze the URL)** | re-file the mapping with `tier="mainnet"` — **irreversible; present-for-approval** |

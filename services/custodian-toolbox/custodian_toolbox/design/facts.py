@@ -88,6 +88,11 @@ class World:
         return [p for p in self.ledger.list_projects()
                 if _active(p) and channel_of(p.get("namespace_channel")) == int(channel)]
 
+    def projects_named(self, channel: int) -> str:
+        """Those projects in words, or "" for none: "project apollo", "projects apollo, zeus"."""
+        ids = sorted(str(p.get("project_id")) for p in self.projects_in(channel))
+        return f"project{'s' if len(ids) > 1 else ''} {', '.join(ids)}" if ids else ""
+
     # ---- the directory ----
     def directory(self) -> Any:
         """The directory book as the chain anchored it, read once a call, or None where the archive has none. Raises when it

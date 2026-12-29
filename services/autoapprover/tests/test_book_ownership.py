@@ -31,11 +31,11 @@ class _Submitter:
         return type("R", (), {"block_hash": "0xt"})()
 
 
-def _exec(ctx, state, *, deliverer=None):
+def _exec(ctx, state, *, deliverer=None, by_hand=False):
     # The granter still backs grant_read/grant_write; create_book no longer uses it, so a bare stub is
     # enough here (the constructor only stores it). create_book runs against `toolbox_ctx`.
     return Executor(bind_requester=BOUND_TO_REQUESTER, submitter=_Submitter(), granter=object(), state=state,
-                    configurator_addr=CUSTODIAN, toolbox_ctx=ctx, deliverer=deliverer)
+                    configurator_addr=CUSTODIAN, toolbox_ctx=ctx, deliverer=deliverer, by_hand=by_hand)
 
 
 def test_create_book_member_owned_project_registers_and_defers_seal():
@@ -45,7 +45,7 @@ def test_create_book_member_owned_project_registers_and_defers_seal():
     state = InMemoryStateBook()
     req = build_request("create_book", "notes-data", ALICE, created_at=CA,
                         params={"app_id": "notes", "purpose": "data"})
-    r = _exec(ctx, state).execute(req, at=CA)
+    r = _exec(ctx, state, by_hand=True).execute(req, at=CA)
     assert r.status is ExecStatus.IN_PROGRESS
     assert r.book_uuid == "bk-new"
     assert len(state.seal_tasks) == 1                       # no deliverer → human seal queued
@@ -70,7 +70,7 @@ def test_create_book_delivered_maps_to_delivered_status():
             return True
 
     req = build_request("create_book", "notes-data", ALICE, created_at=CA, params={"project_id": "notes"})
-    r = _exec(ctx, state, deliverer=_Deliverer()).execute(req, at=CA)
+    r = _exec(ctx, state, deliverer=_Deliverer(), by_hand=True).execute(req, at=CA)
     assert r.status is ExecStatus.DELIVERED and r.book_uuid == "bk-new"
     assert delivered == [("bk-new", ALICE)]
     assert state.seal_tasks == []
@@ -104,7 +104,7 @@ def test_create_book_naming_a_foreign_project_routes_not_misattributed():
     ctx = toolbox_ctx(_MEMBER_PROJECT)                      # ledger has only ALICE's "notes"
     req = build_request("create_book", "notes-data", ALICE, created_at=CA,
                         params={"project_id": "someone-elses-project", "purpose": "data"})
-    r = _exec(ctx, InMemoryStateBook()).execute(req, at=CA)
+    r = _exec(ctx, InMemoryStateBook(), by_hand=True).execute(req, at=CA)
     assert r.status is ExecStatus.ROUTE and "not a member" in r.reason
     assert ctx.stack.calls == []                            # never mis-attributed, nothing created
 
@@ -114,7 +114,7 @@ def test_create_book_naming_a_system_project_by_a_non_custodian_routes():
     # tool ("reserved system project"), never handed a book attributed to a reserved system project.
     ctx = toolbox_ctx(_MEMBER_PROJECT)
     req = build_request("create_book", "sneaky", ALICE, created_at=CA, params={"project_id": "arann"})
-    r = _exec(ctx, InMemoryStateBook()).execute(req, at=CA)
+    r = _exec(ctx, InMemoryStateBook(), by_hand=True).execute(req, at=CA)
     assert r.status is ExecStatus.ROUTE and "reserved system project" in r.reason
     assert ctx.stack.calls == []
 
@@ -125,7 +125,7 @@ def test_create_book_by_the_custodian_may_use_a_system_project():
     ctx = toolbox_ctx([])                                   # empty ledger; SYSTEM short-circuits the gate
     state = InMemoryStateBook()
     req = build_request("create_book", "sys-book", CUSTODIAN, created_at=CA, params={"project_id": "arann"})
-    r = _exec(ctx, state).execute(req, at=CA)
+    r = _exec(ctx, state, by_hand=True).execute(req, at=CA)
     assert r.status is ExecStatus.IN_PROGRESS and r.book_uuid == "bk-new"
     reg = next(c for c in ctx.stack.calls if c[0] == "register_book")
     assert reg[3] == "arann"
@@ -139,8 +139,8 @@ def test_create_book_re_dispatch_of_the_same_request_adopts_the_first_book():
     state = InMemoryStateBook()
     req = build_request("create_book", "notes-data", ALICE, created_at=CA,
                         params={"project_id": "notes", "purpose": "data"})
-    first = _exec(ctx, state).execute(req, at=CA)
-    second = _exec(ctx, state).execute(req, at=CA)
+    first = _exec(ctx, state, by_hand=True).execute(req, at=CA)
+    second = _exec(ctx, state, by_hand=True).execute(req, at=CA)
     # EXACTLY ONE book: the second dispatch created nothing on the stack.
     assert [c[0] for c in ctx.stack.calls].count("create_book") == 1
     assert second.book_uuid == first.book_uuid
@@ -200,11 +200,49 @@ def test_a_book_in_a_namespace_with_no_project_is_routed_to_the_custodian():
     assert ctx.stack.calls == []                            # nothing read or written on the stack
 
 
-def test_a_create_book_without_a_namespace_is_unchanged():
+@pytest.mark.parametrize("namespace", [{}, {"namespace": None}], ids=["absent", "null"])
+def test_a_standing_rule_never_makes_a_book_with_no_namespace(monkeypatch, namespace):
+    """The directory and the chain seat are read for a namespace: with none named, a rule would make a book for a
+    project member whose access was revoked. Active or not, the custodian decides; the tool is never called."""
+    for standing in ("revoked", "active"):
+        _person(monkeypatch, standing)
+        ctx = toolbox_ctx(_MEMBER_PROJECT)
+        req = {**build_request("create_book", "notes-data", ALICE, created_at=CA, params={"project_id": "notes"}),
+               "params": {"project_id": "notes", **namespace}}
+        r = _exec(ctx, InMemoryStateBook()).execute(req, at=CA)
+        assert r.status is ExecStatus.ROUTE and "names no namespace" in r.reason
+        assert ctx.stack.calls == []
+
+
+def test_the_loops_executor_is_a_rules_unless_it_says_otherwise():
+    """The loop never names `by_hand`, so the default is what keeps a rule from making a book with no namespace."""
+    import ast
+    import inspect
+
+    from autoapprover import api
+    ctx = toolbox_ctx(_MEMBER_PROJECT)
+    ex = Executor(bind_requester=BOUND_TO_REQUESTER, submitter=_Submitter(), granter=object(),
+                  state=InMemoryStateBook(), configurator_addr=CUSTODIAN, toolbox_ctx=ctx)
+    req = build_request("create_book", "notes-data", ALICE, created_at=CA, params={"project_id": "notes"})
+    assert ex.execute(req, at=CA).status is ExecStatus.ROUTE and ctx.stack.calls == []
+    made = [n for n in ast.walk(ast.parse(inspect.getsource(api.live_app)))
+            if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "Executor"]
+    assert len(made) == 1 and all(k.arg not in ("by_hand", None) for k in made[0].keywords)
+
+
+def test_an_executor_for_another_request_book_keeps_who_approves():
+    book = type("Book", (), {"book_uuid": "bk-own"})()
+    for by_hand, want in ((False, ExecStatus.ROUTE), (True, ExecStatus.IN_PROGRESS)):
+        ex = _exec(toolbox_ctx(_MEMBER_PROJECT), InMemoryStateBook(), by_hand=by_hand)
+        req = build_request("create_book", "notes-data", ALICE, created_at=CA, params={"project_id": "notes"})
+        assert ex.for_book(book, bind_requester=BOUND_TO_REQUESTER).execute(req, at=CA).status is want
+
+
+def test_a_create_book_without_a_namespace_that_a_person_approves_is_made():
     ctx = toolbox_ctx(_MEMBER_PROJECT)
     req = build_request("create_book", "notes-data", ALICE, created_at=CA,
                         params={"project_id": "notes", "purpose": "data"})
-    r = _exec(ctx, InMemoryStateBook()).execute(req, at=CA)
+    r = _exec(ctx, InMemoryStateBook(), by_hand=True).execute(req, at=CA)
     assert r.status is ExecStatus.IN_PROGRESS
     assert [c[0] for c in ctx.stack.calls].count("create_book") == 1
 
@@ -354,9 +392,6 @@ def test_a3_a_malformed_placement_env_routes_the_placement_and_never_fails_start
     r = executor.execute(_ns_req(namespace="/a"), at=CA)
     assert r.status is ExecStatus.ROUTE and "AUTOAPPROVER_PLACEMENT_DEPLOYMENT" in r.reason
     assert seen == [] and _no_writes(ctx)
-    # a create_book with NO namespace never reads it
-    plain = build_request("create_book", "notes-data", ALICE, created_at=CA, params={"app_id": "notes"})
-    assert executor.execute(plain, at=CA).status is ExecStatus.IN_PROGRESS
 
 
 def test_a3_live_app_hands_the_executor_the_process_environment_not_the_restore_json():

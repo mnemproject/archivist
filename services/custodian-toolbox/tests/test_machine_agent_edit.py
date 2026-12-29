@@ -369,7 +369,7 @@ def _register(w, monkeypatch, raw, *, requester=ALICE):
                          params={"machine": "newbox", "bundle_path": dm.bundle_path("newbox"),
                                  "bundle_sha256": hashlib.sha256(raw).hexdigest()})
     w.reqbook.put(leaf)
-    return w.call(monkeypatch, "register_machine", request={"uuid": leaf["uuid"], "created_at": AT},
+    return w.call(monkeypatch, "register_machine", request=dict(leaf),
                   request_book="reqbook", request_channel=4, committed_at=NOW)
 
 

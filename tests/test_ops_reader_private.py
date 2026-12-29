@@ -53,7 +53,8 @@ def test_a_born_native_identity_without_matching_words_is_refused(tmp_path, how)
         wf.write_text("")
     with pytest.raises(pqp.ReaderRefused) as e:
         pqp.reader_private(keys, keyfile=kf)
-    assert words.split()[0] + " " not in str(e.value) and keys["enc_private_hex"] not in str(e.value)
+    # three in a row: one word alone may be a plain English one ("this") that the message itself uses
+    assert " ".join(words.split()[:3]) not in str(e.value) and keys["enc_private_hex"] not in str(e.value)
 
 
 def test_an_unmarked_identity_keeps_its_account_key_and_uses_matching_words_when_present(tmp_path):

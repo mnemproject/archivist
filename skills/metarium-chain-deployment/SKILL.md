@@ -169,7 +169,14 @@ person's own machine: `arann chain init` derives the spec from their words (ever
 only those two seeds in the keystore), and the node runs as an arann service. What this skill adds for such
 a chain:
 
-- **The node binary.** Until signed Metarium releases exist (plan step M1), the person builds it once and
+- **The node binary, for a chain on Google Cloud** (`services.chain.where: gcp`): `arann chain build <dep>
+  --project <project>` builds the node and the runtime from Metarium's source at the commit `arann.yaml` pins, on a
+  temporary VM in the person's own project (`assets/node-build.sh`; at most about $1, their yes first; `--plan` shows
+  it and runs nothing). The VM gets public values only and is deleted when its files are checked. `arann chain init`
+  then needs no node on this machine, and `arann apply` uses the node that was built. `--commit <sha>` builds a later
+  Metarium commit the same way; it changes no running chain. A failed build says where its log is.
+  A bucket that has held a build has grants with conditions, so every other grant on it says `--condition None`.
+- **The node binary, for a chain on this machine.** The person builds it once and
   arann adopts it by checksum: `cargo build --release -p solochain-template-node` in a Metarium checkout,
   then `arann adopt <dep> metarium-node <path>`. If the person will ever sign with a **Ledger**, the RUNTIME
   must be built with its `metadata-hash` feature and `runtime/build.rs` must name the chain's real token

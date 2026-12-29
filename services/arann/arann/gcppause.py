@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import journal as jr
+from .gcpdoctor import ConsoleNames
 
 FORMAT = "arann-gcp-pause/1"
 RECORD = Path("gcp") / "paused.json"
@@ -144,7 +145,7 @@ def _write(data: Path, rec: dict) -> None:
 
 @dataclass
 class Part:
-    kind: str                         # "appengine" | "run" | "connector" | "vm"
+    kind: str                         # "scheduler" | "appengine" | "run" | "connector" | "vm"
     name: str
     now: str                          # its state as read
     paused: bool                      # already in its paused state
@@ -157,6 +158,8 @@ class Part:
 
     def pause_argv(self, s: "Survey") -> Optional[list]:
         P = ["--project", s.project]
+        if self.kind == "scheduler":
+            return ["gcloud", "scheduler", "jobs", "pause", self.name, "--location", s.region, *P, "--quiet"]
         if self.kind == "vm":
             return ["gcloud", "compute", "instances", "stop", self.name, "--zone", s.zone, *P, "--quiet"]
         if self.kind == "run":
@@ -170,6 +173,8 @@ class Part:
 
     def start_argv(self, s: "Survey") -> Optional[list]:
         P = ["--project", s.project]
+        if self.kind == "scheduler":
+            return ["gcloud", "scheduler", "jobs", "resume", self.name, "--location", s.region, *P, "--quiet"]
         if self.kind == "vm":
             return ["gcloud", "compute", "instances", "start", self.name, "--zone", s.zone, *P, "--quiet"]
         if self.kind == "run":
@@ -261,13 +266,13 @@ class Survey:
     def todo(self, verb: str) -> list:
         """The parts this verb changes, in the order it changes them. Start touches only what the pause record
         says arann stopped (with no record: a stopped VM or App Engine, which have one running state; never a
-        Cloud Run service, whose earlier ingress is not known)."""
+        Cloud Run service, whose earlier ingress is not known, or a job, which may have been paused on purpose)."""
         if verb == "pause":       # a connector that exists is deleted whatever its state (an ERROR one may bill)
             return [p for p in self.parts if not p.paused or (p.kind == "connector" and p.now != "deleted")]
         if self.record is not None:
             ours = {(x.get("kind"), x.get("name")) for x in self.record.get("parts") or [] if isinstance(x, dict)}
             return [p for p in reversed(self.parts) if p.paused and _key(p) in ours]
-        return [p for p in reversed(self.parts) if p.paused and p.kind != "run"]
+        return [p for p in reversed(self.parts) if p.paused and p.kind not in ("run", "scheduler")]
 
     def lines(self, verb: str) -> list[str]:
         """What the person reads before saying yes: each part, then what it saves or costs, then the limits."""
@@ -335,6 +340,7 @@ def survey(placement: dict, run: Run, *, validators: Optional[int] = None,
                   if isinstance(p, dict)}
     P = ["--project", project, "--format", "json"]
     on = set(placement.get("to_gcp") or [])
+    _survey_jobs(s, run, rec_before)
 
     # App Engine: the whole application (the index, intake, and the console's default/console/auth)
     rc, out = run(["gcloud", "app", "describe", *P])
@@ -505,6 +511,39 @@ def survey(placement: dict, run: Run, *, validators: Optional[int] = None,
     return s
 
 
+def _survey_jobs(s: Survey, run: Run, rec_before: dict) -> None:
+    """The Cloud Scheduler jobs that call this archive's services (gcptenant and the cloud kit make them): they would go on
+    calling, or waking, a service that is closed. First to stop, last to start. Only the ones of these names are ours."""
+    mine = {f"arann-{s.deployment}-processor": ("the job that wakes the request processor every minute",
+                                                "let the job wake the request processor every minute again"),
+            ConsoleNames().sweep_job: ("the job that looks every 15 minutes for seats whose end date has come",
+                                       "let the job end the seats whose end date has come again")}
+    recorded = {n for (k, n) in rec_before if k == "scheduler"}
+    rc, out = run(["gcloud", "scheduler", "jobs", "list", "--location", s.region, "--project", s.project, "--format", "json"])
+    if rc != 0:
+        if "SERVICE_DISABLED" in out or "has not been used" in out:
+            return                                    # the API is off: there are no jobs
+        if recorded:                                  # forgetting it would leave the processor asleep after a Start
+            raise PauseError(f"could not read the Cloud Scheduler jobs: {_last(out)}")
+        s.warnings.append(f"Could not read the Cloud Scheduler jobs ({_last(out)}): if one calls this archive, its calls "
+                          "fail while it is paused.")
+        return
+    try:
+        jobs = json.loads(out or "[]") or []
+    except ValueError:
+        raise PauseError("gcloud printed no JSON for the Cloud Scheduler jobs") from None
+    for j in jobs:
+        name = str(j.get("name") or "").rsplit("/", 1)[-1] if isinstance(j, dict) else ""
+        if name not in mine:
+            continue
+        st = str(j.get("state") or "ENABLED").upper()
+        s.parts.append(Part(
+            kind="scheduler", name=name, now=st.lower(), paused=st in ("PAUSED", "DISABLED"),
+            before=rec_before.get(("scheduler", name)) or {"state": "ENABLED"},
+            pause_does=f"pause {mine[name][0]} (it is kept)", start_does=mine[name][1],
+            saves_usd=None))
+
+
 def _before_vm(s: Survey) -> int:
     return next((i for i, p in enumerate(s.parts) if p.kind == "vm"), len(s.parts))
 
@@ -597,7 +636,11 @@ def _audit(s: Survey, run: Run) -> None:
                         n * _SECRET_VERSION))
     jobs = read(["gcloud", "scheduler", "jobs", "list", "--location", region, *P], "the Cloud Scheduler jobs")
     if jobs:
-        s.keeps.append((f"{len(jobs)} Cloud Scheduler jobs (their calls fail while paused)",
+        ours = {p.name for p in s.parts if p.kind == "scheduler"}
+        others = sum(str(j.get("name") or "").rsplit("/", 1)[-1] not in ours for j in jobs if isinstance(j, dict))
+        calls = ("their calls fail while paused" if not ours else "a paused job costs what a running one does"
+                 + (f"; if any of the {others} not made by arann calls this archive, that call fails while paused" if others else ""))
+        s.keeps.append((f"{len(jobs)} Cloud Scheduler job{'' if len(jobs) == 1 else 's'} ({calls})",
                         max(0, len(jobs) - _SCHEDULER_FREE) * _SCHEDULER_JOB))
     queues = read(["gcloud", "tasks", "queues", "list", "--location", region, *P], "the Cloud Tasks queues")
     if queues:
@@ -617,8 +660,11 @@ def _key(p: Part) -> tuple:
     return (p.kind, "app" if p.kind == "appengine" else p.name)
 
 
+OnPart = Callable[[Part, int, int], None]                # called just before each part: (part, its number, of how many)
+
+
 def pause(data: Path, s: Survey, *, run: Run, app_serving: AppServing, say: Callable[[str], None] = print,
-          by: str = "arann pause") -> dict:
+          by: str = "arann pause", on_part: OnPart = lambda p, n, of: None) -> dict:
     """Stop each part not yet stopped, App Engine first, the VM last. The record is written before the first
     change; a failure leaves it ("pausing"), so running pause again continues and resume brings back what
     stopped."""
@@ -634,7 +680,9 @@ def pause(data: Path, s: Survey, *, run: Run, app_serving: AppServing, say: Call
                          for p in s.parts if _key(p) not in known and not p.paused]
         rec["state"] = "pausing"
     _write(data, rec)
-    for p in s.todo("pause"):
+    todo = s.todo("pause")
+    for n, p in enumerate(todo, 1):
+        on_part(p, n, len(todo))
         say(f"  {p.name}: {p.pause_does}…")
         _do(p, p.pause_argv(s), "USER_DISABLED", s, run, app_serving, data, rec, verb="pause")
     rec["state"], rec["paused_at"] = "paused", _now()
@@ -643,7 +691,8 @@ def pause(data: Path, s: Survey, *, run: Run, app_serving: AppServing, say: Call
     return {"state": "paused"}
 
 
-def resume(data: Path, s: Survey, *, run: Run, app_serving: AppServing, say: Callable[[str], None] = print) -> dict:
+def resume(data: Path, s: Survey, *, run: Run, app_serving: AppServing, say: Callable[[str], None] = print,
+           on_part: OnPart = lambda p, n, of: None) -> dict:
     """Start each part the pause stopped (Survey.todo), the VM first, App Engine last, restoring the recorded
     values. The record goes once all have started (health is then the caller's to wait for)."""
     todo = s.todo("resume")
@@ -658,7 +707,8 @@ def resume(data: Path, s: Survey, *, run: Run, app_serving: AppServing, say: Cal
     left = [p.name for p in s.parts if p.kind == "run" and s.record is None and p.now.startswith("ingress internal")]
     rec["state"] = "resuming"
     _write(data, rec)
-    for p in todo:
+    for n, p in enumerate(todo, 1):
+        on_part(p, n, len(todo))
         say(f"  {p.name}: {p.start_does}…")
         _do(p, p.start_argv(s), str(p.before.get("servingStatus") or "SERVING"), s, run, app_serving, data, rec,
             verb="start")
@@ -834,6 +884,9 @@ def record_drift(s: Survey) -> list:
         elif p.kind == "run":
             what = (f"Cloud Run {p.name} is open again ({p.now}), though the record has it closed" if listed else
                     f"Cloud Run {p.name} is open ({p.now}) and the pause record does not list it")
+        elif p.kind == "scheduler":
+            what = (f"the Cloud Scheduler job {p.name} runs again: it calls a service that is closed" if listed else
+                    f"the Cloud Scheduler job {p.name} runs, and the pause record does not list it: its calls fail")
         elif p.kind == "vm":
             what = f"the node VM {p.name} is {p.now}"
         else:

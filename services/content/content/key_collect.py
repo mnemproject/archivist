@@ -52,7 +52,7 @@ class CollectFailed(Exception):
 
 
 class Http(Protocol):
-    def get_json(self, url: str) -> tuple: ...                        # (status, dict)
+    def get_json(self, url: str, headers: Optional[dict] = None) -> tuple: ...   # (status, dict)
     def post_json(self, url: str, body: dict) -> tuple: ...           # (status, dict)
     def get_bytes(self, url: str, headers: dict) -> bytes: ...
 
@@ -72,8 +72,8 @@ class UrllibHttp:  # pragma: no cover — live wiring; the walk is tested over a
             # does not know to expect
             raise CollectFailed(f"the index or media gateway could not be reached ({type(e).__name__})") from e
 
-    def get_json(self, url: str) -> tuple:
-        status, raw = self._open(urllib.request.Request(url, method="GET"))
+    def get_json(self, url: str, headers: Optional[dict] = None) -> tuple:
+        status, raw = self._open(urllib.request.Request(url, headers=headers or {}, method="GET"))
         try:
             return status, json.loads(raw)
         except ValueError:
@@ -99,7 +99,8 @@ def default_media(index_url: str) -> str:
     return index_url.replace("//index.", "//media.", 1) if "//index." in index_url else index_url
 
 
-def _list(http: Http, index_url: str, book: str, folder: str, pages: list) -> list:
+def _list(http: Http, index_url: str, book: str, folder: str, pages: list,
+          sign: Optional[Callable[[], dict]] = None) -> list:
     """The direct children of `folder` — only entries whose path IS a child of it (an index answering with
     anything else is not trusted to steer the walk)."""
     out, cursor = [], None
@@ -110,7 +111,8 @@ def _list(http: Http, index_url: str, book: str, folder: str, pages: list) -> li
         q = {"folder": folder}
         if cursor:
             q["cursor"] = cursor
-        status, got = http.get_json(f"{index_url}/books/{book}/list?{urllib.parse.urlencode(q)}")
+        status, got = http.get_json(f"{index_url}/books/{book}/list?{urllib.parse.urlencode(q)}",
+                                    sign() if sign is not None else None)
         if status == 404:
             return out                              # no such folder (yet): nothing delivered here
         if status != 200 or not isinstance(got, dict):
@@ -125,15 +127,17 @@ def _list(http: Http, index_url: str, book: str, folder: str, pages: list) -> li
             return out
 
 
-def grants_leaves(http: Http, index_url: str, principal_book: str, granted_book: str) -> list:
-    """`[(path, kuri)]` for every grants leaf of `granted_book` under `/keyring`, in merge order."""
+def grants_leaves(http: Http, index_url: str, principal_book: str, granted_book: str,
+                  sign: Optional[Callable[[], dict]] = None) -> list:
+    """`[(path, kuri)]` for every grants leaf of `granted_book` under `/keyring`, in merge order. `sign()` gives the
+    headers of one signed listing; an index that asks for them (`INDEX_REQUIRE_LIST_AUTH`) refuses the walk without."""
     kuri_by_path: dict = {}
     frontier, seen, pages = ["/keyring"], 0, [0]
     while frontier:
         seen += 1
         if seen > MAX_FOLDERS:
             raise CollectFailed("the /keyring tree is larger than any principal book's")
-        for e in _list(http, index_url, principal_book, frontier.pop(), pages):
+        for e in _list(http, index_url, principal_book, frontier.pop(), pages, sign):
             path = e.get("path")
             if not isinstance(path, str):
                 continue
@@ -177,7 +181,14 @@ def collect_content_key(*, http: Http, index_url: str, principal_book: str, gran
     index_url = index_url.rstrip("/")
     media = (media_url or default_media(index_url)).rstrip("/")
     clock = now or time.time
-    leaves = grants_leaves(http, index_url, principal_book, granted_book)
+    # one delegation for the whole walk (the chain key signs once); each listing has its own token
+    delegate = chain_sign if isinstance(chain_sign, reqauth.SessionDelegate) else \
+        reqauth.SessionDelegate(chain_sign, ttl_seconds=DELEGATION_TTL_SECONDS)
+
+    def sign() -> dict:
+        return reqauth.list_request_headers(address, delegate, principal_book, route="list", now=int(clock()),
+                                            nonce=os.urandom(12).hex())
+    leaves = grants_leaves(http, index_url, principal_book, granted_book, sign)
     if not leaves:
         raise KeyNotDelivered(f"no grant for {granted_book} has been delivered to {address} yet")
     fetched = []

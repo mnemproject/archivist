@@ -133,6 +133,25 @@ def test_a_project_made_for_the_custodian_is_done_not_waiting_on_a_seal(tmp_path
         b.create_project(None, {"project_id": "family"})
 
 
+def test_a_project_is_recorded_in_another_namespace_or_in_none(tmp_path):
+    b, calls = books(tmp_path)
+    assert "set_project_namespace" in b.tools()             # what a refused folder removal tells the custodian to run
+    b.set_project_namespace(None, {"project_id": "family", "namespace_path": "/press"})
+    b.set_project_namespace(None, {"project_id": "family", "namespace_path": None})
+    assert [(n, p["project_id"], p["namespace_path"], p["inventory_book_uuid"]) for n, p in calls] == [
+        ("set_project_namespace", "family", "/press", "inv-book"), ("set_project_namespace", "family", None, "inv-book")]
+    assert all("details_from" not in p for _n, p in calls)
+    b.set_project_namespace(None, {"project_id": "family", "namespace_path": "/press", "details_from": 7})
+    assert calls[-1][1]["details_from"] == 7
+    with pytest.raises(ValueError, match="where it goes"):
+        b.set_project_namespace(None, {"project_id": "family"})
+    with pytest.raises(ValueError, match="where it goes"):
+        b.set_project_namespace(None, {"project_id": "family", "namespace_path": ""})
+    b, _ = books(tmp_path, results={"set_project_namespace": {"status": "failed", "reason": "not in the ledger"}})
+    with pytest.raises(ValueError, match="not in the ledger"):
+        b.set_project_namespace(None, {"project_id": "family", "namespace_path": "/x"})
+
+
 def test_a_failed_read_is_said_never_shown_as_empty(tmp_path):
     b, _ = books(tmp_path, results={"list_projects": {"status": "routed", "reason": "no ledger"},
                                     "list_book_access": {"status": "routed", "reason": "no chain"}})

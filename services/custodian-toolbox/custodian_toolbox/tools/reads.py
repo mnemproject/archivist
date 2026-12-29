@@ -888,13 +888,23 @@ def list_operator_seats(ctx: Any, *, subtree: str = "active", tier: Optional[str
                        f"address is retired and can never be reinstated, so resolving one would name a "
                        f"dispensed key as the operator a decision belongs to. Ask the `active` subtree, "
                        f"or list `{subtree}` without a console_user_id to audit who an account used to be")
-    _stack, inv, routed, stamp = _ledger(ctx, "list_operator_seats", inventory_book_uuid=inventory_book_uuid,
+    stack, inv, routed, stamp = _ledger(ctx, "list_operator_seats", inventory_book_uuid=inventory_book_uuid,
                                   inventory_channel=inventory_channel)
     if routed:
         return routed
 
+    # The hand answers one call at a time, so a slow listing here holds up everything behind it. Only the seats are read,
+    # at the root the chain holds now, and through the blobs this process has read before: a blob is named by its hash and
+    # kept sealed, so a changed ledger names other blobs and is never answered from old ones.
+    if inv is not getattr(stack, "inventory", None):         # the stack's own book is long-lived, and written through
+        from ..design.readcache import remember  # noqa: PLC0415
+        remember(inv)
+    # ONE read, unfiltered, serves the listing and the resolution below: both speak of the same ledger.
+    every = inv.anchored_operator_seats(subtree=subtree)
     seats = []
-    for s in inv.list_operator_seats(subtree=subtree, tier=tier):
+    for s in every:
+        if tier is not None and s.get("tier") != tier:
+            continue
         seat = {"operator_address": s.get("operator_address"), "tier": s.get("tier"),
                 "principal_channel": s.get("principal_channel"),
                 "name": s.get("name"), "label": s.get("label")}
@@ -915,20 +925,20 @@ def list_operator_seats(ctx: Any, *, subtree: str = "active", tier: Optional[str
         # The rule (exactly one match, or None) stays in `physical` and is applied here, which is the
         # only place a hand can reach it.
         #
-        # A SECOND WALK, deliberately, and it does NOT reuse `seats` above. `tier` is dropped: a tier
+        # OVER `every`, deliberately, and not over `seats` above. `tier` is dropped: a tier
         # filter can hide one of two seats claiming the same account and collapse an AMBIGUITY into a
         # confident single hit, which is the one answer this rule exists to refuse. So the resolution
         # reads the unfiltered subtree, and its answer is therefore NOT always present in the `seats`
         # listing beside it when a `tier` was given. Saying so because the obvious "simplification" is
         # to pass `seats` in, and it is wrong.
-        # `"active"` LITERALLY, not `subtree`. Redundant while the refusal above stands — `subtree` can
-        # only be `active` by the time this runs, so a mutation swapping it back reddens nothing. Kept as
-        # the second of two ordered guards: if the refusal is ever removed, this is what stops a retired
-        # address being resolved, and a reader deleting one should have to notice the other.
+        # The ACTIVE seats, said again although any other subtree was refused above. Two ordered guards: if
+        # the refusal is ever removed, this is what stops a retired address being resolved, and a reader
+        # deleting one should have to notice the other.
+        active = every if subtree == "active" else inv.anchored_operator_seats(subtree="active")
         from physical.app_role import operator_address_for_console_user  # noqa: PLC0415 — live-only
         out["console_user_id"] = console_user_id
         out["operator_address"] = operator_address_for_console_user(
-            inv.list_operator_seats(subtree="active"), console_user_id)
+            active, console_user_id)
     return out
 
 

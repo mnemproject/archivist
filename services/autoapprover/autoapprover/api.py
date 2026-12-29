@@ -359,6 +359,10 @@ def live_app(intelligence_endpoint: Optional[str] = None,
         # MNEM_OPERATOR_PQ_WORDS[_FILE]), else v1 to its words as before [transition: PQ4] (build plan N2).
         stack = build_stack(cfg, chain_client=si, keyring=KeyRing.load(keyring_path),
                             index_pusher=index_pusher, escrow=custodian_escrow_from_env(signer))
+        # The toolbox saves keys to the same file: it is read again before a key is made, and a new one is saved to it
+        # before anything uses it.
+        stack.keyring_source = lambda: KeyRing.load(keyring_path)
+        stack.keyring_saver = lambda _book: stack.keyring.save(keyring_path, merge=True)
     else:
         key = bytes.fromhex(os.environ["MNEM_CONTENT_KEY_HEX"]) if os.environ.get("MNEM_CONTENT_KEY_HEX") \
             else generate_key()
@@ -488,7 +492,7 @@ def live_app(intelligence_endpoint: Optional[str] = None,
     shared_index = os.environ.get("MNEM_SHARED_INDEX_URL")
     if shared_index:
         from content.index_sync import IndexReadClient
-        _index_reader = IndexReadClient(shared_index)
+        _index_reader = IndexReadClient.for_signer(shared_index, signer)   # signed: an index may ask for it
 
         _row_of = _index_reader.row
     else:
@@ -562,11 +566,15 @@ def live_app(intelligence_endpoint: Optional[str] = None,
                 dep = None
             if dep is None:
                 return {"outcome": "refused", "code": "unavailable"}
+            try:      # an operator's own request book widens nobody's reach either, like the shared one
+                own_books = [b["channel"] for b in granter.own_request_books()]
+            except Exception:  # noqa: BLE001
+                return {"outcome": "refused", "code": "unavailable"}
             executor._learn_directory_key(stack, {"directory_databook": dep["directory_databook"]})
             deployment = {**dep, "deployment_name": dep.get("deployment_name") or _ak_name,
                           "genesis": dep.get("genesis") or str(stack.mnembook.genesis_hash())}
             return answer_ask(toolbox_ctx, deployment=deployment, asker=asker, addresses=addresses,
-                              exclude_channels=[os.environ.get("AUTOAPPROVER_REQUEST_CHANNEL"),
+                              exclude_channels=[*own_books, os.environ.get("AUTOAPPROVER_REQUEST_CHANNEL"),
                                                 os.environ.get("AUTOAPPROVER_CUSTODY_CHANNEL"),
                                                 (seat_registry or {}).get("custodian_principal_channel"),
                                                 *[_restore_dep.get(k) for k in ("custodian_request_channel",
@@ -773,6 +781,9 @@ def live_app(intelligence_endpoint: Optional[str] = None,
                                  more_lanes=OwnLanes(books=granter.own_request_books, open_book=_open, stack=stack,
                                                      shared=executor, row_of=_row_of, verify=_sr25519_verify,
                                                      custodian=configurator_addr, cursor_db_path=cursor_db_path,
+                                                     # a hosted archive's service key reads them at most
+                                                     may_write=lambda ch: signer.ss58_address in
+                                                     stack.mnembook.channel_actants(ch),
                                                      keyring_path=keyring_path),
                                  requester_ids_for=restore_lane.requester_ids_for() if restore_lane else None)
     return create_app(processor, state, SqliteCursorStore(cursor_db_path), seat_terms=seat_terms_lane,

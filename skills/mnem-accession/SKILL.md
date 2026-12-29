@@ -126,7 +126,8 @@ leaves with no metadata + no provenance.
 ## Chain tapping disks — working a tap HDD (`ops/shelf.py`)
 
 A tap disk holds a copy of a whole chain's content, laid out exactly like GCS, on an encrypted volume
-(design: `docs/chain-tapping-plan.md`). Volumes are named `<CHAIN>-S<series>-V<nnn>` (IYK-S2-V001 =
+(for a cloud archive arann made, start with `arann copies <dep>`: `mnem-selfhost`, "Copies on your own
+hard drives"; it does the setup and the taps below for that archive). Volumes are named `<CHAIN>-S<series>-V<nnn>` (IYK-S2-V001 =
 tenant-a, series 2, volume 1). S1 = LUKS2 + ext4 (Linux), S2 = VeraCrypt + exFAT (macOS or Linux). This is
 how an agent actually works one, learned on IYK-S2-V001 (5 TB LaCie Mobile Secure, 2026-11-13/14).
 

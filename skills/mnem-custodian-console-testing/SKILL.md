@@ -6,13 +6,17 @@ description: >-
   with no browser: approve/reject/curate a request, poll the ChainAction it enqueues to a terminal
   status, and read the fulfilment's verbatim failure. Use this WHENEVER a governed request path needs
   testing against a live tenant (deploy_service, connect_book, join_project, create_book, discover),
-  whenever a console button "does nothing" and you need to see what the toolbox actually said, or
-  whenever you are about to ask a human to click something you could have clicked yourself. It is the
+  whenever a console button "does nothing" and you need to see what the toolbox actually said. ONLY
+  on a deployment made for tests, whose custodian asked you to test it; anywhere else a decision is theirs. It is the
   loop that surfaces the class of defect a green test suite CANNOT: missing binaries in an image,
   imports that only resolve from a repo root, env a service was never given, and an artifact handed
   between two subsystems that neither of them populates. Pair it with mnem-build-loop to turn each finding
   into a PR, and with mnem-gcp-deploy for the deploy mechanics it exercises.
 ---
+
+> **Test deployments only.** This skill presses the custodian's own buttons. Use it on a deployment made for testing, when its
+> custodian asked you to test it. On an archive somebody uses, a decision is theirs: open the console for them and wait
+> (AGENTS.md).
 
 # mnem-custodian-console-testing — click it yourself, then read what actually happened
 
@@ -72,20 +76,53 @@ live with NO ledger record. Approving over it silently adopts something nobody f
 
 ## 3 · Approve
 
+An approval names the request you READ. Every request row carries `ask`, a digest of what it asks for (id, kind, time
+filed, requester, target, amount, params, `in_reply_to`), and the approval sends it back:
+
 ```bash
-curl -s -X POST "$S/v1/requests/<uuid>/approve" \
+R=<uuid>
+ROW=$(curl -s -H "Authorization: Bearer $TOK" -H "X-Mnem-Actor: $ACTOR" "$S/v1/requests/$R")
+printf '%s' "$ROW" | python3 -m json.tool          # READ IT: this is the request `ask` stands for
+ASK=$(printf '%s' "$ROW" | python3 -c 'import json,sys; print(json.load(sys.stdin)["ask"])')
+
+curl -s -X POST "$S/v1/requests/$R/approve-shown" \
   -H "Authorization: Bearer $TOK" -H "Content-Type: application/json" -H "X-Mnem-Actor: $ACTOR" \
-  -d '{}'
+  -d "{\"ask\": \"$ASK\"}"
 # → {"status":"queued","action_id":"<tenant>:<kind>:<uuid>"}
 ```
+
+Take `ask` from the row you read, never from a fresh read made just to approve: that would approve whatever the request
+says by then, which is what `ask` exists to stop.
+
+**A `deploy_service` that builds a codebook also needs the code you reviewed**, when the `/deploy-target` answer you
+read in section 2 has `path: spec`: without `expected_root` it is always a `409`. Both values come from that answer, and
+the body becomes:
+
+```bash
+-d "{\"ask\": \"$ASK\", \"expected_root\": \"<codebook_head.root_kuri>\", \"spec_kuri\": \"<spec.kuri>\"}"
+```
+
+**A `409` did nothing; read its `detail`.** "Changed after this page read it" or "nothing says which version" is about
+`ask`: read the request again and decide again. The others are not cured by a new read alone: the request is already
+decided, its requester is not shown to have filed it, the code or the spec moved, an earlier request with this id was
+approved, no drive seat is set.
+
+Post to `/approve-shown`, not `/approve`: a session from before `ask` ignores the field on `/approve`, and answers `404`
+on `/approve-shown` with nothing done. No `ask` in the row (`KeyError`) means the same: that session is older than
+mnem-cloud #633, so update it first. An `ask` of `None` is a row the session could not read; it cannot be approved.
+
+A request changed between the click and the act is stopped by the worker ("the request was changed or taken away after
+this was approved") or by the toolbox ("the request in the book no longer says what was approved"). The action then
+shows `failed` with `tool_status: routed`.
 
 A `400` here is the **approve-time gate** and is a real answer, not a failure of this method: the
 request is unfulfillable as filed and the detail names what is missing. Fix the request, do not fight
 the gate. A `403` means the actor is not owner/admin. A `503` means the chain path is not armed.
 
-Reject and curate are the same shape: `POST …/reject` with `{"reason": "…"}`, and for a `discover`
-ask, `POST …/share` with the picked rows (a curated kind is answered by a SELECTION, so there is no
-`/approve` for it).
+Reject and curate are the same shape: `POST …/reject` with `-d "{\"reason\": \"…\", \"ask\": \"$ASK\"}"` (there `ask` is optional,
+and checked when sent), and for a `discover` ask, `POST …/share-shown` with
+`{"shared": [the picked rows], "ask": the row's ask}`; write that body to a file and send it with `-d @body.json`, so the
+rows need no shell escaping (a curated kind is answered by a SELECTION, so there is no approve for it; `ask` is required).
 
 ## 4 · Poll to terminal, then read the failure verbatim
 

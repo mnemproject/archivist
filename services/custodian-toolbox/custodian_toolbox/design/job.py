@@ -131,7 +131,7 @@ def undo_steps(plan: dict) -> list:
             add(s["op"], "drop_book", f"Undo: {s['text']}", at=at, kind="book")
             add(s["op"], "drop_seat", "Take the custodian's own seat off the retired book", at=at)
     for s in plan["steps"]:
-        if s["do"] in ("seat_hand", "write_children", "unseat_hand", "close_note"):
+        if s["do"] in ("seat_hand", "write_children", "unseat_hand", "close_note") or s["do"] == "note_hand" and "in_undo" in s:
             extra = {**({"channels": s["channels"]} if "channels" in s else {}), **grouped(s)}
             add(s["op"], s["do"], s["text"], at=s["at"], **extra)
     for s in creates:
@@ -429,7 +429,7 @@ def advance(run: Run) -> dict:
             if hand is not None:                       # the seat was taken off after this record was saved
                 hand["state"] = "todo"
                 return advance(run)
-        if step["do"] == "seat_hand" and not undoing:
+        if step["do"] == "seat_hand":
             note = _group_of(job, row["op"]).get("note_hand")
             if note is not None and not note_is_open(run, step) and not ACTS["note_hand"][0](run, step):     # another run used the seat, took it off and closed it
                 note["state"] = "todo"
@@ -508,6 +508,13 @@ def _is_over(run: Run, row: dict, step: dict) -> Optional[dict]:
     return _settle(run, row, "done" if run.stage == "done" else "skipped", why="the design is over")
 
 
+def _may_be_late(run: Run, step: dict) -> None:
+    """The seat was asked for and may still land: said on the build's own row, where its note's steps look. An undo's seat
+    counts when it goes with a note."""
+    if not step.get("undo") or is_noted(run, step["op"]):
+        run.row(step["op"], "seat_hand")["late"] = True
+
+
 def _read_back(run: Run, row: dict, step: dict, holds: Any, exc: Exception) -> dict:
     said = f"{type(exc).__name__}: {exc}" if not isinstance(exc, (Blocked, Look, Keep)) else str(exc)
     try:
@@ -523,14 +530,14 @@ def _read_back(run: Run, row: dict, step: dict, holds: Any, exc: Exception) -> d
             run.leaf = design_leaf(run.request_book, run.request)
         landed = holds(run, step)
     except Exception as unread:  # noqa: BLE001
-        if step["do"] == "seat_hand" and not step.get("undo") and not _refused_outright(exc):
-            row["late"] = True
+        if step["do"] == "seat_hand" and not _refused_outright(exc):
+            _may_be_late(run, step)
         why = str(unread) if isinstance(unread, Look) else f"{said}; and it could not be read back ({unread})"
         _stop(run.job, row, "needs_look", why)
         return {"step": row["id"], "state": "needs_look", "wrote": 0, "why": why}
     refused = _refused_outright(exc)
-    if step["do"] == "seat_hand" and not step.get("undo") and not landed and not refused:
-        row["late"] = True
+    if step["do"] == "seat_hand" and not landed and not refused:
+        _may_be_late(run, step)
     if (step["do"] in _WHOSE or step.get("told")) and not step.get("undo"):
         if landed and not refused:
             row["ours"] = True

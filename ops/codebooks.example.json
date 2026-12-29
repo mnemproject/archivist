@@ -8,8 +8,11 @@
       "release": true,
       "suite": {
         "console": "https://github.com/mnemproject/mnem-cloud.git",
-        "sign": true
-      }
+        "sign": true,
+        "download": true
+      },
+      "build": "python3 ops/release-zip.py",
+      "cloud_kit": true
     }
   ]
 }

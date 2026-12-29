@@ -25,6 +25,8 @@ from .tools.seat_records import SeatRefused, UnexplainedChannels
 
 #: The deployment's switch. It decides only which book a NEW join gets.
 SWITCH = "own_request_books"
+#: The two fields of a seat that name its operator's request book.
+PAIR = ("request_book", "request_channel")
 #: What a person may say of a channel no record explains (`answers`).
 PRINCIPAL, CLAIM, WAIVED = ANSWERS = ("their_principal_book", "their_request_book", "not_request_books")
 
@@ -69,29 +71,47 @@ def due(ctx: Any, dep: dict, principal: dict, *, joiner: str, custodian: str, sh
     if not (dep.get("custodian_principal_book") and dep.get("custodian_principal_channel")):
         raise SeatRefused("an own request book is recorded in the custodian's principal book, and the deployment names "
                           "none; nothing was written")
-    _refuse_rotated(ctx.stack, dep, joiner)
+    refuse_rotated(ctx.stack, dep, joiner, custodian)
     _refuse_unlisted(ctx, dep, joiner, params or {})             # with a claim too: their principal book may be lost as well
     return True
 
 
-def _refuse_rotated(stack: Any, dep: dict, joiner: str) -> None:
-    """A rotated address can never be seated again, so its seat could never be filed: said before a book is made."""
+def usual_spelling(address: Any) -> bool:
+    """The ONE spelling an address may join under. Never a list of the others: the chain and the signature check decode some
+    that our own decoder does not know, so a list would always miss one."""
+    from content.directory_machine import is_canonical_address  # noqa: PLC0415
+    return is_canonical_address(address)
+
+
+def refuse_rotated(stack: Any, dep: dict, joiner: str, custodian: Optional[str] = None) -> None:
+    """A rotated address can never be seated again: its key was replaced, maybe because it was stolen. Said before anything is
+    written, on every join: the seat's record is the last write, and would only fail after the keys were given out. One key has
+    many spellings, and every record is kept by the usual one, so any other is refused too."""
+    from content.book_id import book_uuid  # noqa: PLC0415
+    from content.directory_machine import same_address  # noqa: PLC0415
+    from physical.request_books import ch1_channel, seats_at  # noqa: PLC0415
+    if not usual_spelling(joiner):
+        raise SeatRefused(f"{joiner} is not the usual spelling of an address, and every record here is kept by the usual one; "
+                          "nothing was written")
     try:
-        uuid, channel, raw = dep["custodian_principal_book"], int(dep["custodian_principal_channel"]), _raw(stack)
+        raw = _raw(stack)
+        channel = ch1_channel(raw, dep.get("custodian_principal_channel") or _estate_coords(None)[1], custodian)   # as `recorded`
+        uuid = book_uuid(raw.mnembook.genesis_hash(), channel)       # the channel's own, as `own_request_books` reads it
         book = raw.conversation_book(uuid, channel, key=raw.key_for(uuid))
-        book.load(raw.mnembook.channel_custodian_metadata(channel))
-        gone = any(s.get("operator_address") == joiner for s in book.list_operator_seats(subtree="rotated"))
+        gone = any(same_address(s.get("operator_address"), joiner) for _state, s in
+                   seats_at(book, raw.mnembook.channel_custodian_metadata(channel), states=("rotated",)))
     except Exception as exc:  # noqa: BLE001
-        raise SeatRefused(f"the custodian's seats could not be read ({type(exc).__name__}); nothing was written") from None
+        raise SeatRefused(f"the custodian's seats could not be read ({type(exc).__name__}: {str(exc)[:200]}); nothing was "
+                          "written") from None
     if gone:
         raise SeatRefused(f"{joiner} is a rotated address and can never be seated again; nothing was written")
 
 
-def file_seat(stack: Any, dep: dict, seat: dict, *, signer: Any, now: str) -> str:
-    """File the joiner's seat in ch1, or stop the join."""
+def file_seat(stack: Any, dep: dict, seat: dict, *, signer: Any, now: str, **only: Any) -> str:
+    """File the joiner's seat in ch1, or stop the join. `only`: as `file_operator_seat_pinned` takes it."""
     try:
         return stack.file_operator_seat(dep["custodian_principal_book"], int(dep["custodian_principal_channel"]), seat,
-                                        signer=signer, committed_at=now)
+                                        signer=signer, committed_at=now, **only)
     except Exception as exc:  # noqa: BLE001
         raise SeatRefused(f"join_accept stopped: the seat of {seat['operator_address']} could not be recorded "
                           f"({type(exc).__name__}: {exc}). They were sent nothing. Run it again") from exc
@@ -134,7 +154,7 @@ def answers(ctx: Any, dep: dict, joiner: str, params: dict) -> list:
     if claim is None and mine is None and not waived:
         return []
     if dep.get("custodian_principal_book") and dep.get("custodian_principal_channel"):
-        _refuse_rotated(ctx.stack, dep, joiner)      # `due` asks this only where an own request book is involved
+        refuse_rotated(ctx.stack, dep, joiner)      # what is said of their channels is not looked into for one
     from .tools.request_book_records import request_book_view  # noqa: PLC0415 — it imports the toolbox's own tools
     out, why = [], None
     try:
@@ -157,7 +177,10 @@ def answers(ctx: Any, dep: dict, joiner: str, params: dict) -> list:
                         "may_be_their_request_book": holds is not None and set(holds) <= {".ytypes"}})
         if claim is not None:
             why, holds = _looked_into(ctx, chain, owners, joiner, claim)
-            out.append({"channel": claim, "said": "their request book", "writers": chain.seated(claim), "holds": holds,
+            # as it will be, not as far as a stopped run got: the custodian is seated on it, and the reader (whom the plan
+            # names) left out. A run that stopped keeps its approval
+            out.append({"channel": claim, "said": "their request book", "holds": holds,
+                        "writers": sorted({*chain.seated(claim), chain.custodian} - {chain.reader}),
                         "may_be_their_request_book": why is None})
     except SeatRefused:
         raise
@@ -292,10 +315,9 @@ def _refuse_unlisted(ctx: Any, dep: dict, joiner: str, params: dict) -> None:
     principal or a request book of theirs whose record was lost. Making new ones would split what they file, so a person
     looks first and says which (`answers`)."""
     from .tools.request_book_records import unexplained_for  # noqa: PLC0415 — it imports the toolbox's own tools
-    named = [*(params.get(WAIVED) or []), params.get(CLAIM)]
+    named = [*(params.get(WAIVED) or []), params.get(CLAIM), (params.get("existing") or {}).get("channel_id")]
     try:
-        mine = (params.get("existing") or {}).get("channel_id")
-        loose = [c for c in unexplained_for(ctx, dep, joiner) if c not in named and str(c) != str(mine)]
+        loose = unexplained_for(ctx, dep, joiner, named=named)
     except Exception as exc:  # noqa: BLE001
         raise SeatRefused(f"which channels {joiner} writes to already could not be read ({exc}); nothing was written") from None
     if loose:
@@ -333,11 +355,15 @@ def _key(raw: Any, joiner: str, uuid: str, channel: int, *, what: str = "request
     return key
 
 
-def make(ctx: Any, dep: dict, seat: dict, *, custodian: str, now: str, claim: Optional[int] = None) -> tuple:
+def make(ctx: Any, dep: dict, seat: dict, *, custodian: str, now: str, claim: Optional[int] = None,
+         only: Optional[tuple] = None) -> tuple:
     """Make, or finish making, the request book of `seat`'s operator (whose seat is on record): `(uuid, channel, key,
     audit)`. `claim`: the channel a person says it is (checked by `answers`), put on record instead of making one. Raises
-    `SeatRefused` when it cannot be finished; running the join again carries on from there."""
+    `SeatRefused` when it cannot be finished; running the join again carries on from there. `only`: `PAIR` when `seat` was
+    merely READ from ch1: the rest of it stays as it is there by then. A join leaves it out: its seat comes from what the
+    joiner has just proved, so what another writer put in its place is put right (`confirm`)."""
     from content.book_id import book_uuid  # noqa: PLC0415
+    from physical.request_books import request_book_reader  # noqa: PLC0415
     joiner, raw, mb = seat["operator_address"], _raw(ctx.stack), _raw(ctx.stack).mnembook
     audit: list = []
     pair = recorded(ctx, dep, joiner, custodian)
@@ -347,20 +373,23 @@ def make(ctx: Any, dep: dict, seat: dict, *, custodian: str, now: str, claim: Op
     made = pair is None and claim is None
     if pair is None and claim is not None:
         pair = (book_uuid(mb.genesis_hash(), claim), claim)
-        file_seat(ctx.stack, dep, _naming(seat, pair), signer=ctx.signer, now=now)
-        confirm(ctx, dep, seat, pair, custodian=custodian, now=now)
+        _name(ctx, dep, seat, pair, now=now, only=only)
+        confirm(ctx, dep, seat, pair, custodian=custodian, now=now, only=only)
     if made:
         raw.require_escrow("own request book")
         # Not `create_book`: that also seats the conversation-reading agent on every new book, and this one is private.
         channel = int(mb.create_channel(custodian, signer=ctx.signer))
         pair = (book_uuid(mb.genesis_hash(), channel), channel)
         mb.set_book_uuid(channel, pair[0], signer=ctx.signer)
-        file_seat(ctx.stack, dep, _naming(seat, pair), signer=ctx.signer, now=now)
-        confirm(ctx, dep, seat, pair, custodian=custodian, now=now)       # before there is a key to protect
+        _name(ctx, dep, seat, pair, now=now, only=only)
+        confirm(ctx, dep, seat, pair, custodian=custodian, now=now, only=only)       # before there is a key to protect
     uuid, channel = pair
     audit.append({"step": "request_book", "skipped": not made, "kuri": uuid})
     key = _key(raw, joiner, uuid, channel)
-    for who, tier in ((custodian, "actant"), (joiner, "actant"), (joiner, "listener")):
+    # The service that reads the request books comes before the joiner: nobody is given a book to ask in that nobody sees.
+    reader, _problem = request_book_reader()                 # a problem stopped the join before its first write
+    for who, tier in ((custodian, "actant"), *([(reader, "listener")] if reader not in (None, custodian) else ()), (joiner, "actant"),
+                      (joiner, "listener")):
         got = chain_tools.grant(ctx, channel_id=channel, address=who, tier=tier,
                                 ch1_channel=dep["custodian_principal_channel"])
         if got.get("status") in ("routed", "failed", "refused"):
@@ -369,22 +398,25 @@ def make(ctx: Any, dep: dict, seat: dict, *, custodian: str, now: str, claim: Op
         if who == joiner:
             audit.append({"step": f"request_seat_{tier}", "skipped": got.get("skipped", False),
                           "tx_hash": got.get("tx_hash", "")})
-    confirm(ctx, dep, seat, pair, custodian=custodian, now=now, key=key)
+    confirm(ctx, dep, seat, pair, custodian=custodian, now=now, key=key, only=only)
     return uuid, channel, key, audit
 
 
-def _naming(seat: dict, pair: tuple) -> dict:
-    return {**seat, "request_book": pair[0], "request_channel": pair[1]}
+def _name(ctx: Any, dep: dict, seat: dict, pair: tuple, *, now: str, only: Optional[tuple]) -> None:
+    """Their seat names `pair` (`only`: as `make` takes it)."""
+    file_seat(ctx.stack, dep, {**seat, "request_book": pair[0], "request_channel": pair[1]}, signer=ctx.signer, now=now,
+              **({"only": only} if only else {}))
 
 
-def confirm(ctx: Any, dep: dict, seat: dict, pair: tuple, *, custodian: str, now: str, key: Optional[bytes] = None) -> None:
+def confirm(ctx: Any, dep: dict, seat: dict, pair: tuple, *, custodian: str, now: str, key: Optional[bytes] = None,
+            only: Optional[tuple] = None) -> None:
     """The record still names this book, and the escrow still holds this key. What another writer dropped is put back; a record
     that names another book, or another key, stops the join."""
     joiner = seat["operator_address"]
     try:
         there = recorded(ctx, dep, joiner, custodian)
         if there is None:
-            file_seat(ctx.stack, dep, _naming(seat, pair), signer=ctx.signer, now=now)
+            _name(ctx, dep, seat, pair, now=now, only=only)
             there = recorded(ctx, dep, joiner, custodian)
         kept = _raw(ctx.stack).settle_escrow(pair[0], key) if key is not None else None
     except SeatRefused:

@@ -64,23 +64,33 @@ def request_book_view(ctx: Any, deployment: Any) -> tuple:
     return ledger, chain
 
 
-def unexplained_for(ctx: Any, deployment: Any, address: str) -> list[int]:
-    """The custodian's channels `address` writes to that no record explains. RAISES when that cannot be told. Somebody who
-    writes nowhere costs one read; a channel somebody else configures is no book of this archive, whoever is on it."""
+def unexplained_for(ctx: Any, deployment: Any, address: str, *, named: Any = ()) -> list[int]:
+    """The custodian's channels `address` writes to that no record explains, without the ones in `named` (what each of those
+    is has been said already). RAISES when that cannot be told. The shared request book needs no record, the deployment names
+    it: somebody who writes nowhere else costs a few reads, and neither the ledger nor every channel is looked through. A
+    channel somebody else configures is no book of this archive, whoever is on it."""
     from ..seat_record import _raw  # noqa: PLC0415
-    mb = _raw(ctx.stack).mnembook
-    if not any(address in mb.channel_actants(int(ch)) for ch, _role in mb.books_for_address(address) or []):
+    shared = deployment.get("custodian_request_channel") if isinstance(deployment, dict) else None
+    mb, said = _raw(ctx.stack).mnembook, {str(c) for c in (*named, shared) if c is not None}
+    if not any(str(ch) not in said and address in mb.channel_actants(int(ch))
+               for ch, _role in mb.books_for_address(address) or []):
         return []
     ledger, chain = request_book_view(ctx, deployment)
     listed = {b["channel"] for b in ledger.operator_request_books()}
-    return [row["channel"] for row in chain.unexplained(listed) if address in row["writers"]]
+    return [row["channel"] for row in chain.unexplained(listed, writer=address) if str(row["channel"]) not in said]
 
 
 @tool(CHECK)
-def check_request_books(ctx: Any, *, deployment: Any = None) -> dict:
+def check_request_books(ctx: Any, *, deployment: Any = None, turning_on: bool = False) -> dict:
     """`{status, records, unexplained}`. `records`: every seat that names an own request book, with the `problem` the
-    record or the chain shows, or None. `unexplained`: the custodian's channels no record accounts for, to look at by
-    hand. `status` is `ok` when no record has a problem and nothing is unexplained, else `attention`."""
+    record or the chain shows, or None, and `reader_missing` when the archive's own reading service is not on that book:
+    `grant` that address `listener` on the channel. `unexplained`: the custodian's channels no record accounts for, to look at by
+    hand. `status` is `ok` when no record has a problem and nothing is unexplained, else `attention`.
+
+    `turning_on`: a hosted archive is about to give new joiners a request book of their own. Adds `reader`, the address of the
+    reading service this hand knows, and `blockers`, why it may not yet: the home key every book key is escrowed under is
+    classical (then a book of one's own protects nothing), no reading service is set, or a
+    record is wrong."""
     ledger, chain, routed = _open(ctx, CHECK, deployment)
     if routed:
         return routed
@@ -89,7 +99,18 @@ def check_request_books(ctx: Any, *, deployment: Any = None) -> dict:
         loose = chain.unexplained({r["request_channel"] for r in records})
     except Exception as exc:  # noqa: BLE001
         return _unread(CHECK, exc)
-    return {"tool": CHECK, "status": "attention" if loose or any(r["problem"] for r in records) else "ok",
+    more = {}
+    if turning_on is not False:
+        from bootstrap.home_move import home_not_post_quantum  # noqa: PLC0415
+
+        from ..seat_record import _raw  # noqa: PLC0415
+        why = home_not_post_quantum(_raw(ctx.stack))
+        unread = chain.reader_problem or (None if chain.reader else "this toolbox is not told which address the console "
+                                          "reads with (MNEM_REQUEST_BOOK_READER): nobody would see a new operator's asks")
+        more = {"reader": chain.reader, "blockers": [w for w in (why, unread) if w] + [
+            f"the record of {r['operator_address']}: {r['problem'] or 'the service that reads the request books is not on it'}"
+            for r in records if r["problem"] or r.get("reader_missing")]}
+    return {"tool": CHECK, **more, "status": "attention" if loose or more.get("blockers") or chain.reader_problem or any(r["problem"] or r.get("reader_missing") for r in records) else "ok",
             "records": records, "unexplained": loose}
 
 

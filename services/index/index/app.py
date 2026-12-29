@@ -170,6 +170,7 @@ def create_app(authorizer: Any, resolver: Any, *, upload_spool: Any = None,
                acl_status: Any = None, integrity_status: Any = None,
                routing_guard: Any = None, metrics: Any = None,
                metrics_report: Any = None, require_list_auth: bool = False,
+               open_list_books: "frozenset[str]" = frozenset(),
                principal_resolver: Any = None, head_provider: Any = None,
                trusted_principal_lane: bool = False) -> FastAPI:
     """`metrics` (Stage 3): a `metrics.MetricsRecorder`. When wired, every book-scoped handler counts its
@@ -482,7 +483,9 @@ def create_app(authorizer: Any, resolver: Any, *, upload_spool: Any = None,
         for riding one route: a second gate is a second thing to keep in step. The routing pre-gate
         (`_routed`), then ACCEPT-BOTH: a request carrying the signed `X-Mnem-Token` + `X-Mnem-Delegation`
         pair is verified and listener-checked; one without them is served as legacy and counted
-        (`<metric>_unsigned`) unless `require_list_auth` refuses it. Every refusal is the same 403 with no
+        (`<metric>_unsigned`) unless `require_list_auth` refuses it. `open_list_books` are the exceptions to
+        that: books an operator named as still listed unsigned, because a caller of theirs cannot sign yet.
+        A signed request for such a book is judged like any other. Every refusal is the same 403 with no
         reason, so the gate cannot be used to learn why."""
         _routed(book_uuid)
         signed = x_mnem_token is not None and x_mnem_delegation is not None
@@ -493,6 +496,14 @@ def create_app(authorizer: Any, resolver: Any, *, upload_spool: Any = None,
             try:
                 token = RequestToken(**json.loads(x_mnem_token))
                 delegation = Delegation(**json.loads(x_mnem_delegation))
+                if not (type(token.ts) is int and type(delegation.expiry) is int
+                        and all(isinstance(v, str) for v in (token.book, token.kuri, token.nonce, token.signature,
+                                                             delegation.address, delegation.device_pub,
+                                                             delegation.signature))):
+                    raise ValueError("a field of the wrong type")
+                for v in (token.book, token.kuri, token.nonce, token.signature, delegation.address,
+                          delegation.device_pub, delegation.signature):
+                    v.encode("utf-8")           # a lone surrogate is signed by nobody, and would fail later as a 500
             except Exception:  # noqa: BLE001 — malformed auth header is a denial, not a 500
                 if metrics is not None:
                     metrics.record(book_uuid, metric, False)
@@ -504,9 +515,9 @@ def create_app(authorizer: Any, resolver: Any, *, upload_spool: Any = None,
             if metrics is not None:
                 metrics.record(book_uuid, metric, True)
         else:
-            if require_list_auth:
-                if metrics is not None:
-                    metrics.record(book_uuid, metric, False)
+            if require_list_auth and book_uuid not in open_list_books:
+                if metrics is not None:         # its own class: an operator sees who the switch still cuts off
+                    metrics.record(book_uuid, f"{metric}_unsigned", False)
                 raise HTTPException(status_code=403, detail="not authorized")
             if metrics is not None:
                 metrics.record(book_uuid, f"{metric}_unsigned", True)   # accept-both: watch this drain

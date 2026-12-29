@@ -21,7 +21,7 @@ from typing import Optional
 
 import yaml
 
-from .gcprender import GcpSettings, names
+from .gcprender import INDEX_QUEUE, GcpSettings, names
 from .manifest import REPO_ROOT
 
 SERVICES = REPO_ROOT / "services"
@@ -91,9 +91,22 @@ class BuildError(RuntimeError):
     """A deploy folder could not be assembled or did not pass its checks; nothing was deployed."""
 
 
-def index_env(deployment: str, s: GcpSettings) -> dict:
+def index_pusher(data: Path) -> Optional[str]:
+    """The one address whose access reports this archive's index takes: its watcher's. None: it has no cloud watcher."""
+    from . import found
+    try:
+        return found.runtime_address(data)
+    except (found.FoundError, ValueError) as e:
+        raise BuildError(str(e)) from None
+
+
+def index_env(deployment: str, s: GcpSettings, pusher: Optional[str] = None) -> dict:
+    """`pusher` (`index_pusher`): without the queue the index has no report routes at all; without the address it
+    refuses every report."""
     n = names(deployment, s)
-    return {"INDEX_METRICS": "1",
+    return {**({"INDEX_TASKS_QUEUE": INDEX_QUEUE, "INDEX_TASKS_LOCATION": s.region, "INDEX_TRUSTED_PUSHERS": pusher}
+               if pusher else {}),
+            "INDEX_METRICS": "1",
             "INDEX_CAPABILITY_KEY_SECRET": n["capability"],
             "SECRETS_PROJECT": s.project,
             "INDEX_DATASTORE_NAMESPACE": deployment,
@@ -137,13 +150,14 @@ CODE_ROOT_MARKER = "SYSTEM_CODE_ROOT.json"
 
 
 def assemble(dest: Path, *, deployment: str, settings: GcpSettings, services: Optional[Path] = None,
-             code_root: Optional[dict] = None) -> Path:
+             code_root: Optional[dict] = None, pusher: Optional[str] = None) -> Path:
     """(Re)build `dest/default` and `dest/index`. Deterministic: the same arann and settings give the same
     files, so an apply's fingerprint of what it deploys is stable.
 
     `services` is the `services/` folder to read: this checkout's by default; a POPULATED index (PR I2) passes the
     `services/` of its code book's head, cloned, so the build reads that tree and nothing else. `code_root`
-    (`{code_book, root_kuri, commit, content_id}`) is then written into the index folder as CODE_ROOT_MARKER."""
+    (`{code_book, root_kuri, commit, content_id}`) is then written into the index folder as CODE_ROOT_MARKER.
+    `pusher` is `index_pusher` of the archive's data folder."""
     dest = Path(dest)
     services = SERVICES if services is None else Path(services)
     if dest.exists():
@@ -165,7 +179,7 @@ def assemble(dest: Path, *, deployment: str, settings: GcpSettings, services: Op
     if not isinstance(base, dict) or "entrypoint" not in base:
         raise BuildError("services/index/deploy/app.yaml is not the index's App Engine descriptor")
     base.update({"service": "index", "service_account": sa,
-                 "env_variables": {**(base.get("env_variables") or {}), **index_env(deployment, settings)}})
+                 "env_variables": {**(base.get("env_variables") or {}), **index_env(deployment, settings, pusher)}})
     _write(i / "app.yaml", yaml.safe_dump(base, sort_keys=True))
     _write(i / ".gcloudignore", ".gcloudignore\n__pycache__/\n*.pyc\ntests/\n")
     shutil.copyfile(services / "index" / "deploy" / "requirements-appengine.txt", i / "requirements.txt")

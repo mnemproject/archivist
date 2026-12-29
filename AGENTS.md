@@ -25,9 +25,14 @@ place to change them.
    `arann/arann upgrade <deployment> --rollback --yes`. For a checkout with no deployment, use
    `python3 ops/update.py --apply --yes` (undo with `--rollback --yes`). They can also review and apply it in the
    Archivist UI, under **Updates**. Never pass `--allow-unverified`, and never turn on `--auto nightly`, unless they
-   say so in those words. Deploying to Google Cloud costs money, so name the project when you ask.
+   say so in those words. These commands are the same in a downloaded copy (the zip: no `.git`, a `RELEASE.json`):
+   each version is its own folder beside the last, and after an update use the new folder. There, add the `--to <latest>
+   --pin <pin>` that `ops/update.py --json` showed to its `--apply --yes`, so exactly that release is installed; read its
+   `warnings` out to the person. If the plan or the result says a service was kept on the program it runs, tell them.
+   Deploying to Google Cloud costs money, so name the project when you ask.
 5. Never update in the middle of a chain write, an upload or a running migration. Finish or stop it first. A chain
-   RUNTIME upgrade is never part of this: it is a sudo act and the person's.
+   RUNTIME upgrade is never part of this: it is a sudo act and the person's. When the check says "chain upgrade
+   available", tell them both commits and stop there.
 6. If the check can't reach the remote, say so and carry on.
 
 ## Versions
@@ -79,6 +84,19 @@ https://github.com/mnemproject/archivist/issues. Never to `mnemproject/mnem-arch
 - Chain writes are signed by the person's keys. Show exactly what will be signed, and act only on their word.
 - Sudo is the person's own key, kept in their own custody (a Ledger device is recommended). Never hold it in a
   service, a file or an environment variable, and never sign a sudo call without their explicit yes.
+  ONE EXCEPTION (the owner's decision, 27 December 2026): a NEW cloud archive made with one key
+  (`arann chain init --one-key`, `authority: single` in its records) has its custodian as sudo, like a hosted
+  tenant. That key is held in the person's own Secret Manager as a mounted file, for the custodian toolbox alone,
+  and only once an encrypted backup is recorded. The recovery words themselves never go up, a local archive is
+  never made this way, and an existing one is never changed to it.
+- When something waits for the person in their custodian console (a request to approve, somebody joining, a deployment), open
+  it in the app's browser panel at that very page, bring the panel to the front, and say in one line what they are deciding.
+  The console's address is on the Archivist's page (`Open custodian console`). Where there is no browser panel, give the
+  link. Opening it is all you do: never choose Approve or Decline, in the page or through its
+  API, never type a password or a code, never read out what a
+  sign-in page shows. If it asks them to sign in, say so and wait.
+- Asked "what can I do?", read `services/physical/physical/console/scenarios.json`, offer the ideas that fit the archive's
+  state, and say plainly which are not built (`state` is `idea`).
 - Skills for operating an archive are in `skills/`; `README.md` maps the repo.
 
 ## Publishing

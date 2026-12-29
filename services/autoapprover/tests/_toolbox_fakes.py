@@ -9,6 +9,7 @@ inventory's `list_projects()` feeds the tool's membership gate. Build a ToolCont
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 from custodian_toolbox import ToolContext
@@ -27,6 +28,7 @@ class FakeInventory:
         self._projects = list(projects)
         self.channel_id = channel_id
         self.registrations: list[dict] = []
+        self.seat_notes: dict = {}
         self.namespaces = list(namespaces)      # active namespace_registrations (NS2a resolves against these)
 
     def list_namespace_registrations(self, *_, include_retired=False, **__):
@@ -37,6 +39,12 @@ class FakeInventory:
 
     def list_book_registrations(self, project_uuid=None):  # noqa: ARG002 — the fake keeps one flat ledger
         return list(self.registrations)
+
+    def file_temporary_seats(self, recs, **_):
+        self.seat_notes = {**self.seat_notes, **{r["uuid"]: dict(r) for r in recs}}
+
+    def list_temporary_seats(self, channel_id):
+        return [r for r in self.seat_notes.values() if r["channel_id"] == channel_id and r["status"] == "open"]
 
 
 class FakeCreateStack:
@@ -125,6 +133,9 @@ class FakeNamespaceBook:
             self.pending.append(path)
         return "kuri", path
 
+    def file_records(self, records, *, signer):
+        return [self.file_record(yobj, path, signer=signer)[1] for yobj, path in records]
+
     def list_records(self, folder, *, where=None):
         return [dict(r) for p, r in sorted(self.records.items()) if p.startswith(f"/{folder}/")]
 
@@ -190,7 +201,7 @@ def toolbox_ctx(projects=(), *, signer: Any = None, namespaces=()) -> ToolContex
     stack = FakeCreateStack(FakeInventory(projects, namespaces=[{"path": p, "channel_id": c, "status": "active",
                                                                  "book_uuid": f"bk-ns{c}"}
                                                                 for p, c in namespaces]))
-    signer = signer or object()
+    signer = signer or SimpleNamespace(ss58_address="5Custodian")   # a real signer has an address
     stack.mnembook = FakeNamespaceChain(stack.calls, [c for _p, c in namespaces],
                                         configurator=getattr(signer, "ss58_address", signer))
     return ToolContext(stack=stack, signer=signer)

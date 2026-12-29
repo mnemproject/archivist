@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import urllib.error
+import weakref
 
 import pytest
 
@@ -43,7 +44,8 @@ class Signer:
     ss58_address = "op"
 
 
-TOOL = os.path.join(_REPO, "ops", "codebook-dev.py")
+TOOL = os.path.join(_REPO, "ops", "codebook-dev.py")               # what a person starts
+PROGRAM = os.path.join(_REPO, "ops", "_codebook_dev.py")           # what it loads
 KILAI = os.path.join(_REPO, "ops", "kilai.py")
 
 
@@ -104,7 +106,7 @@ class Book:
 
 @pytest.fixture
 def tool():
-    return _load(TOOL)
+    return _load(PROGRAM)
 
 
 @pytest.fixture
@@ -1406,19 +1408,25 @@ def relay(book, tmp_path, monkeypatch):
            "MNEM_KEYRING_PATH": str(tmp_path / "demo-throwaway-keyring.json"),
            "PYTHONDONTWRITEBYTECODE": "1"}
     d = tmp_path / "work"
+    heard = _tells_when_loading(tmp_path / "tells")
 
     def run(cmd, *args, stop_at=None, presses=()):
         if cmd == "start":
             args = ("--deployment", "demo", "--vault", vault, "--book", "BK", "--channel", str(CID), *args)
         if cmd == "finish":
             args = ("--plan", PLAN, "--build", BUILD, "-m", "Demo build", *args)
-        p = subprocess.Popen([sys.executable, TOOL, cmd, "--to", str(d), "--allow-dirty-toolchain", *args], env=env,
+        heard.unlink(missing_ok=True)
+        path = os.pathsep.join(filter(None, [str(heard.parent), env.get("PYTHONPATH")]))
+        p = subprocess.Popen([sys.executable, TOOL, cmd, "--to", str(d), "--allow-dirty-toolchain", *args],
+                             env={**env, "PYTHONPATH": path} if presses else env,
                              cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                              start_new_session=True,                    # and Ctrl-C heard, as in a terminal: a test
                              preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))   # run may ignore it
         if stop_at:
             assert server.reached.wait(60)
             os.killpg(p.pid, signal.SIGINT)                             # as a terminal does: to all of them at once
+        if presses:                                                     # before this, Python itself answers a press
+            _wait_for(heard, p)
         for n, wait in enumerate(presses):
             time.sleep(wait)
             try:
@@ -1432,6 +1440,24 @@ def relay(book, tmp_path, monkeypatch):
 
     yield SimpleNamespace(run=run, server=server, dir=d, address=address, words=words)
     server.server.shutdown()
+
+
+def _tells_when_loading(folder):
+    """A stand-in for `argparse`, the first module the program imports: it leaves a file, then hands over to the real
+    one. The file is there only once the program runs, and so once Ctrl-C is its own to answer."""
+    folder.mkdir()
+    heard = folder / "loading"
+    (folder / "argparse.py").write_text(f"import sys\nopen({str(heard)!r}, 'a').close()\n"
+                                        f"sys.path.remove({str(folder)!r})\ndel sys.modules['argparse']\n"
+                                        f"import argparse\n")
+    return heard
+
+
+def _wait_for(path, p, seconds=60):
+    end = time.monotonic() + seconds
+    while not path.exists():
+        assert p.poll() is None and time.monotonic() < end, f"it never began to load the program (exit {p.poll()})"
+        time.sleep(0.005)
 
 
 def _ready_over_relay(relay):
@@ -1485,18 +1511,18 @@ def test_ctrl_c_in_a_terminal_reaches_the_answer(relay, step, code, says):
     assert err.count("STOPPED") == 1, err                                # one answer, not one from each process
 
 
-@pytest.mark.parametrize("moments", [[(0.1,), (0.25,), (0.45,)], [(0.7,), (1.0,), (1.5,)],
+@pytest.mark.parametrize("moments", [[(0.0,), (0.1,), (0.25,), (0.45,)], [(0.7,), (1.0,), (1.5,)],
                                      [(0.3, 0.02), (0.6, 0.1), (1.2, 0.3)]])
 def test_an_early_press_is_never_lost(book, relay, moments):
-    """While the processes start, import and open the clone. The relay prepares the call only after the press, so every
-    press here comes before the signed call, however fast or slow this machine is."""
+    """While the program loads, starts the other processes and opens the clone; the moments count from when it begins to
+    load. The relay prepares the call only after the press, so every press here comes before the signed call, however
+    fast or slow this machine is. A press while Python itself still starts is not the program's to answer; the one just
+    after it, while the program is compiled, has its own test below."""
     d, base = _ready_over_relay(relay), book.root
     for presses in moments:
         relay.server.pressed.clear()
         relay.server.fail["prepare"] = "wait for the press"
         rc, _out, err = relay.run("push", "--digest", d, presses=presses)
-        if rc == -signal.SIGINT and "codebook-dev" not in err and "STOPPED" not in err:
-            continue                                                    # Python itself had not started yet
         assert rc == 130 and "This run sent nothing" in err and "Traceback" not in err, (presses, rc, err)
         assert err.count("STOPPED") == 1, (presses, err)
     assert "submit-prepared" not in relay.server.posts and book.root == base
@@ -1526,6 +1552,35 @@ def test_a_press_python_dropped_still_stops_the_push(book, tool, ready, tmp_path
     rc = bound(tool, ["--stop-note", str(note), "push", "--to", str(ready), "--digest", d])
     assert rc == tool.INTERRUPTED and "This run sent nothing" in capsys.readouterr().err
     assert book.root == before and not state(ready).get("started")
+
+
+def _press_that_python_drops():
+    """The press arrives inside a weakref's callback, as it can during any import. Python cannot raise from there."""
+    class Thing:
+        pass
+    thing = Thing()
+    ref = weakref.ref(thing, lambda _ref: os.kill(os.getpid(), signal.SIGINT))
+    del thing
+    assert ref() is None
+
+
+@pytest.mark.parametrize("where", ["the bound process", "its parent"])
+def test_a_press_python_dropped_is_answered_without_its_traceback(book, tool, ready, capsys, monkeypatch, where):
+    assert finish(tool, ready) == 0
+    d, before, printed, ran = digest(capsys.readouterr().out), book.root, [], []
+    monkeypatch.setattr(sys, "unraisablehook", printed.append)          # Python's own prints a traceback
+    monkeypatch.setattr(tool.subprocess, "call", lambda *_a, **_k: ran.append(1) or 0)
+    handler, args = signal.getsignal(signal.SIGINT), ["push", "--to", str(ready), "--digest", d]
+    target, name = (KilaiLocal, "_sync_out") if where == "the bound process" else (tool, "as_operator")
+    real = getattr(target, name)
+    monkeypatch.setattr(target, name, lambda *a, **k: (_press_that_python_drops(), real(*a, **k))[1])
+    try:
+        signal.signal(signal.SIGINT, signal.default_int_handler)        # as in a terminal
+        rc = bound(tool, args) if where == "the bound process" else tool.main(args, ends=True)
+    finally:
+        signal.signal(signal.SIGINT, handler)
+    assert rc == tool.INTERRUPTED and "This run sent nothing" in capsys.readouterr().err
+    assert not printed and not ran and book.root == before and not state(ready).get("started")
 
 
 def test_a_press_during_the_parents_own_git_is_a_stop_and_not_a_refusal(tool, ready, capsys, monkeypatch):
@@ -1570,10 +1625,29 @@ def test_a_press_while_the_tool_imports_gets_a_plain_answer(tmp_path):
     assert p.returncode == 130 and p.stderr.strip() == "STOPPED by Ctrl-C. This run sent nothing."
 
 
+def test_a_press_while_the_program_is_compiled_gets_a_plain_answer(tmp_path):
+    """Python compiles a whole script before it runs a line of it. The press comes at that moment, wherever the program
+    is: it must not be in the file that is started, or nothing of ours could answer."""
+    code = (f"import os, runpy, signal, sys, time\n"
+            f"def compiled(event, args):\n"
+            f"    if event == 'compile' and isinstance(args[0], bytes) and b'def cmd_push(' in args[0]:\n"
+            f"        print('pressed', flush=True)\n"
+            f"        os.kill(os.getpid(), signal.SIGINT)\n"
+            f"        time.sleep(5)\n"
+            f"sys.addaudithook(compiled)\n"
+            f"sys.argv = [{TOOL!r}, '--help']\n"
+            f"runpy.run_path({TOOL!r}, run_name='__main__')\n")
+    p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=tmp_path,
+                       env={**os.environ, "PYTHONPYCACHEPREFIX": str(tmp_path / "none")},     # so it is compiled
+                       preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+    assert p.stdout == "pressed\n", (p.stdout, p.stderr)
+    assert p.returncode == 130 and p.stderr.strip() == "STOPPED by Ctrl-C. This run sent nothing."
+
+
 def test_a_press_inside_an_exec_does_not_replace_the_answer(tmp_path):
     """Python would kill itself with SIGINT at exit, and the answer 130 would arrive as 254."""
     code = (f"import importlib.util, os, signal\n"
-            f"spec = importlib.util.spec_from_file_location('t', {TOOL!r})\n"
+            f"spec = importlib.util.spec_from_file_location('t', {PROGRAM!r})\n"
             f"t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)\n"
             f"signal.signal(signal.SIGINT, t.PRESSED.heard)\n"
             f"try:\n    exec('import time; os.kill(os.getpid(), signal.SIGINT); time.sleep(5)')\n"

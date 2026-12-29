@@ -1,0 +1,394 @@
+{
+ "not-connected": {
+  "format": "arann-disk-copies/1",
+  "deployment": "demo",
+  "ready": false,
+  "disks": [],
+  "now": null,
+  "problem": null,
+  "your_turn": {
+   "why": "Set up a hard disk of yours. This only shows the disks it finds and the commands to run; it erases nothing by itself. Setting up a disk does erase it, so you run that yourself.",
+   "command": "arann copies demo setup"
+  },
+  "note": "This computer does not know yet where to copy your archive from. Connecting it changes nothing on any disk.",
+  "before_yes": null,
+  "cost_usd_estimate": null
+ },
+ "no-disk": {
+  "format": "arann-disk-copies/1",
+  "deployment": "demo",
+  "ready": true,
+  "disks": [],
+  "now": null,
+  "problem": null,
+  "your_turn": {
+   "why": "Set up a hard disk of yours. This only shows the disks it finds and the commands to run; it erases nothing by itself. Setting up a disk does erase it, so you run that yourself.",
+   "command": "arann copies demo setup"
+  },
+  "note": "The first copy is about 5.4 GB. Google charges for reading it out, about US$0.60. Copies after it take only what is new.",
+  "before_yes": null,
+  "cost_usd_estimate": 0.6
+ },
+ "first-copy": {
+  "format": "arann-disk-copies/1",
+  "deployment": "demo",
+  "ready": true,
+  "disks": [
+   {
+    "volume": "DEM-S2-V001",
+    "label": "DEM-S2-V001 (Portable, 5.00 TB)",
+    "state": "connected",
+    "last_copy": null,
+    "complete": false,
+    "behind_blocks": null,
+    "free_gb": 4200.0,
+    "used_gb": 800.0,
+    "actions": [
+     "copy"
+    ]
+   }
+  ],
+  "now": null,
+  "problem": null,
+  "your_turn": null,
+  "note": "The first copy is about 5.4 GB. Google charges for reading it out, about US$0.60. Copies after it take only what is new.",
+  "before_yes": "Your chain stops for a moment first, while its history is saved, and starts again by itself. The first time can take some minutes.",
+  "cost_usd_estimate": 0.6
+ },
+ "connected": {
+  "format": "arann-disk-copies/1",
+  "deployment": "demo",
+  "ready": true,
+  "disks": [
+   {
+    "volume": "DEM-S2-V001",
+    "label": "DEM-S2-V001 (Portable, 5.00 TB)",
+    "state": "connected",
+    "last_copy": "2026-02-02T10:00:00Z",
+    "complete": true,
+    "behind_blocks": 600,
+    "free_gb": 4200.0,
+    "used_gb": 800.0,
+    "actions": [
+     "copy"
+    ]
+   }
+  ],
+  "now": null,
+  "problem": null,
+  "your_turn": null,
+  "note": "Each disk is encrypted, and holds your files and your chain's history as they were at its last copy. Keep it somewhere else, and unlock it only to copy.",
+  "before_yes": "Your chain stops for a moment first, while its history is saved, and starts again by itself. The first time can take some minutes.",
+  "cost_usd_estimate": null
+ },
+ "no-history": {
+  "format": "arann-disk-copies/1",
+  "deployment": "demo",
+  "ready": true,
+  "disks": [
+   {
+    "volume": "DEM-S2-V001",
+    "label": "DEM-S2-V001 (Portable, 5.00 TB)",
+    "state": "connected",
+    "last_copy": "2026-02-02T10:00:00Z",
+    "complete": false,
+    "behind_blocks": null,
+    "free_gb": 4200.0,
+    "used_gb": 800.0,
+    "actions": [
+     "copy"
+    ]
+   }
+  ],
+  "now": null,
+  "problem": {
+   "what": "Your files are copied, but not all of your chain's history: the chain node has no room to write it out.",
+   "lost": "Nothing is lost. Your archive is only read, and what is already on the disk stays there.",
+   "next": "Do this, then copy again.",
+   "command": "arann copies demo copy DEM-S2-V001 --yes"
+  },
+  "your_turn": null,
+  "note": "Your files are on your disk, but your chain's own history is not: the chain node has no room to write it out. Do not treat this as your only backup.",
+  "before_yes": "Your chain stops for a moment first, while its history is saved, and starts again by itself. The first time can take some minutes.",
+  "cost_usd_estimate": null
+ },
+ "locked": {
+  "format": "arann-disk-copies/1",
+  "deployment": "demo",
+  "ready": true,
+  "disks": [
+   {
+    "volume": "DEM-S2-V001",
+    "label": "DEM-S2-V001 (Portable, 5.00 TB)",
+    "state": "locked",
+    "last_copy": "2026-02-02T10:00:00Z",
+    "complete": true,
+    "behind_blocks": 600,
+    "free_gb": null,
+    "used_gb": null,
+    "actions": []
+   }
+  ],
+  "now": null,
+  "problem": null,
+  "your_turn": {
+   "why": "DEM-S2-V001 is connected but locked. This shows the command that unlocks it; nothing on it is erased.",
+   "command": "arann copies demo setup"
+  },
+  "note": "Each disk is encrypted, and holds your files and your chain's history as they were at its last copy. Keep it somewhere else, and unlock it only to copy.",
+  "before_yes": null,
+  "cost_usd_estimate": null
+ },
+ "away": {
+  "format": "arann-disk-copies/1",
+  "deployment": "demo",
+  "ready": true,
+  "disks": [
+   {
+    "volume": "DEM-S2-V001",
+    "label": "DEM-S2-V001 (Portable, 5.00 TB)",
+    "state": "away",
+    "last_copy": "2026-02-02T10:00:00Z",
+    "complete": true,
+    "behind_blocks": 600,
+    "free_gb": null,
+    "used_gb": null,
+    "actions": []
+   }
+  ],
+  "now": null,
+  "problem": null,
+  "your_turn": null,
+  "note": "Each disk is encrypted, and holds your files and your chain's history as they were at its last copy. Keep it somewhere else, and unlock it only to copy.",
+  "before_yes": null,
+  "cost_usd_estimate": null
+ },
+ "copying": {
+  "format": "arann-disk-copies/1",
+  "deployment": "demo",
+  "ready": true,
+  "disks": [
+   {
+    "volume": "DEM-S2-V001",
+    "label": "DEM-S2-V001 (Portable, 5.00 TB)",
+    "state": "connected",
+    "last_copy": "2026-02-02T10:00:00Z",
+    "complete": false,
+    "behind_blocks": 600,
+    "free_gb": 4200.0,
+    "used_gb": 800.0,
+    "actions": []
+   }
+  ],
+  "now": {
+   "volume": "DEM-S2-V001",
+   "doing": "Copying your files",
+   "done": 1200000000,
+   "of": 5400000000,
+   "started_at": "2026-02-03T10:00:00+00:00"
+  },
+  "problem": null,
+  "your_turn": null,
+  "note": "The last copy did not finish. What is on the disk is safe; copy again to finish it.",
+  "before_yes": null,
+  "cost_usd_estimate": null
+ },
+ "cut-off": {
+  "format": "arann-disk-copies/1",
+  "deployment": "demo",
+  "ready": true,
+  "disks": [
+   {
+    "volume": "DEM-S2-V001",
+    "label": "DEM-S2-V001 (Portable, 5.00 TB)",
+    "state": "connected",
+    "last_copy": "2026-02-02T10:00:00Z",
+    "complete": false,
+    "behind_blocks": 600,
+    "free_gb": 4200.0,
+    "used_gb": 800.0,
+    "actions": [
+     "copy"
+    ]
+   }
+  ],
+  "now": null,
+  "problem": {
+   "what": "The copy onto DEM-S2-V001 was cut off before it finished.",
+   "lost": "Nothing is lost. Your archive is only read, and what is already on the disk stays there.",
+   "next": "Copy again. It carries on from where it stopped.",
+   "command": "arann copies demo copy DEM-S2-V001 --yes"
+  },
+  "your_turn": null,
+  "note": "The last copy did not finish. What is on the disk is safe; copy again to finish it.",
+  "before_yes": "Your chain stops for a moment first, while its history is saved, and starts again by itself. The first time can take some minutes.",
+  "cost_usd_estimate": null
+ },
+ "full": {
+  "format": "arann-disk-copies/1",
+  "deployment": "demo",
+  "ready": true,
+  "disks": [
+   {
+    "volume": "DEM-S2-V001",
+    "label": "DEM-S2-V001 (Portable, 5.00 TB)",
+    "state": "connected",
+    "last_copy": "2026-02-02T10:00:00Z",
+    "complete": false,
+    "behind_blocks": 600,
+    "free_gb": 1.0,
+    "used_gb": 4999.0,
+    "actions": []
+   }
+  ],
+  "now": null,
+  "problem": null,
+  "your_turn": {
+   "why": "DEM-S2-V001 is full. Set up one more disk, and the copy goes on there.",
+   "command": "arann copies demo setup"
+  },
+  "note": "The last copy did not finish. What is on the disk is safe; copy again to finish it.",
+  "before_yes": null,
+  "cost_usd_estimate": null
+ },
+ "paused": {
+  "format": "arann-disk-copies/1",
+  "deployment": "demo",
+  "ready": true,
+  "disks": [
+   {
+    "volume": "DEM-S2-V001",
+    "label": "DEM-S2-V001 (Portable, 5.00 TB)",
+    "state": "connected",
+    "last_copy": "2026-02-02T10:00:00Z",
+    "complete": true,
+    "behind_blocks": 600,
+    "free_gb": 4200.0,
+    "used_gb": 800.0,
+    "actions": []
+   }
+  ],
+  "now": null,
+  "problem": null,
+  "your_turn": null,
+  "note": "Your archive is paused, so nothing can be copied now. Resume it first.",
+  "before_yes": null,
+  "cost_usd_estimate": null
+ },
+ "grant-missing": {
+  "format": "arann-disk-copies/1",
+  "deployment": "demo",
+  "ready": true,
+  "disks": [
+   {
+    "volume": "DEM-S2-V001",
+    "label": "DEM-S2-V001 (Portable, 5.00 TB)",
+    "state": "connected",
+    "last_copy": "2026-02-02T10:00:00Z",
+    "complete": false,
+    "behind_blocks": null,
+    "free_gb": 4200.0,
+    "used_gb": 800.0,
+    "actions": [
+     "copy"
+    ]
+   }
+  ],
+  "now": null,
+  "problem": {
+   "what": "Your files are copied, but not all of your chain's history: this archive was installed before its chain node could save the history, and needs one small permission for it. Run apply once, then copy again.",
+   "lost": "Nothing is lost. Your archive is only read, and what is already on the disk stays there.",
+   "next": "Do this, then copy again.",
+   "command": "arann apply demo --only chain-node"
+  },
+  "your_turn": null,
+  "note": "Your files are on your disk, but your chain's own history is not: this archive was installed before its chain node could save the history, and needs one small permission for it. Run apply once, then copy again. Do not treat this as your only backup.",
+  "before_yes": "Your chain stops for a moment first, while its history is saved, and starts again by itself. The first time can take some minutes.",
+  "cost_usd_estimate": null
+ },
+ "saving-history": {
+  "format": "arann-disk-copies/1",
+  "deployment": "demo",
+  "ready": true,
+  "disks": [
+   {
+    "volume": "DEM-S2-V001",
+    "label": "DEM-S2-V001 (Portable, 5.00 TB)",
+    "state": "connected",
+    "last_copy": "2026-02-02T10:00:00Z",
+    "complete": false,
+    "behind_blocks": 600,
+    "free_gb": 4200.0,
+    "used_gb": 800.0,
+    "actions": []
+   }
+  ],
+  "now": {
+   "volume": "DEM-S2-V001",
+   "doing": "Saving your chain's history (the chain stops for a moment)",
+   "done": 0,
+   "of": 0,
+   "started_at": "2026-02-03T10:00:00+00:00"
+  },
+  "problem": null,
+  "your_turn": null,
+  "note": "The last copy did not finish. What is on the disk is safe; copy again to finish it.",
+  "before_yes": null,
+  "cost_usd_estimate": null
+ },
+ "chain-may-be-stopped": {
+  "format": "arann-disk-copies/1",
+  "deployment": "demo",
+  "ready": true,
+  "disks": [
+   {
+    "volume": "DEM-S2-V001",
+    "label": "DEM-S2-V001 (Portable, 5.00 TB)",
+    "state": "connected",
+    "last_copy": "2026-02-02T10:00:00Z",
+    "complete": false,
+    "behind_blocks": 600,
+    "free_gb": 4200.0,
+    "used_gb": 800.0,
+    "actions": [
+     "copy"
+    ]
+   }
+  ],
+  "now": null,
+  "problem": {
+   "what": "YOUR CHAIN MAY BE STOPPED. Its history was being saved, and then the chain did not carry on within 7 minutes: it does not answer (ConnectionRefusedError).",
+   "lost": "Nothing is lost, and nothing was copied. The chain's own disk was only read.",
+   "next": "Start the chain again with this, wait two minutes, then copy again.",
+   "command": "gcloud compute ssh arann-demo-node-1 --zone asia-southeast1-b --project arann-demo-1 --tunnel-through-iap --command 'sudo systemctl restart mnem-node'"
+  },
+  "your_turn": null,
+  "note": "The last copy did not finish. What is on the disk is safe; copy again to finish it.",
+  "before_yes": "Your chain stops for a moment first, while its history is saved, and starts again by itself. The first time can take some minutes.",
+  "cost_usd_estimate": null
+ },
+ "upgrading": {
+  "format": "arann-disk-copies/1",
+  "deployment": "demo",
+  "ready": true,
+  "disks": [
+   {
+    "volume": "DEM-S2-V001",
+    "label": "DEM-S2-V001 (Portable, 5.00 TB)",
+    "state": "connected",
+    "last_copy": "2026-02-02T10:00:00Z",
+    "complete": true,
+    "behind_blocks": 600,
+    "free_gb": 4200.0,
+    "used_gb": 800.0,
+    "actions": []
+   }
+  ],
+  "now": null,
+  "problem": null,
+  "your_turn": null,
+  "note": "Your chain is in the middle of an upgrade. Finish that first; then you can copy.",
+  "before_yes": null,
+  "cost_usd_estimate": null
+ }
+}

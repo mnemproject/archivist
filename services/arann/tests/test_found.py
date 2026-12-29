@@ -199,7 +199,31 @@ def test_drop_placeholder_keeps_only_real_books(tmp_path):
         ring.key_for("inventory")
 
 
-def test_reset_removes_the_chain_db_and_founding_state_and_moves_keys_aside(tmp_path):
+def test_reset_sets_this_foundings_vault_keyring_aside_and_no_other(tmp_path, monkeypatch):
+    """Found live: a founding stopped half way left its keys in the vault, and the next one refused over them."""
+    from content.keyring import KeyRing
+    from content.vault import vault_path
+    monkeypatch.setenv("MNEM_VAULT", str(tmp_path / "vault"))
+    places = found.Places(tmp_path / "data")
+    places.keys_dir.mkdir(parents=True)
+    KeyRing({"inventory": b"\x01" * 32}).save(str(places.keyring("home")))
+    ours, other = (vault_path(who="custodian", deployment="home", purpose="keyring", identity=ident) for ident in ("custodian--ours", "custodian--other"))
+    for path, key in ((ours, b"\x01"), (other, b"\x02")):
+        found.Path(path).parent.mkdir(parents=True)
+        KeyRing({"inventory": key * 32}).save(str(path))
+    torn = found.Path(vault_path(who="custodian", deployment="home", purpose="keyring", identity="custodian--a-torn"))
+    torn.parent.mkdir(parents=True)
+    torn.write_text('{"keys": ')                                    # another identity's, unreadable: the reset still finishes
+    done = found.reset_founding(tmp_path / "data", tmp_path / "chain", "arann_home")
+    assert torn.read_text() == '{"keys": ' and any(str(torn) in d and "could not be read" in d for d in done)
+    assert not places.keys_dir.exists()                             # the last step ran
+    assert not found.Path(ours).exists() and KeyRing.load(str(other)).key_for("inventory") == b"\x02" * 32
+    aside, = found.Path(ours).parent.glob("*.before-reset-*")
+    assert KeyRing.load(str(aside)).key_for("inventory") == b"\x01" * 32 and any(str(aside) in d for d in done)
+    KeyRing({"inventory": b"\x03" * 32}).save(str(ours))           # the next founding's
+
+
+def test_reset_removes_the_chain_db_and_founding_state_and_moves_keys_aside(tmp_path, monkeypatch):
     chain_root = tmp_path / "chain"
     db = chain_root / "chains" / "arann_home" / "db"
     db.mkdir(parents=True)
@@ -209,6 +233,7 @@ def test_reset_removes_the_chain_db_and_founding_state_and_moves_keys_aside(tmp_
     places.index_db.write_text("x")
     places.keys_dir.mkdir()
     (places.keys_dir / "home-custodian-keyring.json").write_text("{}")
+    monkeypatch.setenv("MNEM_VAULT", str(tmp_path / "vault"))
     found.reset_founding(tmp_path, chain_root, "arann_home")
     assert not db.exists() and not places.started.exists() and not places.index_db.exists()
     assert (chain_root / "spec.raw.json").exists()                     # the person's spec stays

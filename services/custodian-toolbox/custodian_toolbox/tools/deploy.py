@@ -508,7 +508,8 @@ def deploy_service(*, runner: Callable[[list[str]], Any], fleet: Any = None,
                    expected_source_roots: Optional[dict] = None,
                    kilai_factory: Optional[Callable[[], Any]] = None,
                    asked_params: Optional[Any] = None,
-                   system_state: Optional[Callable[[], dict]] = None) -> dict:
+                   system_state: Optional[Callable[[], dict]] = None,
+                   build_home: Optional["BuildHome"] = None, reserved_services: tuple = ()) -> dict:
     """Deploy a service on the platform the (already-approved) request names — Cloud Run or App Engine —
     AND FILE ITS `cloudrun_service` RECORD, as ONE operation.
 
@@ -597,6 +598,22 @@ def deploy_service(*, runner: Callable[[list[str]], Any], fleet: Any = None,
     # `media`) deploys from its own code book (or none) and is not touched.
     # AND ON WHERE IT RUNS: a target that IS a populated system service's filed placement (project, service name,
     # region) deploys only from that service's own code book, so an image or another book cannot replace it there.
+    _refuse_bad_name(service)
+    # AN ARCHIVE'S OWN SERVICES ARE NEVER A TARGET, whatever was approved: they hold its keys and its data, and people's
+    # services share their project on a self-hosted archive. By name, before anything is read: the account check below
+    # sees nothing when its read fails.
+    if service in reserved_services:
+        raise ValueError(f"{service!r} is one of this archive's own services, so nothing else can be deployed under that name. "
+                         f"Refused; ask again with another name.")
+    if build_home is not None and platform != DEFAULT_DEPLOY_PLATFORM:
+        raise ValueError(f"this archive deploys people's services to Cloud Run only, not {platform!r}: its App Engine app is the "
+                         f"console's own. Refused.")
+    if build_home is not None and (dep_dir or (is_source if is_source is not None else _looks_like_source(image_or_source or ""))):
+        # a path in an ask is a path on THIS machine, where the archive's keys are mounted: built, it would be in the image
+        raise ValueError("this archive builds people's services from a code book only, never from a folder an ask names. Refused.")
+    if build_home is not None and code_book and image_or_source:
+        # the record would say the image came from that code book, and nothing here can know that
+        raise ValueError("an ask names a code book to build, or an image to run, not both. Refused.")
     # THE TARGET is where the deploy will land: on the spec path the spec owns the placement, and a request may omit
     # project and region (`_refuse_spec_path_ask` refuses one that differs), so the spec's are the target's. Looked
     # up first (a read of the inventory, no clone) so the placement check sees the project the deploy will use.
@@ -632,7 +649,7 @@ def deploy_service(*, runner: Callable[[list[str]], Any], fleet: Any = None,
             expected_root=expected_root, expected_source_roots=expected_source_roots,
             allowed_regions=allowed_regions, allowed_service_accounts=allowed_service_accounts, owner=owner,
             request=request, state_book=state_book, secrets_ref=secrets_ref, commissioned_by=commissioned_by,
-            committed_at=committed_at, deliver_deployment=deliver_deployment)
+            committed_at=committed_at, deliver_deployment=deliver_deployment, build_home=build_home)
     if rollback_to:
         raise ValueError(
             f"rollback_to applies only to a service deployed from a spec ({service!r} has none) — a params-path "
@@ -698,6 +715,7 @@ def deploy_service(*, runner: Callable[[list[str]], Any], fleet: Any = None,
     #
     # An explicit `dep_dir`/`image_or_source` still wins, so the two-step flow (fork, then deploy with the
     # dir it returned) is unchanged for callers already doing it.
+    root_kuri: Optional[str] = None
     if code_book and not dep_dir and not image_or_source:
         if kilai is None:
             raise ValueError(
@@ -712,7 +730,7 @@ def deploy_service(*, runner: Callable[[list[str]], Any], fleet: Any = None,
         # the instance with a fresh clone per attempt.
         checkout = fork_codebook(kilai=kilai, origin_book=code_book, origin_channel=int(code_channel),
                                  as_name=f"deploy-{service}-{str(code_book)[:8]}")
-        dep_dir = checkout.get("dep_dir")
+        dep_dir, root_kuri = checkout.get("dep_dir"), checkout.get("root_kuri")
         if not dep_dir:
             raise ValueError(
                 f"cloning code book {code_book!r} returned no dep_dir — the checkout did not land, and "
@@ -760,8 +778,16 @@ def deploy_service(*, runner: Callable[[list[str]], Any], fleet: Any = None,
     # bending that contract to carry an audit shape would put a toolbox concern inside the archivist's
     # commission seam.
     audit: dict = {}
+    from_source = is_source if is_source is not None else _looks_like_source(image_or_source or "")
 
     def _provision() -> dict:
+        argv, built = cloud_run_argv, None
+        if platform == "cloud_run" and build_home is not None and from_source:
+            # built first, as the account that holds nothing but builds; Cloud Run is then given the image by its digest
+            built = _build_at_home(runner=runner, home=build_home, source_dir=image_or_source, service=service,
+                                   project=project, region=region, root_kuri=root_kuri)
+            argv = deploy_argv(service=service, project=project, region=region, image_or_source=built["image"], sa=sa,
+                               env=env, secrets=secrets, vpc=vpc, is_source=False)
         if platform == "app_engine":
             audit.update(_deploy_appengine(service=service, project=project, ae_env=ae_env,
                                            dep_dir=dep_dir or image_or_source, secrets=secrets,
@@ -773,7 +799,9 @@ def deploy_service(*, runner: Callable[[list[str]], Any], fleet: Any = None,
             # re-file, which is the two-step this whole routing exists to avoid.
             return {"provider_ref": service, "endpoint": audit.get("url") or None,
                     "ae_version": audit.get("version") or None}
-        audit.update(_deploy_cloud_run(runner=runner, service=service, argv=cloud_run_argv))
+        audit.update(_deploy_cloud_run(runner=runner, service=service, argv=argv))
+        if built:
+            audit["build"] = built
         return {"provider_ref": service, "endpoint": audit.get("url") or None}
 
     record = _commission_service(
@@ -1619,6 +1647,7 @@ def describe_service_target(*, fleet: Any = None, probe: Optional[Callable[[list
         raise ValueError(f"platform={platform!r} not in {DEPLOY_PLATFORMS}")
     if not service:
         raise ValueError("describe_service_target needs a service name")
+    _refuse_bad_name(service)
     if fleet is None:
         raise ValueError(
             "describe_service_target has no `fleet` seam, so it cannot read the service's record — and "
@@ -2009,8 +2038,71 @@ def normalize_digest(value: Any) -> Optional[str]:
     return tail if _DIGEST_RE.fullmatch(tail) else None
 
 
-def build_image_repo(*, region: str, project: str, service: str) -> str:
-    return f"{region}-docker.pkg.dev/{project}/{BUILD_REPO}/{service}"
+@dataclass(frozen=True)
+class BuildHome:
+    """Where people's code is BUILT, when an archive keeps that apart from its own builds (a self-hosted one does: its
+    services and people's share one Google project). A Dockerfile runs whatever its author wrote, and can act as the
+    account the build runs as; so that account, the bucket its source goes to and the repository its images go to are
+    used for nothing else. Without one, builds run as the project's default, as before."""
+    account: str      # the build's own service account
+    repo: str         # an Artifact Registry repository in the deploy's region and project
+    staging: str      # gs://<bucket>/<prefix>
+
+    @classmethod
+    def from_env(cls, e: dict) -> Optional["BuildHome"]:
+        got = {k: str(e.get(k) or "").strip() for k in ("CHAIN_BUILD_SA", "CHAIN_BUILD_REPO", "CHAIN_BUILD_STAGING")}
+        if not any(got.values()):
+            return None
+        lacks = [k for k, v in got.items() if not v]
+        if lacks:                      # half a home would send people's builds to the default account: never
+            raise ValueError(f"this archive names only a part of where people's services are built ({', '.join(lacks)} "
+                             f"is missing), so nothing is built or deployed")
+        return cls(account=got["CHAIN_BUILD_SA"], repo=got["CHAIN_BUILD_REPO"], staging=got["CHAIN_BUILD_STAGING"])
+
+
+#: A home's build ends before the session stops waiting for the hand (540 s): the hand does one thing at a time, and a build
+#: left running would hold up everything the custodian does.
+HOME_BUILD_TIMEOUT = "420s"
+
+
+def buildpacks_config(*, tag: str, service_account: str, project: str) -> dict:
+    """The Cloud Build config for a source with no Dockerfile: Google's buildpacks, as `gcloud builds submit --pack`
+    writes it (PURE), but NOT on the `cloudbuild` network: there a build may ask for the token of the account it runs as,
+    and these run people's own scripts."""
+    pack = {"name": "gcr.io/k8s-skaffold/pack", "entrypoint": "pack"}
+    return {"steps": [{**pack, "args": ["config", "default-builder", "gcr.io/buildpacks/builder:latest"]},
+                      {**pack, "args": ["build", tag]}],
+            "images": [tag], "options": {"logging": "CLOUD_LOGGING_ONLY"}, "timeout": HOME_BUILD_TIMEOUT,
+            "serviceAccount": f"projects/{project}/serviceAccounts/{service_account}"}
+
+
+def _build_at_home(*, runner: Callable[[list[str]], Any], home: BuildHome, source_dir: str, service: str, project: str,
+                   region: str, root_kuri: Optional[str]) -> dict:
+    """Build a source directory as `home`'s account and return `{image, digest, tag}`, the image by its digest. The root
+    Dockerfile when there is one, else buildpacks: what `gcloud run deploy --source` does."""
+    import tempfile  # noqa: PLC0415
+    import uuid  # noqa: PLC0415
+    tag = build_tag(region=region, project=project, service=service, root_kuri=root_kuri or uuid.uuid4().hex, repo=home.repo)
+    if os.path.isfile(os.path.join(source_dir, "Dockerfile")):
+        cfg = build_config(context=".", dockerfile="Dockerfile", tag=tag, root_kuri=root_kuri or "unknown", version=None,
+                           service_account=f"projects/{project}/serviceAccounts/{home.account}")
+        cfg["timeout"] = HOME_BUILD_TIMEOUT
+    else:
+        cfg = buildpacks_config(tag=tag, service_account=home.account, project=project)
+    fd, cfg_path = tempfile.mkstemp(prefix=f"cloudbuild-{service}-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=1)
+        digest = digest_from_build(runner(build_submit_argv(source_dir=source_dir, config_path=cfg_path, project=project,
+                                                            staging=home.staging)), tag)
+    finally:
+        os.unlink(cfg_path)
+    return {"image": f"{build_image_repo(region=region, project=project, service=service, repo=home.repo)}@{digest}",
+            "digest": digest, "tag": tag}
+
+
+def build_image_repo(*, region: str, project: str, service: str, repo: str = BUILD_REPO) -> str:
+    return f"{region}-docker.pkg.dev/{project}/{repo}/{service}"
 
 
 def release_of(root_kuri: str, version: Optional[str]) -> str:
@@ -2020,13 +2112,13 @@ def release_of(root_kuri: str, version: Optional[str]) -> str:
     return f"{version}@{root_kuri}" if version else root_kuri
 
 
-def build_tag(*, region: str, project: str, service: str, root_kuri: str) -> str:
+def build_tag(*, region: str, project: str, service: str, root_kuri: str, repo: str = BUILD_REPO) -> str:
     """`<region>-docker.pkg.dev/<project>/cloud-run-source-deploy/<service>:<short root>` — a TAG for humans
     browsing the registry; the deploy never uses it (it deploys the build's digest)."""
     short = _TAG_CHARS_RE.sub("", str(root_kuri or ""))[-12:]
     if not short:
         raise ValueError(f"cannot tag a build of root {root_kuri!r} — it has no tag-safe characters")
-    return f"{build_image_repo(region=region, project=project, service=service)}:{short}"
+    return f"{build_image_repo(region=region, project=project, service=service, repo=repo)}:{short}"
 
 
 def source_label(product: str, what: str) -> str:
@@ -2079,7 +2171,7 @@ def build_config(*, context: str, dockerfile: str, tag: str, root_kuri: str,
 
 
 def build_submit_argv(*, source_dir: str, config_path: str, project: str,
-                      ignore_file: Optional[str] = None) -> list[str]:
+                      ignore_file: Optional[str] = None, staging: Optional[str] = None) -> list[str]:
     """`gcloud builds submit <checkout> --config <generated> --project <p>` (PURE). `--format=json` makes the
     finished Build resource the answer, which is where the status and digest are read from.
     `--suppress-logs` only DROPS the streamed log: gcloud still tails the GCS log bucket unless the build's
@@ -2096,6 +2188,8 @@ def build_submit_argv(*, source_dir: str, config_path: str, project: str,
             "--suppress-logs", "--quiet", "--format=json"]
     if ignore_file:
         argv += ["--ignore-file", ignore_file]
+    if staging:                                    # a build home's own bucket, never the project's shared one
+        argv += ["--gcs-source-staging-dir", staging]
     return argv
 
 
@@ -2583,7 +2677,8 @@ def _place_source(*, dep_dir: str, subdir: str, src_dir: str, product: str) -> s
 
 def _build_from_codebook(*, runner: Callable[[list[str]], Any], kilai: Any, spec: dict, service: str,
                          project: str, region: str, expected_root: Optional[str] = None,
-                         fleet: Any = None, expected_source_roots: Optional[dict] = None) -> dict:
+                         fleet: Any = None, expected_source_roots: Optional[dict] = None,
+                         home: Optional[BuildHome] = None) -> dict:
     """Clone the spec's codebook HEAD (the `fork_codebook`/kilai seam — kilai stays the only way a codebook
     reaches disk), write the generated Cloud Build config beside the checkout, submit it through `runner`, and
     return `{digest, image, tag, root_kuri, version, release, config, argv}`. v1 builds the head only: building
@@ -2668,15 +2763,16 @@ def _build_from_codebook(*, runner: Callable[[list[str]], Any], kilai: Any, spec
     for product, src in checked.items():
         _place_source(dep_dir=dep_dir, subdir=src["subdir"], src_dir=src["dep_dir"], product=product)
     release_sources = {p: release_of(s["root_kuri"], s["version"]) for p, s in checked.items()}
-    tag = build_tag(region=region, project=project, service=service, root_kuri=root_kuri)
-    # TODO(services V2 follow-up): run the build as a NAMED build account, not the project's default Cloud
-    # Build SA. Neither source is clean today: the spec's `cloud.service_account` is the RUNTIME identity
-    # (giving it Cloud Build + Artifact Registry writer rights widens what the running service holds), and
-    # `DeployConfig` carries no dedicated build SA. `build_config(service_account=…)` already emits the
-    # field; wire it once one of those exists (a spec `build.service_account`, or a hand-config build SA).
+    repo = home.repo if home else BUILD_REPO
+    tag = build_tag(region=region, project=project, service=service, root_kuri=root_kuri, repo=repo)
+    # Without a build home (see BuildHome) the build runs as the project's default Cloud Build account. The spec's
+    # `cloud.service_account` is no answer to that: it is the RUNTIME identity, and must not gain a build's rights.
     cfg = build_config(context=context, dockerfile=dockerfile, tag=tag, root_kuri=root_kuri, version=version,
+                       service_account=f"projects/{project}/serviceAccounts/{home.account}" if home else None,
                        sources={p: {"root_kuri": s["root_kuri"], "version": s["version"]}
                                 for p, s in checked.items()})
+    if home:
+        cfg["timeout"] = HOME_BUILD_TIMEOUT
     scratch = os.path.dirname(os.path.abspath(dep_dir)) or None
     fd, cfg_path = tempfile.mkstemp(prefix=f"cloudbuild-{service}-", suffix=".json", dir=scratch)
     ignore_path = None
@@ -2689,7 +2785,7 @@ def _build_from_codebook(*, runner: Callable[[list[str]], Any], kilai: Any, spec
             ifd, ignore_path = tempfile.mkstemp(prefix=f"gcloudignore-{service}-", dir=scratch)
             os.close(ifd)
         argv = build_submit_argv(source_dir=dep_dir, config_path=cfg_path, project=project,
-                                 ignore_file=ignore_path)
+                                 ignore_file=ignore_path, staging=home.staging if home else None)
         digest = digest_from_build(runner(argv), tag)
     finally:
         for path in (cfg_path, ignore_path):
@@ -2698,7 +2794,7 @@ def _build_from_codebook(*, runner: Callable[[list[str]], Any], kilai: Any, spec
                     os.unlink(path)
                 except OSError:
                     pass
-    image = f"{build_image_repo(region=region, project=project, service=service)}@{digest}"
+    image = f"{build_image_repo(region=region, project=project, service=service, repo=repo)}@{digest}"
     out = {"digest": digest, "image": image, "tag": tag, "root_kuri": root_kuri, "version": version,
            "release": release_of(root_kuri, version), "config": cfg, "argv": argv}
     if checked:
@@ -2719,7 +2815,8 @@ def _deploy_from_spec(*, spec: dict, runner: Callable[[list[str]], Any], fleet: 
                       state_book: Optional[str], secrets_ref: Optional[str], commissioned_by: Optional[str],
                       committed_at: Optional[str],
                       deliver_deployment: Optional[Callable[[dict], Any]],
-                      expected_source_roots: Optional[dict] = None) -> dict:
+                      expected_source_roots: Optional[dict] = None,
+                      build_home: Optional[BuildHome] = None) -> dict:
     """Apply `spec` to Cloud Run and file the observed record, as ONE commission (S2 steps 1–5).
 
     Returns the audit with `status` `done` (the read-back matches the spec both ways) or `failed` (it does
@@ -2798,7 +2895,7 @@ def _deploy_from_spec(*, spec: dict, runner: Callable[[list[str]], Any], fleet: 
                                      (kilai_factory() if kilai_factory is not None else None),
                                      spec=spec, service=service, project=project, region=region,
                                      expected_root=expected_root, fleet=fleet,
-                                     expected_source_roots=expected_source_roots)
+                                     expected_source_roots=expected_source_roots, home=build_home)
         image, release = build["image"], build["release"]
     digest = normalize_digest(image)
     # What build this revision runs (S2): set as env, so /version answers it. One merged config feeds both the
@@ -3009,7 +3106,7 @@ def _deploy_service_tool(ctx: Any, **params: Any) -> dict:
     # spec, and a rollback or an image-pinned spec clones nothing — so the 501-raising `live_kilai` is built
     # only when a build actually needs it.
     stray = [k for k in ("allowed_regions", "allowed_service_accounts", "probe", "kilai_factory",
-                         "asked_params", "system_state") if k in params]
+                         "asked_params", "system_state", "build_home", "reserved_services") if k in params]
     if stray:
         raise ValueError(f"deploy_service params {stray} are the hand's own configuration, never an ask's")
     fleet = live_fleet(cfg, ctx)
@@ -3021,6 +3118,7 @@ def _deploy_service_tool(ctx: Any, **params: Any) -> dict:
                           probe=live_probe_runner(),
                           allowed_regions=cfg.deploy_regions or None,
                           allowed_service_accounts=cfg.deploy_service_accounts or None,
+                          build_home=cfg.build_home, reserved_services=cfg.reserved_services,
                           deliver_deployment=getattr(ctx, "deliver_deployment", None),
                           # a populated system service deploys only its code book's head (PR I2)
                           system_state=_system_state_of(ctx, fleet, params.get("code_book"), params.get("service")),
@@ -3210,6 +3308,9 @@ class DeployConfig:
     # name the defaults too (the hand has no CHAIN_DEPLOY_REGION / CHAIN_DEPLOY_SA of its own).
     deploy_regions: tuple = ()
     deploy_service_accounts: tuple = ()
+    # Names no deploy may take: the archive's own services, where people's share their project (self-hosted).
+    reserved_services: tuple = ()
+    build_home: Optional[BuildHome] = None
 
     @classmethod
     def from_env(cls, env: Optional[dict] = None) -> "DeployConfig":
@@ -3219,7 +3320,21 @@ class DeployConfig:
                    inventory_channel_id=e.get("MNEM_INVENTORY_CHANNEL", ""),
                    hand_identity=e.get("MNEM_HAND_IDENTITY", ""),
                    deploy_regions=_csv(e.get("CHAIN_DEPLOY_REGIONS", "")),
-                   deploy_service_accounts=_csv(e.get("CHAIN_DEPLOY_SERVICE_ACCOUNTS", "")))
+                   deploy_service_accounts=_csv(e.get("CHAIN_DEPLOY_SERVICE_ACCOUNTS", "")),
+                   reserved_services=_csv(e.get("CHAIN_DEPLOY_RESERVED_SERVICES", "")),
+                   build_home=BuildHome.from_env(e))
+
+
+#: What Cloud Run and App Engine take as a service's name. gcloud's SERVICE argument takes more: a whole resource path or
+#: address, which it resolves to the short name, and anything beginning with a dash, which it reads as a flag.
+_SERVICE_NAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def _refuse_bad_name(service: Any) -> None:
+    """A name comes from the ask, and goes on a gcloud command line: only a plain one does, before anything is read."""
+    if not isinstance(service, str) or not _SERVICE_NAME.fullmatch(service):
+        raise ValueError(f"{str(service)[:80]!r} is not a service name: use lower-case letters, digits and dashes, starting and "
+                         f"ending with a letter or a digit, 63 at most. Refused.")
 
 
 def _csv(raw: str) -> tuple:

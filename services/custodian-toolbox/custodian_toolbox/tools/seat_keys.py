@@ -505,6 +505,28 @@ def own_row(people: Any, person: Any, address: str) -> Optional[dict]:
     return row
 
 
+def owned_by(people: Any, machine: dict, handle: Optional[str]) -> bool:
+    """True when a `machine` record's OWNER is the person `handle`: named by that handle, by one since merged into it
+    (`directory_merge_people` leaves the machine records as they were), or by an address of theirs, whatever its status.
+    From 1.3.0 `person` is only the key the record is filed under, so it says nothing here. An owner that cannot be told
+    (two copies that disagree, a department, an address that leads to no one) is not this person. A failed read raises."""
+    from content import directory_machine as dm  # noqa: PLC0415
+
+    from .directory_address_kind import canonical  # noqa: PLC0415
+    owner = dm.owner_of(machine)
+    if not handle or owner is None or owner[0] not in ("person", "handle"):
+        return False
+    if owner[0] == "person":
+        key = canonical(owner[1])
+        row = people.resolve(key) if key else None
+        return row is not None and row["handle"] == handle
+    named, seen = owner[1], set()
+    while named and named != handle and named not in seen:
+        seen.add(named)
+        named = people.merged_into(named)
+    return named == handle
+
+
 def identity_refusal(people: Any, records: list, address: str) -> tuple:
     """`(refusal_or_None, kind)` for `address` (see `identity_refusal_coded` for the refusal's `REFUSAL_FINAL` code); `kind` is "agent", "machine" or "person" ("" when refused before it
     is known). Whose address is it, and is that someone ACTIVE NOW?
@@ -514,7 +536,8 @@ def identity_refusal(people: Any, records: list, address: str) -> tuple:
       * an address of a machine: the machine and the address must be active, and the machine's person active. A machine
         address with a row of its OWN in the identity (every seat gives it one) is judged by that row, so revoking the
         person's FIRST address, which their machine records are filed under, does not take their other machines'
-        access. One with no row (a `register_machine` bundle) is judged by the first address, which vouched for it;
+        access. One with no row (a `register_machine` bundle) is judged by the first address, which vouched for it.
+        Every live machine listing it must also be OWNED by that person (`owned_by`), not only filed under their address;
       * otherwise a person's own address in the identity directory: the address row `active` (not `pending`,
         `revoked` or `rotated`) and the person `active` (not `suspended` or `revoked`).
 
@@ -575,16 +598,24 @@ def identity_refusal_coded(people: Any, records: list, address: str) -> tuple:
         if len(persons) != 1:
             return f"{address} is claimed by more than one person's machine", "machine", "machine_claimed_twice"
         first = people.resolve(person) if own is not None and isinstance(person, str) else None
+
+        def unless_owned_by(handle: Optional[str]) -> tuple:
+            """The last check, so that a standing that is not active (which may be final) is said before this."""
+            if all(owned_by(people, m, handle) for m in live):
+                return None, "machine", None
+            return (f"{address} is on a live machine filed under one person's address and owned by another", "machine",
+                    "machine_claimed_twice")
+
         if first is None:                       # no row of its own, or a record that names nobody listed
             why = person_refusal(person, "the machine's person")
-            return (why[0], "machine", why[1]) if why else (None, "machine", None)
+            return (why[0], "machine", why[1]) if why else unless_owned_by(people.resolve(person).get("handle"))
         if first.get("handle") != own.get("handle"):
             return (f"{address} belongs to one person in the identity directory and to another by its machine record",
                     "machine", "machine_claimed_twice")
         standing = own["identity"].get("status", "active")
         if standing != "active":
             return f"{address}'s person is {standing}, not active", "machine", _status_code(standing)
-        return None, "machine", None
+        return unless_owned_by(own.get("handle"))
     who = people.resolve(address)
     if who is None:
         return f"{address} is not an address of any identity in this directory", "", "identity_unlisted"

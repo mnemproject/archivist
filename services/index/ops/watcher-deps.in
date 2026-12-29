@@ -1,0 +1,6 @@
+# What push-watcher.py and the packages it runs with (content, mnembook, index.acl_projection, mnem-core) import.
+# mnem-core itself comes from services/_wheels, by its own hash.
+substrate-interface>=1.7
+blake3>=0.4
+cryptography>=50
+certifi>=2024

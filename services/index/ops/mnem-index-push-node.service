@@ -1,0 +1,63 @@
+# mnem-watcher, written by arann (services/index/ops/mnem-index-push-node.service). Changes here are overwritten.
+# The index watcher on a self-hosted archive's chain node: no Docker, one process, the runtime key in memory only.
+# mnem-index-push.service is the Docker form that hosted tenants use; a node has one or the other, never both.
+[Unit]
+Description=mnem index watcher (keeps the archive's index up to date)
+After=network-online.target mnem-node.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=mnem-watcher
+Group=mnem-watcher
+# settings only (names and public values); the key is read from Secret Manager by the launcher, never set here
+EnvironmentFile=/opt/mnem-watcher/current/env
+ExecStart=/usr/bin/python3 -I -B /opt/mnem-watcher/current/app/watcher-launch.py
+Restart=always
+RestartSec=10
+TimeoutStopSec=20
+# holds the lock file that allows one watcher at a time
+StateDirectory=mnem-index-push
+StateDirectoryMode=0700
+UMask=0077
+
+# the key never reaches a disk: no core dump, no swap
+LimitCORE=0
+MemorySwapMax=0
+
+# the chain node comes first on this machine
+MemoryMax=1G
+CPUWeight=50
+OOMScoreAdjust=500
+TasksMax=64
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+# the chain, its keystore and the node's own files
+InaccessiblePaths=-/var/lib/mnem -/opt/mnem
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

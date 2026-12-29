@@ -12,6 +12,14 @@ def _no_machine_ports(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_deployments(monkeypatch, tmp_path_factory):
+    """No test may read or change the person's own deployments: `~/.mnem-archivist` is an empty folder here. Without it
+    a test of a made-up `home` read the real one on a Mac that has it, and failed only in the nightly, which has none.
+    A test that makes deployments sets ARANN_HOME itself, after this."""
+    monkeypatch.setenv("ARANN_HOME", str(tmp_path_factory.mktemp("no-deployments")))
+
+
+@pytest.fixture(autouse=True)
 def _no_network_version_checks(monkeypatch):
     """`arann apply` checks an App Engine version over HTTPS; no test may reach the internet doing so."""
     from arann import gcpapply

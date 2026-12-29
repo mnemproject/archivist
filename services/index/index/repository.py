@@ -786,12 +786,29 @@ class Repository(Protocol):
         ...
 
 
+#: a book change the watcher reported and the index has not filed yet: the kind of its row is this and the reported root, so
+#: that one change is cleared without touching another. Kept with the alarms (`first_seen` = since when), but it is ordinary for a few seconds, so it is no alarm of `/integrity/status`: `projection_status` says it.
+ADOPT_WAITING = "adopt_waiting "
+ADOPT_LATE_SECONDS = 600
+
+
+def projection_status(repo: "Repository", now: float) -> dict:
+    """The `GET /projection/status` payload: does what the watcher reports reach the paths people look up? The reports answer
+    200 as soon as they are queued, so a queue that leads nowhere looked well from every side (2026-12-28)."""
+    rows = [r for r in repo.integrity_alarms() if r["kind"].startswith(ADOPT_WAITING)]
+    oldest = int(max((now - r["first_seen"] for r in rows), default=0))
+    ok = oldest <= ADOPT_LATE_SECONDS
+    books = len({r["book_uuid"] for r in rows})
+    return {"ok": ok, "waiting": books, "oldest_seconds": max(0, oldest),
+            "reason": "ok" if ok else f"{books} book(s) changed and are not filed, the oldest for {oldest // 60} minutes"}
+
+
 def integrity_status(repo: "Repository") -> dict:
     """The `GET /integrity/status` payload over a repository — the infra-loop probe beside `/acl/status`
     (same contract: always 200; `ok: false` IS the alert signal). `ok` is false while ANY unresolved
     alarm exists; each alarm names the book, channel, root, and missing kuri so the custodian can act
     (restore the bytes, or re-anchor a good root) without grepping the watcher's journal."""
-    alarms = repo.integrity_alarms()
+    alarms = [r for r in repo.integrity_alarms() if not r["kind"].startswith(ADOPT_WAITING)]
     return {"ok": not alarms,
             "reason": "ok" if not alarms else
             f"{len(alarms)} unresolved integrity alarm(s): anchored content missing from the store "

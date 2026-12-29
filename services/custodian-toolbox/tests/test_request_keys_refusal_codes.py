@@ -87,6 +87,20 @@ def test_machine_claimed_by_two_persons_may_recover(w):
     assert code_of(w.run(LAPTOP)) == "machine_claimed_twice" and w.run(LAPTOP)["final"] is False
 
 
+def test_a_machine_filed_under_ones_address_but_owned_by_another_gets_no_key(w):
+    """`person` is only the key a machine is filed under: `owner.handle` says whose it is."""
+    w.people.rows[STRANGER] = ("active", "active")
+    whose = {a: w.people.resolve(a)["handle"] for a in (ASHA_ROOT, STRANGER)}
+    seat(w, LAPTOP)
+    laptop = machine(ASHA_ROOT, "laptop", [(LAPTOP, "active")])
+    w.people.merged_into = lambda _handle: None
+    w.records = [{**laptop, "owner": {"handle": whose[STRANGER]}}]
+    out = w.run(LAPTOP)
+    assert code_of(out) == "machine_claimed_twice" and out["final"] is False and w.deliverer.calls == []
+    w.records = [{**laptop, "owner": {"handle": whose[ASHA_ROOT]}}]
+    assert w.run(LAPTOP)["status"] == "delivered"
+
+
 def test_no_seat_now_is_final(w):
     seat(w, ASHA_ROOT)
     w.chain.actants[8].remove(ASHA_ROOT)

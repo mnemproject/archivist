@@ -52,6 +52,8 @@ def seat_answer_rebuild_in(ctx: Any, *, packet: dict, custodian: str, deployment
         raise SeatRefused("seat_answer_rebuild refuses: this seat used an invite, and its grants are not recorded "
                           "where a rebuild can read them, so the rebuilt answer would leave the person without those "
                           "keys. Nothing was written. (A known limit of this step.)")
+    from ..own_request_book import refuse_rotated  # noqa: PLC0415
+    refuse_rotated(ctx.stack, deployment, joiner, custodian)      # its book is still there, and the packet may be a thief's
     st = seat_status_in(ctx, request_uuid=request_uuid, joiner=joiner, deployment=deployment,
                         packet_available=True, index_url=index_url or deployment.get("index_url"))
     if st["state"] != "landed" or st.get("errors"):

@@ -457,6 +457,6 @@ def test_wait_for_gives_up_at_the_deadline_and_passes_real_errors_through():
 
 
 def test_the_signers_are_the_words_keys():
-    sudo, val, new = ho._signers(PHRASE, 2)
+    sudo, val, new = ho._signers(PHRASE, 2, SUDO)
     assert sudo.ss58_address == SUDO and val.ss58_address == K2.validator_address == new.account
     assert isinstance(val, Keypair) and new.aura == K2.aura_public

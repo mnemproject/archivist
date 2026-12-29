@@ -139,7 +139,7 @@ def test_find_grants_leaves_walks_the_keyring_subtree_and_returns_every_leaf(mon
         f"/keyring/reader/d7/65/{proj}": [{"path": reader, "kuri": "kuri-READER", "is_folder": False}],
     }
     monkeypatch.setattr(ops, "_list_folder",
-                        lambda _index, _book, folder: tree.get(folder, []))
+                        lambda _index, _book, folder, sign=None: tree.get(folder, []))
 
     # every leaf for THIS book, in merge order (flat first, then grouped sorted); the other book's leaf is
     # not returned. No leaf is dropped — a "prefer the grouped leaf" pick would lose the flat one's grants.
@@ -153,7 +153,7 @@ def test_find_grants_leaves_resolves_a_legacy_flat_only_book_and_reports_nothing
     ops = _load_ops()
     flat = f"/keyring/{BOOK}.yobj"
     tree = {"/keyring": [{"path": flat, "kuri": "kuri-FLAT", "is_folder": False}]}
-    monkeypatch.setattr(ops, "_list_folder", lambda _i, _b, folder: tree.get(folder, []))
+    monkeypatch.setattr(ops, "_list_folder", lambda _i, _b, folder, sign=None: tree.get(folder, []))
     assert ops._find_grants_leaves("https://index", "pb", BOOK) == [(flat, "kuri-FLAT")]
     assert ops._find_grants_leaves("https://index", "pb", "c0000000-2222-4000-8000-000000000000") == []
 
@@ -201,7 +201,7 @@ def ck(monkeypatch, tmp_path):
     ops = _load_ops()
     from content import keygrants
     leaf = f"/keyring/{BOOK}.yobj"
-    monkeypatch.setattr(ops, "_find_grants_leaves", lambda _i, _pb, _b: [(leaf, "kuri-FLAT")])
+    monkeypatch.setattr(ops, "_find_grants_leaves", lambda _i, _pb, _b, sign=None: [(leaf, "kuri-FLAT")])
     monkeypatch.setattr(ops, "_post", lambda _url, _body: (200, {"capability": "cap"}))
     monkeypatch.setattr(ops, "_get", lambda _url, _headers: b'{"grants": {}}')
     monkeypatch.setattr(keygrants, "merge_grants", lambda _leaves, _book: {"stub": True})
@@ -279,3 +279,22 @@ def test_print_key_help_says_it_prints_a_secret(ck, capsys):
     with pytest.raises(SystemExit):
         ops.main(["--help"])
     assert "PRINTS A SECRET" in " ".join(capsys.readouterr().out.split())
+
+
+def test_main_signs_the_walk_of_its_own_principal_book(ck, monkeypatch, tmp_path):
+    """An index with INDEX_REQUIRE_LIST_AUTH=1 lists a book only for a proven reader: main hands the walk a signer
+    whose headers prove this seat for its principal book."""
+    from content import reqauth
+    from substrateinterface import Keypair
+    ops, keyfile = ck
+    got = []
+    monkeypatch.setattr(ops, "_find_grants_leaves",
+                        lambda _i, _pb, _b, sign=None: got.append(sign()) or [(f"/keyring/{BOOK}.yobj", "kuri-FLAT")])
+    ops.main([*_base(keyfile), "--out", str(tmp_path / "walk-test-keyring.json")])
+    token = reqauth.RequestToken(**json.loads(got[0]["X-Mnem-Token"]))
+    delegation = reqauth.Delegation(**json.loads(got[0]["X-Mnem-Delegation"]))
+    assert token.book == PRINCIPAL_BOOK
+    assert reqauth.verify_request(
+        token, delegation, now=token.ts, chain_verify=lambda address, message, signature: Keypair(
+            ss58_address=address).verify(message, "0x" + signature.removeprefix("0x"))) \
+        == Keypair.create_from_mnemonic(MNEMONIC, ss58_format=42).ss58_address

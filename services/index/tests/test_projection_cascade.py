@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from content import reqauth
 from content.index_sync import acl_heartbeat_kuri, acl_snapshot_kuri
+from index.repository import InMemoryRepository
 from index.projection_cascade import (
     ACL_ROUTE, ADOPT_ROUTE, EVENT_ROUTE, HEARTBEAT_ROUTE, PAUSE_ROUTE, REPROJECT_ROUTE,
     InProcessEnqueuer, add_cascade_routes,
@@ -31,6 +32,10 @@ class FakeRepo:
         self.acl_snapshots: list[dict] = []
         self._acl_cursor = None
         self.heads = None
+        self._alarms = InMemoryRepository()                   # the real table: what was reported and is not filed yet
+        self.raise_integrity_alarm = self._alarms.raise_integrity_alarm
+        self.clear_integrity_alarms = self._alarms.clear_integrity_alarms
+        self.integrity_alarms = self._alarms.integrity_alarms
 
     def root_kuri(self, book):
         return self.roots.get(book)

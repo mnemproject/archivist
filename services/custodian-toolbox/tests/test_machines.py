@@ -408,7 +408,7 @@ def _register(w, monkeypatch, raw, *, requester=STUDIO, digest=None, verify=True
                                  "bundle_sha256": digest or hashlib.sha256(raw or b"").hexdigest()})
     w.reqbook.put(leaf)
     w.leaf = leaf["uuid"]
-    return w.call(monkeypatch, "register_machine", request={"uuid": leaf["uuid"], "created_at": AT},
+    return w.call(monkeypatch, "register_machine", request=dict(leaf),
                   request_book="reqbook", request_channel=4)
 
 
@@ -528,7 +528,7 @@ def _add(w, monkeypatch, raw, *, requester=STUDIO, digest=None, verify=True, mac
                                  "bundle_sha256": digest or hashlib.sha256(raw or b"").hexdigest()})
     w.reqbook.put(leaf)
     w.leaf = leaf["uuid"]
-    out = w.call(monkeypatch, "add_machine_address", request={"uuid": leaf["uuid"], "created_at": AT},
+    out = w.call(monkeypatch, "add_machine_address", request=dict(leaf),
                  request_book="reqbook", request_channel=4)
     assert not seen or seen == [dm.address_bundle_path(machine_name)]
     return out

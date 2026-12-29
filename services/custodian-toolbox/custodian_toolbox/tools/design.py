@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import threading
 import uuid as _uuid
 from typing import Any, Optional
@@ -24,6 +25,7 @@ def _now() -> str:
 
 
 def _routed(kind: str, reason: str) -> dict:
+    reason = re.sub(r"[.;] (nothing|no key) was (made|written)\.?$", "", reason, flags=re.I)        # the stack's own ending: said once is enough
     return {"tool": kind, "status": "routed", "reason": f"{reason}. Nothing was written"}
 
 
@@ -117,6 +119,32 @@ def _plan(ctx: Any, kind: str, *, request: Any, request_book: Any, request_chann
         return (*none, _routed(kind, f"the archive could not be read ({type(exc).__name__}: {exc})"))
 
 
+def _escrow_says(world: Any, kind: str) -> Optional[str]:
+    """Why a new key could not be put in escrow, or None. Raises what `require_escrow` raises."""
+    if hasattr(world.stack, "require_escrow"):
+        world.stack.require_escrow(kind)
+    raw = getattr(world.stack, "raw", world.stack)
+    if not getattr(raw, "escrow", None) or not hasattr(raw, "escrow_home") or raw.escrow_home() is not None:
+        return None
+    ledger = int(world.ledger.channel_id)
+    # Under 550 characters each: see `bootstrap.stack.EscrowRefused`.
+    first = ("this archive has no escrow home yet (the custodian's principal book), and new keys must be put in escrow. The "
+             "node may be behind: ask again first. ")
+    if raw.fit_for_escrow_home(ledger):
+        return (f"{first}Only if it never had one, and nobody else was ever given the key of the custodian's ledger (ch{ledger}; "
+                "the chain shows only who is seated now), the custodian points its address at that book: "
+                f"set_principal_channel({ledger}), signed with its own key. That replaces its pointer. Every key in the "
+                "keyring is then put in escrow with the next new one")
+    # The design tools take the ledger for the principal book, so there is no other book to name.
+    return (f"{first}The custodian must not point at its ledger (ch{ledger}) as it is: it is not the custodian's alone, or its key is "
+            "not its own, so others could open every key. A person has to look at it (ops/home-key-successor.py gives the escrow "
+            "a home of its own), with everything that makes keys stopped")
+
+
+def _mints(plan: dict) -> bool:
+    return any(s["do"] == "mint" for s in plan["steps"])
+
+
 @tool("design_plan")
 def design_plan(ctx: Any, *, request: dict, request_book: str, request_channel: Any,
                 deployment: Optional[dict] = None, inventory_book_uuid: Optional[str] = None,
@@ -126,7 +154,8 @@ def design_plan(ctx: Any, *, request: dict, request_book: str, request_channel: 
     """What an approved design would do, in order. Reads only.
 
     `{status: "planned", plan, plan_digest}`, or `{status: "refused", problems: [{id, why}]}` with every problem found
-    (`id` is the change's own id, or null)."""
+    (`id` is the change's own id, or null). A design that needs new keys is refused here too when the archive could not put
+    them in escrow; the reason says what to do."""
     from ..design.plan import plan_digest  # noqa: PLC0415
     _w, _live, plan, problems, routed = _plan(
         ctx, "design_plan", request=request, request_book=request_book, request_channel=request_channel,
@@ -137,6 +166,18 @@ def design_plan(ctx: Any, *, request: dict, request_book: str, request_channel: 
         return routed
     if problems:
         return {"tool": "design_plan", "status": "refused", "problems": problems}
+    # What `design_start` would refuse, before anybody approves. A hand with no escrow set up is that hand's matter, and only
+    # said there.
+    if _mints(plan) and getattr(getattr(_w.stack, "raw", _w.stack), "escrow", None):
+        from bootstrap.stack import EscrowRefused  # noqa: PLC0415
+        try:
+            why = _escrow_says(_w, "design_plan")
+        except EscrowRefused as exc:
+            why = str(exc)
+        except Exception as exc:  # noqa: BLE001 — not known is not refused
+            return _routed("design_plan", f"the check that new keys can be put in escrow failed ({type(exc).__name__}: {exc})")
+        if why:
+            return {"tool": "design_plan", "status": "refused", "problems": [{"id": None, "why": why}]}
     return {"tool": "design_plan", "status": "planned", "plan": plan, "plan_digest": plan_digest(plan)}
 
 
@@ -154,6 +195,7 @@ def design_start(ctx: Any, *, request: dict, plan_digest: str, request_book: str
     `sealed_namespace_ok: true`: a PERSON approved that the custodian writes in the sealed namespaces the plan names
     (`plan["sealed_writes"]`), to list this design's new books there. Without it such a plan is refused, `code: "sealed"`."""
     from ..design import job as jobs  # noqa: PLC0415
+    from ..design.plan import before_notes  # noqa: PLC0415
     from ..design.plan import plan_digest as digest_of  # noqa: PLC0415
     kind = "design_start"
 
@@ -170,6 +212,8 @@ def design_start(ctx: Any, *, request: dict, plan_digest: str, request_book: str
     if problems:
         return refused("invalid", "the design can no longer be built", problems=problems)
     now = digest_of(plan)
+    if now != plan_digest and digest_of(before_notes(plan)) == plan_digest:
+        plan, now = before_notes(plan), plan_digest        # approved before the toolbox noted every seat
     if now != plan_digest:
         return refused("drift", "the archive changed since this plan was approved; look at the new plan", plan=plan,
                        plan_digest=now)
@@ -179,15 +223,15 @@ def design_start(ctx: Any, *, request: dict, plan_digest: str, request_book: str
     if plan["sealed_writes"] and sealed_namespace_ok is not True:
         return refused("sealed", "the custodian would write in a sealed namespace, which a person must approve for this "
                                  "design", sealed_namespaces=plan["sealed_writes"])
-    makes = any(s["do"] == "mint" for s in plan["steps"])
-    if makes:
+    if _mints(plan):
         if not (save_keys or keyring_path or list(getattr(world.stack, "keyring_paths", None) or [])):
             return _routed(kind, "this hand has nowhere to keep new keys: no keyring_path and no save_keys")
         try:
-            if hasattr(world.stack, "require_escrow"):
-                world.stack.require_escrow(kind)
+            why = _escrow_says(world, kind)
         except Exception as exc:  # noqa: BLE001
-            return _routed(kind, str(exc))
+            why = str(exc)
+        if why:
+            return _routed(kind, why)
     if live["requester"] != world.me and deliver_response is None:
         return _routed(kind, "this hand cannot send the requester an answer: no deliver_response")
     try:
@@ -215,7 +259,7 @@ def design_step(ctx: Any, *, job: dict, request_book: str, request_channel: Any,
     nothing to do; `{status: "refused", reason}` when the job record is not a good one. In a paused or stopped job it
     only takes off a temporary custodian seat an interruption left on, and closes the ledger's note of it."""
     from ..design import job as jobs  # noqa: PLC0415
-    from ..design.plan import build  # noqa: PLC0415
+    from ..design.plan import before_notes, build  # noqa: PLC0415
     from ..design.steps import Run  # noqa: PLC0415
     kind = "design_step"
     with _ONE:
@@ -247,7 +291,7 @@ def design_step(ctx: Any, *, job: dict, request_book: str, request_channel: Any,
             plan, problems = build(world, live, wrap_keys=wrap_keys, custody=custody is not None, request_book=book)
             if problems:
                 return "the design can no longer be built: " + "; ".join(p["why"] for p in problems)
-            if _comparable(plan) != _comparable(job["plan"]):
+            if _comparable(job["plan"]) not in (_comparable(plan), _comparable(before_notes(plan))):
                 return "the archive changed since this plan was approved: plan it again and approve that"
             return None
 
