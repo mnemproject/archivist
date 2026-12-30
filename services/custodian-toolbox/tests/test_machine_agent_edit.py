@@ -74,6 +74,7 @@ class World:
         monkeypatch.setattr(machine_agent_edit, "directory_book", lambda *_a, **_k: self.directory)
         # this fake stack opens no databook; the mark itself is tested in test_revocation.py and test_settled_writers.py
         monkeypatch.setattr(revocation, "_record_revoked", lambda *_a, **_k: "handle")
+        monkeypatch.setattr(revocation, "_close_invites", lambda *_a, **_k: [])       # tests/test_address_lane_end_to_end.py's
         ctx = ToolContext(stack=Stack(self.chain), signer=Signer())
         return dispatch(kind, ctx, {"deployment": DEP, **kw})
 

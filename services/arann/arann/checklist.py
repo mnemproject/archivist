@@ -33,12 +33,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional, Protocol
 
-from . import backup as bk
+from . import autopause, backup as bk
 from . import chain, custody, gcpdoctor, gcpplace, gcprender as gr, gcptenant, installed as ins, journal as jr, keyscan
 from . import upgrade as up
-from .checklistformat import ARCHIVE, CHAIN_UPGRADE, CHECKLIST, HOME, MAX_ACTIVITY, MAX_COMMAND
+from .checklistformat import ARCHIVE, AUTO_PAUSE, CHAIN_UPGRADE, CHECKLIST, HOME, MAX_ACTIVITY, MAX_COMMAND
 from .found import Places, needs_directory, needs_runtime, seat_complete
 from .gcpapply import DIRECTION, agreement
+from .gcprender import KEEPER_SA
 
 NOTHING_LOST = "Nothing is lost."
 TO_BE_RESUMED = "the archive to be resumed"                    # what a service that is not installed waits for while it is paused
@@ -274,6 +275,8 @@ ROWS = (
         items=("custody-custodian-key", "custody-custodian-pq-words", "custody-custodian-pq-native-since"),
         after=("processor-watcher",), parts=("selfhost-toolbox", "custodian-session"), kit=True,
         updated="by the cloud kit"),
+    Row(AUTO_PAUSE, "Auto-pause", "Lets the chain node sleep while nobody uses your archive, so that it costs less. You can also keep it on all the time.",
+        after=("toolbox-session",), parts=(KEEPER_SA,), kit=True, updated="by the cloud kit"),
     Row("console", "Console", "The website where you run your archive.", after=("toolbox-session",),
         parts=("auth", "console"), kit=True, updated="by the cloud kit"),
     Row("chain-records", "Chain records", "Your chain's genesis and spec files, kept in your archive's own books.",
@@ -393,7 +396,7 @@ def default_seams() -> Seams:
     if _has("tenantrun"):
         def services(a: "Archive", run):
             from . import tenantrun  # type: ignore[attr-defined]
-            return tenantrun.plan(a.data, a.settings, run=run)
+            return tenantrun.plan(a.data, a.settings, run=run, keeper=a.has_keeper)
         s.services, s.watcher = services, _has("nodewatcher")
         s.movers.update({"intake": TenantMover(), "processor-watcher": TenantMover()})
     if _has("nodebuild"):
@@ -652,6 +655,10 @@ _SHAPE = dict(genesis="0x" + "0" * 64, custodian="5" + "C" * 47, inventory_book=
               node_ip="0.0.0.0", index_url="https://index.example.org")
 
 
+#: the rows whose services are told where the keeper is, when there is one
+TOLD_KEEPER = ("intake", "relay", "processor-watcher", "toolbox-session")
+
+
 @dataclass
 class Archive:
     """One cloud archive, as arann's records describe it."""
@@ -701,7 +708,8 @@ class Archive:
     def services_plan(self) -> "tuple[gr.GcpPlan, bool]":
         """(the plan after founding, whether it is the real one). Without the facts it is the right shape and cost only."""
         f = self.facts()
-        return (gcptenant.render_services(self.name, self.settings, f or gcptenant.Facts(**_SHAPE)), f is not None)
+        return (gcptenant.render_services(self.name, self.settings, f or gcptenant.Facts(**_SHAPE),
+                                          keeper=self.has_keeper), f is not None)
 
     def plan_for(self, row: Row) -> "tuple[Optional[gr.GcpPlan], bool]":
         """(this row's items as a plan of their own, whether its commands are final). (None, True): it has none."""
@@ -717,7 +725,7 @@ class Archive:
 
     def agreed_all(self) -> str:
         """What `arann install <dep> --all --expect` compares: every row's own."""
-        return jr.fingerprint([[r.id, self.agreed(r)] for r in ROWS])[:16]
+        return jr.fingerprint([[r.id, self.agreed(r)] for r in self.rows(ins.read(self.data)["services"])])[:16]
 
     # -- what is done ----------------------------------------------------------------------------------------------------
     def journals(self) -> list:
@@ -732,6 +740,24 @@ class Archive:
         """Every item some apply finished. One that was closed early still made what it finished."""
         return {s.get("item") for j in (self.journals() if journals is None else journals) for s in j.steps
                 if j.state(s["name"]) == "done"}
+
+    def rows(self, entries: dict) -> list:
+        """The services this archive has or is set up with. Auto-pause came later than some archives: one whose console runs
+        without it is complete as it is, and is offered it as a switch (`auto_pause`), not as something it lacks."""
+        return [r for r in ROWS if r.id != AUTO_PAUSE or KEEPER_SA in entries or (self.has_keeper and "console" not in entries)]
+
+    @property
+    def has_keeper(self) -> bool:
+        """Can this Archivist install the keeper?"""
+        return bool(getattr(self.seams.kit, "keeper", False))
+
+    def would_strand(self, row: Row) -> Optional[str]:
+        """Why this Archivist must not deploy the row here, or None. Without the keeper in its kit it would deploy a service that
+        no longer knows it, and a sleeping chain node would have nobody left to wake it."""
+        if row.id in TOLD_KEEPER and not self.has_keeper and KEEPER_SA in ins.read(self.data)["services"]:
+            return (f"this version of the Archivist does not carry auto-pause, which this archive has, so {row.name} would no longer "
+                    "wake the chain node. Update the Archivist first")
+        return None
 
     def installed(self, row: Row, done: set, entries: dict) -> bool:
         if row.id == "keys-backup":
@@ -758,7 +784,7 @@ class Archive:
     def checked_at(self, rec: dict, well: dict) -> Optional[str]:
         """Since when every installed service is known to answer or not: the oldest of their last checks. None: one of
         them was never asked, or there is nothing to ask."""
-        at = [(self.records.of("checks", row.id, rec) or {}).get("at") for row in ROWS if well[row.id] and self.can_look(row)]
+        at = [(self.records.of("checks", row.id, rec) or {}).get("at") for row in ROWS if well.get(row.id) and self.can_look(row)]
         return min(at) if at and all(isinstance(x, str) for x in at) else None
 
     def cannot(self, row: Row) -> Optional[str]:
@@ -767,6 +793,8 @@ class Archive:
             return f"This version of the Archivist cannot install {row.name} yet"
         if row.id == "processor-watcher" and not self.seams.watcher:
             return f"This version of the Archivist cannot install {row.name} yet"
+        if row.id == AUTO_PAUSE and not self.has_keeper:
+            return "This version of the Archivist does not carry auto-pause. Look for a newer one"
         if row.kit and self.seams.kit is None:
             return f"This version of the Archivist cannot install {row.name} yet"
         if {CHAIN_RECORDS: self.seams.records, SAVE_TEST: self.seams.saves, ROOM: self.seams.room}.get(row.id, row) is None:
@@ -826,14 +854,19 @@ class Archive:
         """A fingerprint of the archive's own facts (its books, the node's address) that a row's services are told when they
         are deployed. None for a row that is told none, or before they are known."""
         facts = self.facts() if row.parts and row.id not in BASE else None
-        return hashlib.sha256(json.dumps(dataclasses.asdict(facts), sort_keys=True, default=str).encode()).hexdigest()[:16] \
-            if facts else None
+        if not facts:
+            return None
+        told = {**dataclasses.asdict(facts), **({"keeper": True} if row.id in TOLD_KEEPER and self.has_keeper else {})}
+        return hashlib.sha256(json.dumps(told, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
     def unchanged(self, row: Row, entries: dict, rec: Optional[dict] = None) -> bool:
         """Does the newest release hold nothing new for this row? Then it is up to date, whatever its version says. Not when
-        the archive's facts changed since: the next release then brings them, as any update does."""
+        the archive's facts changed since: the next release then brings them, as any update does. The keeper's address is one of
+        them, also for a row installed before what it was told was written down."""
         same, had = ins.prints_tool().same, self.records.of("settings", row.id, rec)
         if had and had.get("given") != self.given(row):
+            return False
+        if not had and row.id in TOLD_KEEPER and self.has_keeper and self.given(row):
             return False
         return bool(row.parts) and all(same(entries.get(p), self.prints(), p) for p in row.parts)
 
@@ -1225,8 +1258,9 @@ def _read(a: Archive) -> "tuple[list, Optional[dict], dict, Optional[dict], Opti
         entries = ins.read(a.data)["services"]
     except ins.InstalledError as e:
         raise ChecklistError(clean(e)) from None
-    well = {row.id: a.installed(row, done, entries) for row in ROWS}
-    out = [_service(a, row, rec=rec, now=now, done=done, entries=entries, well=well, journals=journals) for row in ROWS]
+    shown = a.rows(entries)
+    well = {row.id: a.installed(row, done, entries) for row in shown}
+    out = [_service(a, row, rec=rec, now=now, done=done, entries=entries, well=well, journals=journals) for row in shown]
     extra = _upgrade_row(a, rec, now) if well["chain-node"] else None
     if extra:
         out.insert(3, extra)
@@ -1276,6 +1310,35 @@ def automatic(a: Archive, rows: list) -> Optional[dict]:
     return {"automatic": on, "timer": timer, "problem": _public(said)}
 
 
+def auto_pause(a: Archive, rec: dict, now: Optional[dict], pause: Optional[dict]) -> Optional[dict]:
+    """Does the chain node sleep while nobody uses the archive, and what does it do now? From this computer's records: what the
+    last look found. None: this Archivist cannot do it, or the archive is not that far yet."""
+    entries = ins.read(a.data)["services"]
+    there = KEEPER_SA in entries
+    if not (there or a.has_keeper) or not {"selfhost-relay", "selfhost-toolbox"} <= set(entries):
+        return None
+    if not there and "console" not in entries:               # still being set up: it is a row of the list
+        return None
+    seen = (rec["facts"] or {}).get(autopause.FACT) if there else None
+    seen = seen if isinstance(seen, dict) else {}
+    on, state = seen.get("on") is True, autopause.PHASES.get(str(seen.get("phase")), "unknown")
+    trouble = None
+    if on and state == "failed":
+        trouble = problem(f"The chain node did not wake up: {seen.get('error') or 'the reason is not known'}.",
+                          "Nothing is lost. What was asked waits.", "Choose Wake now. If it fails again, wait a little: Google may "
+                          "have no machine of this kind free at the moment.")
+    down = there and not on and state in ("asleep", "failed") and not (pause and pause["state"] != "running")
+    if down:
+        trouble = problem("The chain node is off, and auto-pause is off, so nothing starts it by itself.",
+                          "Nothing is lost.", "Choose Wake now.")
+    can = [] if now or (pause and pause["state"] != "running") else \
+        ["on", *(["wake"] if down else [])] if not on else ["hours", "off", *(["wake"] if state in ("asleep", "failed") else [])]
+    return {"on": on, "installed": there, "hours": seen.get("hours") or autopause.DEFAULT_HOURS, "state": state if on else "off",
+            "since": seen.get("since") if on else None, "saved_usd": seen.get("saved_usd"), "looked_at": seen.get("at"),
+            "why_awake": seen.get("why_awake") or [] if on and state == "awake" else [],
+            "problem": _public(trouble), "actions": can}
+
+
 def _to(last: dict) -> str:
     v = last.get("to")
     return f" to {clean(v, 40)}" if isinstance(v, str) and v.strip() else ""
@@ -1300,7 +1363,7 @@ def finish(a: Archive) -> list:
 
 def checklist(a: Archive) -> dict:
     """The `arann-checklist/1` answer."""
-    rows, now, _, pause, checked_at = _read(a)
+    rows, now, rec, pause, checked_at = _read(a)
     console = next(s for s in rows if s["id"] == "console")
     return {"format": CHECKLIST, "deployment": a.name, "project": a.settings.project, "region": a.settings.region,
             "account": a.who["account"] or (a.placement or {}).get("account"), "monthly_usd": _total(rows),
@@ -1308,6 +1371,7 @@ def checklist(a: Archive) -> dict:
             "now": {k: now[k] for k in ("service", "doing", "step", "of", "interrupts", "started_at")} if now else None,
             "first_steps": a.seams.room.first_steps(a) if a.seams.room is not None else None,
             "finish": finish(a), "pause": pause, "checked_at": checked_at, "updates": automatic(a, rows),
+            "auto_pause": auto_pause(a, rec, now, pause),
             "archivist": _archivist_alone(a, rows, pause), "services": rows,
             "activity": a.records.activity()}
 
@@ -1456,6 +1520,13 @@ def render(c: dict) -> str:
                 f"  $ arann upgrade {c['deployment']} --auto nightly --yes"]
     if u and u["problem"]:
         out += ["", " ".join(u["problem"][k] for k in ("what", "lost", "next"))]
+    z = c["auto_pause"]
+    if z and z["on"]:
+        out += ["", f"The chain node sleeps after {z['hours']} hour{'' if z['hours'] == 1 else 's'} without use. Now: "
+                + {"unknown": "not looked at yet"}.get(z["state"], z["state"])
+                + (f" since {z['since']}" if z["since"] and z["state"] == "asleep" else "")
+                + (f". Saved this month: about ${z['saved_usd']:,.2f}" if z["saved_usd"] else "")]
+        out += [f"  {' '.join(z['problem'][k] for k in ('what', 'lost', 'next'))}"] if z["problem"] else []
     if c["now"]:
         out += ["", f"Now: {c['now']['doing']} (step {c['now']['step']} of {c['now']['of']})"]
     return "\n".join(out)

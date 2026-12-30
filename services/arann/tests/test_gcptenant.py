@@ -129,3 +129,35 @@ def test_only_the_media_server_is_opened_later_and_it_never_mirrors_streams():
     # with a mirror folder set, its live-stream reads would need no pass at all; the image sets one, so it is set to nothing
     run = next(a for it in _base().items for a in it.argvs if a[1:4] == ("run", "deploy", "media"))
     assert re.search(r"(^|[,|^])MS_STREAM_MIRROR_DIR=($|[,|])", next(x for x in run if "MS_STREAM_MIRROR_DIR" in x)), run
+
+
+# ---- the keeper's address, and the way to the chain node without a connector -----------------------------------------------------
+
+def test_the_services_are_told_of_the_keeper_only_by_an_archivist_that_can_make_one():
+    import dataclasses
+    plain = gt.render_services("demo", S, gt.Facts(**FACTS))
+    told = gt.render_services("demo", S, gt.Facts(**FACTS), keeper=True)
+    has = lambda plan: {i.id for i in plan.items if "MNEM_KEEPER_URL" in str(i.argvs)}  # noqa: E731
+    assert has(plain) == set() and has(told) == {"intake", "processor"}
+    assert f"https://selfhost-keeper-<project-number>.{S.region}.run.app" in str(told.items)
+    assert dataclasses.replace(S, direct_vpc=False) == S
+
+
+def test_with_direct_vpc_there_is_no_connector_and_only_the_subnet_reaches_the_node():
+    import dataclasses
+    plain, plan = (gt.render_services("demo", s, gt.Facts(**FACTS)) for s in (S, dataclasses.replace(S, direct_vpc=True)))
+    text = str([i.argvs for i in plan.items])
+    assert "vpc-connector" not in text and "vpc-access" not in text and "selfhost-connector" in str([i.argvs for i in plain.items])
+    one = next(i for i in plan.items if i.id == "connector")
+    rule = one.argvs[0]
+    assert one.monthly_usd == 0 and rule[rule.index("--source-ranges") + 1] == gt.SUBNET_RANGE
+    assert rule[rule.index("--rules") + 1] == "tcp:9944" and rule[rule.index("--target-tags") + 1] == "arann-demo-node-1"
+    deploy = next(a for i in plan.items if i.id == "processor" for a in i.argvs if a[1:3] == ("run", "deploy"))
+    assert deploy[deploy.index("--network") + 1] == "arann-demo" and "--subnet" in deploy and "private-ranges-only" in deploy
+    assert [i.id for i in plan.items] == [i.id for i in plain.items]
+
+
+def test_direct_vpc_is_true_or_false():
+    import dataclasses
+    with pytest.raises(Exception, match="directVpc"):
+        dataclasses.replace(S, direct_vpc="yes")

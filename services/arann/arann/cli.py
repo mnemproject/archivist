@@ -56,6 +56,8 @@
     arann new <name> --project ID --region R --yes   set up a cloud archive here; makes nothing in Google Cloud
     arann install|update <deployment> <service>|--all --yes, rollback <deployment> <service> --yes   one service of the
                                     checklist at a time; exit 3 at a step only you can do (arann/checklist.py)
+    arann autopause <deployment> [status | on --hours N | off | wake] --yes   let the chain node sleep while nobody uses a
+                                    cloud archive (arann/autopause.py)
     arann copies <deployment> [status --json | connect | setup | copy <disk> --yes]   copies of a cloud archive on your own
                                     encrypted hard disks (arann/diskcopies.py)
     arann backup <deployment> target <folder>|now [--stop]|status|verify   the custody part (vaults, keyring,
@@ -1065,6 +1067,13 @@ def cmd_doctor(a) -> int:
         if paused:
             print(f"  note  the cloud side is {paused['state']} (since {paused['since']}): arann paused it on "
                   f"purpose; start it with: arann resume {m.deployment} --target gcp")
+        from . import autopause
+        if not paused and autopause.there(m.data):
+            from . import checklist as cl, gcpapply
+            try:                                       # asleep on purpose is not broken either
+                print(f"  note  {autopause.words(autopause.look(cl.Archive.open(m.deployment), gcpapply.gcloud))}")
+            except (autopause.AutoPauseError, cl.ChecklistError) as e:
+                print(f"  note  whether the chain node sleeps is not known: {e}")
         good = doctor.ok(checks)
         print("ready for GCP." if good else "not ready for GCP — fix the FAIL lines above (nothing was changed).")
         return 0 if good else 1
@@ -2241,7 +2250,7 @@ def _seat_runtime(m: Manifest, phrase: str) -> int:
 
 
 def _make_directory(m: Manifest, phrase: str) -> int:
-    """A one-key archive whose founding stopped before its people directory was made: finish it (safe to run again)."""
+    """An archive whose founding stopped before its people directory was made: make it (safe to run again)."""
     from . import found as fnd
     _ours_and_running(m)
     try:
@@ -2251,6 +2260,11 @@ def _make_directory(m: Manifest, phrase: str) -> int:
         print(f"people directory: {e}", file=sys.stderr)
         return 1
     print(f"  people directory: channel {did['channel_id']}")
+    from . import console as _console
+    try:
+        _console.told_of_directory(m)
+    except (RuntimeError, OSError) as e:                # the directory is made; the console learns of it at its next start
+        print(f"  the custodian console does not know of it yet, or did not start again ({e}): arann down {m.deployment}, then arann up {m.deployment}")
     return 0
 
 
@@ -3079,6 +3093,32 @@ def cmd_checklist(a) -> int:
         return cr.BUSY if a.cmd == "update" else 1
     except (cl.ChecklistError, jn_error()) as e:
         print(f"{a.cmd}: {e}", file=sys.stderr)
+        return 1
+
+
+def cmd_autopause(a) -> int:
+    """`arann autopause <dep> [status|on|off|wake]`: does the chain node sleep while nobody uses the archive (arann/autopause.py)."""
+    from . import autopause as ap, checklist as cl, checklistrun as cr
+    if a.hours is not None and (a.action != "on" or not ap.MIN_HOURS <= a.hours <= ap.MAX_HOURS):
+        print(f"autopause: --hours goes with `on`, and is {ap.MIN_HOURS} to {ap.MAX_HOURS}", file=sys.stderr)
+        return 2
+    try:
+        r = cr.Runner(a.deployment)
+        if a.action == "status":
+            print(f"{a.deployment}: " + (ap.words(ap.look(r.a, r.run)) if ap.there(r.a.data) else
+                                         "no auto-pause: the chain node stays on"))
+            return 0
+        if not a.yes:
+            what = {"on": f"turns auto-pause on: the chain node stops after {a.hours or 'the set number of'} hours without use, and "
+                          "starts when somebody needs it, which can take a few minutes. Files can be opened while it sleeps. Where the "
+                          "keeper is not there yet, it is installed in your Google project",
+                    "off": "turns auto-pause off, and starts the chain node if it sleeps. It then costs what it did before",
+                    "wake": "starts the chain node if it sleeps"}[a.action]
+            print(f"autopause: this {what}. Nothing was done. Say yes to it with --yes", file=sys.stderr)
+            return 2
+        return cr.auto_pause(r, a.action, a.hours)
+    except (cr.Busy, cl.ChecklistError, ap.AutoPauseError, jn_error()) as e:
+        print(f"autopause: {e}", file=sys.stderr)
         return 1
 
 
@@ -5316,6 +5356,12 @@ def main(argv=None) -> int:
     sp.add_argument("--region", required=True)
     sp.add_argument("--yes", action="store_true")
     sp.set_defaults(fn=cmd_checklist)
+    sp = sub.add_parser("autopause", help="let the chain node sleep while nobody uses a cloud archive: status, on, off, wake")
+    sp.add_argument("deployment", type=_deployment)
+    sp.add_argument("action", nargs="?", default="status", choices=("status", "on", "off", "wake"))
+    sp.add_argument("--hours", type=int, default=None, help="for on: hours without use before it sleeps (1 to 24; 2 at first)")
+    sp.add_argument("--yes", action="store_true", help="the person confirmed it; nothing prompts")
+    sp.set_defaults(fn=cmd_autopause)
     sp = sub.add_parser("copies", help="copies of a cloud archive on your own encrypted hard disks")
     sp.add_argument("deployment", type=_deployment)
     sp.add_argument("action", nargs="?", default="status", choices=("status", "connect", "setup", "copy"),

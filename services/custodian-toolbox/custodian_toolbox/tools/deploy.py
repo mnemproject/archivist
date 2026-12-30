@@ -509,7 +509,8 @@ def deploy_service(*, runner: Callable[[list[str]], Any], fleet: Any = None,
                    kilai_factory: Optional[Callable[[], Any]] = None,
                    asked_params: Optional[Any] = None,
                    system_state: Optional[Callable[[], dict]] = None,
-                   build_home: Optional["BuildHome"] = None, reserved_services: tuple = ()) -> dict:
+                   build_home: Optional["BuildHome"] = None, reserved_services: tuple = (),
+                   identity: Any = None, progress: Callable[[str], None] = lambda part: None) -> dict:
     """Deploy a service on the platform the (already-approved) request names — Cloud Run or App Engine —
     AND FILE ITS `cloudrun_service` RECORD, as ONE operation.
 
@@ -580,7 +581,16 @@ def deploy_service(*, runner: Callable[[list[str]], Any], fleet: Any = None,
     `platform=None` (an absent param round-tripped through JSON, where "not present" and "explicitly null"
     serialize the same way) reads as `cloud_run` — matching `physical.requests`'s own back-compat rule for an
     absent `platform`. Without this, a request the request layer approved as "cloud_run, exactly as before"
-    could still crash at fulfilment on `platform=None not in (...)`."""
+    could still crash at fulfilment on `platform=None not in (...)`.
+
+    `identity` (`service_identity.ServiceIdentity`, a self-hosted archive's) gives a service built from a code book its own key
+    and data book, and the same ones to every later deploy of it. Key and book card are settings of the service, which go to
+    gcloud in a private file; the key is given its seat and first balance after the deploy landed. The record's `state_book` and
+    `secrets_ref` name the book and the key's public address."""
+    from ..service_identity import REF, refuse_own_settings, run_with_settings  # noqa: PLC0415 — sibling, light
+    refuse_own_settings(env, secrets)
+    if str(secrets_ref or "").startswith(REF):
+        raise ValueError("secrets_ref names a service's own key only when its deploy writes it, never an ask. Refused.")
     platform = platform or DEFAULT_DEPLOY_PLATFORM
     if platform not in DEPLOY_PLATFORMS:
         raise ValueError(f"platform={platform!r} not in {DEPLOY_PLATFORMS}")
@@ -649,7 +659,7 @@ def deploy_service(*, runner: Callable[[list[str]], Any], fleet: Any = None,
             expected_root=expected_root, expected_source_roots=expected_source_roots,
             allowed_regions=allowed_regions, allowed_service_accounts=allowed_service_accounts, owner=owner,
             request=request, state_book=state_book, secrets_ref=secrets_ref, commissioned_by=commissioned_by,
-            committed_at=committed_at, deliver_deployment=deliver_deployment, build_home=build_home)
+            committed_at=committed_at, deliver_deployment=deliver_deployment, build_home=build_home, identity=identity)
     if rollback_to:
         raise ValueError(
             f"rollback_to applies only to a service deployed from a spec ({service!r} has none) — a params-path "
@@ -688,11 +698,15 @@ def deploy_service(*, runner: Callable[[list[str]], Any], fleet: Any = None,
     # THE PLACEMENT WALL, before the codebook clone and before anything is deployed: a same-named service
     # filed in another region, or a redeploy that would switch the runtime account (record first; the LIVE
     # service when a `probe` seam is wired — the adapter wires it). See `target_conflicts`.
+    own, own_channel, own_address = None, None, None        # the service's key and book, when this deploy gives it any
     if platform == "cloud_run":
         _refuse_unlisted_placement(region=region, sa=sa, allowed_regions=allowed_regions,
                                    allowed_service_accounts=allowed_service_accounts)
         _refuse_placement_conflicts(fleet=fleet, probe=probe, service=service, project=project,
                                     project_uuid=project_uuid, region=region, sa=sa)
+        if identity is not None:
+            own = identity.find(service=service, region=region, code_book=code_book, state_book=state_book, owner=owner,
+                                project=project)
 
     # A REQUEST CANNOT NAME A `dep_dir`, AND SHOULD NOT TRY. It is a path on THIS instance's ephemeral
     # disk, produced by a prior `fork_codebook` on the same warm container — an operator filing a request
@@ -781,13 +795,16 @@ def deploy_service(*, runner: Callable[[list[str]], Any], fleet: Any = None,
     from_source = is_source if is_source is not None else _looks_like_source(image_or_source or "")
 
     def _provision() -> dict:
+        nonlocal own_address
         argv, built = cloud_run_argv, None
         if platform == "cloud_run" and build_home is not None and from_source:
             # built first, as the account that holds nothing but builds; Cloud Run is then given the image by its digest
+            progress("build")
             built = _build_at_home(runner=runner, home=build_home, source_dir=image_or_source, service=service,
                                    project=project, region=region, root_kuri=root_kuri)
             argv = deploy_argv(service=service, project=project, region=region, image_or_source=built["image"], sa=sa,
-                               env=env, secrets=secrets, vpc=vpc, is_source=False)
+                               env=None if own is not None else env, secrets=secrets, vpc=vpc, is_source=False)
+        progress("deploy")
         if platform == "app_engine":
             audit.update(_deploy_appengine(service=service, project=project, ae_env=ae_env,
                                            dep_dir=dep_dir or image_or_source, secrets=secrets,
@@ -799,10 +816,30 @@ def deploy_service(*, runner: Callable[[list[str]], Any], fleet: Any = None,
             # re-file, which is the two-step this whole routing exists to avoid.
             return {"provider_ref": service, "endpoint": audit.get("url") or None,
                     "ae_version": audit.get("version") or None}
-        audit.update(_deploy_cloud_run(runner=runner, service=service, argv=argv))
+        if own is not None:
+            # gcloud takes one list of settings, so the ask's go in the file with the service's own, and none on the command line
+            own_address, settings = identity.settings(own, code_book=code_book, book=state_book, channel=own_channel,
+                                                      owner=owner)
+            run_it = lambda a: run_with_settings(runner, a, {**(env or {}), **settings})  # noqa: E731
+            audit["settings"] = sorted({**(env or {}), **settings})
+        else:
+            run_it = runner
+        audit.update(_deploy_cloud_run(runner=run_it, service=service, argv=argv))
         if built:
             audit["build"] = built
-        return {"provider_ref": service, "endpoint": audit.get("url") or None}
+        out = {"provider_ref": service, "endpoint": audit.get("url") or None}
+        if own_address:                 # `service` gives the record a place of its own: services of one code book share the other
+            out.update(service=service, secrets_ref=identity.ref(service, own_address))
+        progress("record")
+        return out
+
+    if own is not None:
+        if build_home is None or not from_source:
+            raise ValueError("a service gets a key of its own only where people's code is built apart from the deploy. Refused.")
+        # LAST BEFORE THE BUILD, when nothing the ask got wrong is left to find
+        progress("data_book")
+        state_book, own_channel = identity.book(own, code_book=code_book, state_book=state_book, owner=owner,
+                                                committed_at=committed_at)
 
     record = _commission_service(
         fleet=fleet, provision=_provision, service=service, platform=platform, project=project,
@@ -814,6 +851,9 @@ def deploy_service(*, runner: Callable[[list[str]], Any], fleet: Any = None,
     audit["record"] = record
     audit["record_uuid"] = (record or {}).get("uuid")
     audit["project_uuid"] = (record or {}).get("project_uuid")
+    if own is not None:                 # the key is on the service and its record filed; only now may it do anything
+        progress("access")
+        audit["identity"] = identity.settle(own, own_address, book=state_book, channel=own_channel, owner=owner)
 
     # TELLING THE OPERATOR IS PART OF DEPLOYING, and it is the LAST part. The authoritative record lives in
     # the CUSTODIAN's inventory, a book the operator holds no key for — so without this step a service is
@@ -828,7 +868,9 @@ def deploy_service(*, runner: Callable[[list[str]], Any], fleet: Any = None,
     delivered = False
     if deliver_deployment is not None and record:
         try:
-            delivered = bool(deliver_deployment(record))
+            moved = bool(own is not None and code_book and project_uuid and _unnamed_delivery_may_be_stale(
+                fleet, observed=None, service=service, code_book=code_book, project_uuid=project_uuid))
+            delivered = bool(deliver_deployment({**record, SUPERSEDES_UNNAMED_DELIVERY: True} if moved else record))
         except Exception:  # noqa: BLE001 — a deploy that happened is never unwound by a delivery that did not
             delivered = False
     audit["delivered"] = delivered
@@ -1582,7 +1624,8 @@ def describe_service_target(*, fleet: Any = None, probe: Optional[Callable[[list
                             region: Optional[str] = None, project: Optional[str] = None,
                             project_uuid: Optional[str] = None,
                             service_account: Optional[str] = None,
-                            codebook_head: Optional[Callable[[str, int], Optional[dict]]] = None) -> dict:
+                            codebook_head: Optional[Callable[[str, int], Optional[dict]]] = None,
+                            identity: Any = None, state_book: Optional[str] = None) -> dict:
     """READ-ONLY: what a custodian is about to approve, BEFORE they click. Writes nothing, deploys nothing,
     signs nothing — the only tool in this module that touches neither gcloud's mutating verbs nor a signer.
 
@@ -1724,6 +1767,12 @@ def describe_service_target(*, fleet: Any = None, probe: Optional[Callable[[list
            "service_account": service_account, "live_service_account": live_sa,
            "record_elsewhere": record_elsewhere, "conflicts": conflicts,
            "path": PATH_SPEC if spec is not None else PATH_PARAMS}
+    if identity is not None and platform == "cloud_run" and region:
+        from ..service_identity import ServiceIdentityFailed, ServiceIdentityRefused  # noqa: PLC0415 — sibling, light
+        try:                            # its address and data book, and what an approval would make
+            out["identity"] = identity.describe(service, region, state_book=state_book)
+        except (ServiceIdentityFailed, ServiceIdentityRefused) as e:
+            out["identity"] = {"problem": str(e)}
     if spec is not None:
         out.update(_describe_spec(spec, fleet=fleet, probe=probe if live else None, service=service,
                                   record=effective, codebook_head=codebook_head))
@@ -2259,6 +2308,10 @@ def spec_deploy_argvs(config: dict, *, service: str, project: str, region: str, 
     env = dict(config.get("env") or {})
     secrets = dict(config.get("secrets") or {})
     files = dict(config.get("secret_files") or {})
+    # a service's own key and book card are its deploy's to give: no spec sets them, and `live` does not list them, so this
+    # deploy leaves them as they are
+    from ..service_identity import refuse_own_settings  # noqa: PLC0415 — sibling, light
+    refuse_own_settings(env, secrets)
     # a service's own key (Q22) is a `secret_files` entry (a mounted file), never a `secrets` (env) one
     from .service_keys import refuse_service_key_in_env  # noqa: PLC0415 — sibling, light
     refuse_service_key_in_env({k: _secret_ref(v) for k, v in secrets.items()})
@@ -2816,7 +2869,7 @@ def _deploy_from_spec(*, spec: dict, runner: Callable[[list[str]], Any], fleet: 
                       committed_at: Optional[str],
                       deliver_deployment: Optional[Callable[[dict], Any]],
                       expected_source_roots: Optional[dict] = None,
-                      build_home: Optional[BuildHome] = None) -> dict:
+                      build_home: Optional[BuildHome] = None, identity: Any = None) -> dict:
     """Apply `spec` to Cloud Run and file the observed record, as ONE commission (S2 steps 1–5).
 
     Returns the audit with `status` `done` (the read-back matches the spec both ways) or `failed` (it does
@@ -2856,6 +2909,9 @@ def _deploy_from_spec(*, spec: dict, runner: Callable[[list[str]], Any], fleet: 
                                allowed_service_accounts=allowed_service_accounts)
     _refuse_placement_conflicts(fleet=fleet, probe=probe, service=service, project=project,
                                 project_uuid=project_uuid, region=region, sa=sa)
+    held = identity.held(service, region, code_book, project) if identity is not None else None
+    if held is not None:
+        state_book = held[1]
     if probe is None:
         raise ValueError(f"deploying {service!r} from its spec needs the live read probe — desired state removes "
                          f"what is live and not in the spec, which cannot be known blind. Refused.")
@@ -3007,6 +3063,8 @@ def _deploy_from_spec(*, spec: dict, runner: Callable[[list[str]], Any], fleet: 
             seen["service"] = service
             out.update({k: v for k, v in seen.items() if k != "endpoint"})
             out["endpoint"] = seen.get("endpoint") or out["endpoint"]
+        if held is not None:                # the record goes on naming the service's own key
+            out["secrets_ref"] = identity.ref(service, held[0])
         out["deploy_state"] = "drift" if drift else "verified"
         if drift:
             out["drift"] = drift
@@ -3081,6 +3139,10 @@ def _fork_codebook_tool(ctx: Any, **params: Any) -> dict:
     return fork_codebook(kilai=live_kilai(_deploy_cfg(ctx), ctx.signer), **params)
 
 
+#: what `progress` is told, in this order. A service with no key of its own has neither `data_book` nor `access`
+DEPLOY_PARTS = ("data_book", "build", "deploy", "record", "access")
+
+
 @tool("deploy_service")
 def _deploy_service_tool(ctx: Any, **params: Any) -> dict:
     cfg = _deploy_cfg(ctx)
@@ -3106,11 +3168,13 @@ def _deploy_service_tool(ctx: Any, **params: Any) -> dict:
     # spec, and a rollback or an image-pinned spec clones nothing — so the 501-raising `live_kilai` is built
     # only when a build actually needs it.
     stray = [k for k in ("allowed_regions", "allowed_service_accounts", "probe", "kilai_factory",
-                         "asked_params", "system_state", "build_home", "reserved_services") if k in params]
+                         "asked_params", "system_state", "build_home", "reserved_services", "identity", "progress") if k in params]
     if stray:
         raise ValueError(f"deploy_service params {stray} are the hand's own configuration, never an ask's")
     fleet = live_fleet(cfg, ctx)
     return deploy_service(runner=live_runner(cfg), fleet=fleet,
+                          # each part as it begins, for a host that passes it on (`ctx.progress`)
+                          progress=getattr(ctx, "progress", None) or (lambda part: None),
                           kilai=live_kilai(cfg, ctx.signer) if needs_fork else None,
                           kilai_factory=lambda: live_kilai(cfg, ctx.signer),
                           # the EXACT keys the ask carried, for the spec path's allowlist
@@ -3119,6 +3183,7 @@ def _deploy_service_tool(ctx: Any, **params: Any) -> dict:
                           allowed_regions=cfg.deploy_regions or None,
                           allowed_service_accounts=cfg.deploy_service_accounts or None,
                           build_home=cfg.build_home, reserved_services=cfg.reserved_services,
+                          identity=live_identity(cfg, ctx, fleet),
                           deliver_deployment=getattr(ctx, "deliver_deployment", None),
                           # a populated system service deploys only its code book's head (PR I2)
                           system_state=_system_state_of(ctx, fleet, params.get("code_book"), params.get("service")),
@@ -3152,10 +3217,38 @@ def _describe_service_target_tool(ctx: Any, **params: Any) -> dict:
     # The gcloud seam is `live_text_runner` (rc + text), NOT `live_runner`: a describe of a service that does
     # not exist exits non-zero, which is the ANSWER this tool is asking for. `live_runner` raises on non-zero,
     # so it would turn "not live" — the most interesting answer here — into a 500.
-    if "codebook_head" in params:
-        raise ValueError("describe_service_target param codebook_head is the hand's own seam, never an ask's")
-    return describe_service_target(fleet=live_fleet(cfg, ctx), probe=live_probe_runner(),
+    if {"codebook_head", "identity"} & set(params):
+        raise ValueError("describe_service_target params codebook_head and identity are the hand's own seams, never an ask's")
+    fleet = live_fleet(cfg, ctx)
+    return describe_service_target(fleet=fleet, probe=live_probe_runner(), identity=live_identity(cfg, ctx, fleet),
                                    codebook_head=live_codebook_head(ctx), **params)
+
+
+def live_identity(cfg: "DeployConfig", ctx: Any, fleet: Any) -> Any:
+    """What gives a service its own key and data book. None on an archive that builds people's code in its own place, or has no
+    relay a service could write through: services there run as they did before."""
+    if cfg.build_home is None or not (cfg.home_project and cfg.relay_url and cfg.index_url and cfg.media_url):
+        return None
+    from ..service_identity import ServiceIdentity  # noqa: PLC0415 — sibling, light
+    return ServiceIdentity(ctx=ctx, project=cfg.home_project, probe=_gcloud, runner=live_runner(cfg),
+                           records=fleet.raw_records, refile=fleet.refile, registrations=fleet.system_registrations,
+                           urls={"relay": cfg.relay_url, "index": cfg.index_url, "media": cfg.media_url},
+                           relay_secret=lambda: os.environ.get("MNEM_RELAY_TOKEN", "").strip())
+
+
+@tool("stop_service_access")
+def _stop_service_access_tool(ctx: Any, *, service: str, region: str) -> dict:
+    """Take a deployed service's access away for good: no more deploys, its seat removed on the chain, its key taken out of its
+    settings. Run again, it finishes what failed. The service keeps running and can no longer save; `stop_service`
+    parks it."""
+    _refuse_bad_name(service)
+    cfg = _deploy_cfg(ctx)
+    if cfg.deploy_regions and region not in cfg.deploy_regions:
+        raise ValueError(f"region {region!r} is not one this archive deploys to")
+    identity = live_identity(cfg, ctx, live_fleet(cfg, ctx))
+    if identity is None:
+        raise ValueError("this archive gives services no keys of their own, so there is no access to stop")
+    return identity.stop(service, region)
 
 
 @tool("expose_service")
@@ -3311,6 +3404,11 @@ class DeployConfig:
     # Names no deploy may take: the archive's own services, where people's share their project (self-hosted).
     reserved_services: tuple = ()
     build_home: Optional[BuildHome] = None
+    # The archive's own project and addresses, which go into each service's book card (`service_identity`).
+    home_project: str = ""
+    relay_url: str = ""
+    index_url: str = ""
+    media_url: str = ""
 
     @classmethod
     def from_env(cls, env: Optional[dict] = None) -> "DeployConfig":
@@ -3322,7 +3420,9 @@ class DeployConfig:
                    deploy_regions=_csv(e.get("CHAIN_DEPLOY_REGIONS", "")),
                    deploy_service_accounts=_csv(e.get("CHAIN_DEPLOY_SERVICE_ACCOUNTS", "")),
                    reserved_services=_csv(e.get("CHAIN_DEPLOY_RESERVED_SERVICES", "")),
-                   build_home=BuildHome.from_env(e))
+                   build_home=BuildHome.from_env(e), home_project=e.get("MNEM_TENANT_PROJECT", ""),
+                   relay_url=e.get("MNEM_RELAY_URL", "").rstrip("/"), index_url=e.get("MNEM_INDEX_URL", "").rstrip("/"),
+                   media_url=e.get("MNEM_MEDIA_URL", "").rstrip("/"))
 
 
 #: What Cloud Run and App Engine take as a service's name. gcloud's SERVICE argument takes more: a whole resource path or
@@ -3342,18 +3442,32 @@ def _csv(raw: str) -> tuple:
     return tuple(x for x in (part.strip() for part in str(raw or "").split(",")) if x)
 
 
+def _gcloud(argv: list[str]) -> tuple:  # pragma: no cover — the live subprocess; the pure body is tested
+    """`(rc, stdout, stderr)` as gcloud gave them: only `service_identity` may read them so. Every runner below hands them on
+    without a service's key (`scrub`). gcloud's own log is off: it writes down the settings of a deploy, a key among them."""
+    proc = subprocess.run(argv, capture_output=True, text=True, check=False,  # noqa: S603
+                          env={**os.environ, "CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "1"})
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def _gcloud_scrubbed(argv: list[str]) -> tuple:
+    from ..service_identity import scrub  # noqa: PLC0415 — sibling, light
+    rc, out, err = _gcloud(argv)
+    return rc, scrub(out), scrub(err)
+
+
 def live_runner(cfg: DeployConfig) -> Callable[[list[str]], Any]:  # noqa: ARG001
     """The LIVE gcloud runner: run `argv` (a fixed list — never `shell=True`), and on success parse stdout
     as JSON (deploy uses `--format=json`) into a dict; a non-JSON body (traffic commands print text) → `{}`.
     A non-zero exit RAISES with the trimmed stderr (never the full output — a seed could be in scope). The
     subprocess call is the only impure line, so it is excluded from offline coverage."""
 
-    def _run(argv: list[str]) -> Any:  # pragma: no cover — the live subprocess; the pure body is tested
-        proc = subprocess.run(argv, capture_output=True, text=True, check=False)  # noqa: S603
-        if proc.returncode != 0:
-            raise RuntimeError(f"gcloud failed (exit {proc.returncode}): {proc.stderr.strip()[:500]}")
+    def _run(argv: list[str]) -> Any:
+        rc, out, err = _gcloud_scrubbed(argv)
+        if rc != 0:
+            raise RuntimeError(f"gcloud failed (exit {rc}): {err.strip()[:500]}")
         try:
-            return json.loads(proc.stdout or "{}")
+            return json.loads(out or "{}")
         except json.JSONDecodeError:
             return {}
 
@@ -3367,11 +3481,7 @@ def live_probe_runner() -> Callable[[list[str]], Any]:
     corrupts the parse (#880 review) — so the JSON is read from stdout alone and stderr only explains a
     non-zero exit. Returns rather than raises on non-zero: "not live" is an answer here."""
 
-    def _run(argv: list[str]) -> Any:  # pragma: no cover — the live subprocess; the pure body is tested
-        proc = subprocess.run(argv, capture_output=True, text=True, check=False)  # noqa: S603
-        return proc.returncode, proc.stdout or "", proc.stderr or ""
-
-    return _run
+    return _gcloud_scrubbed
 
 
 def live_text_runner() -> Callable[[list[str]], Any]:
@@ -3397,9 +3507,9 @@ def live_text_runner() -> Callable[[list[str]], Any]:
     stdout and stderr are COMBINED because gcloud writes the deploy's progress — including the line carrying
     the version id — to stderr, and mirrors `physical.service_teardown.subprocess_run`'s shape exactly."""
 
-    def _run(argv: list[str]) -> Any:  # pragma: no cover — the live subprocess; the pure body is tested
-        proc = subprocess.run(argv, capture_output=True, text=True, check=False)  # noqa: S603
-        return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+    def _run(argv: list[str]) -> Any:
+        rc, out, err = _gcloud_scrubbed(argv)
+        return rc, out + err
 
     return _run
 
@@ -3719,8 +3829,12 @@ class LiveFleet:
         if record is None:
             raise ValueError(f"no cloudrun_service record for provider_ref {provider_ref!r} to flip")
         record["status"] = RECORD_STATUS.get(status, status)
-        self._inv.file_cloudrun_service(record, signer=self._signer, committed_at=_now_iso())
+        self.refile(record)
         return self._as_tool_record(record)
+
+    def refile(self, record: dict) -> None:
+        """File a record from `raw_records` again, changed."""
+        self._inv.file_cloudrun_service(record, signer=self._signer, committed_at=_now_iso())
 
 
 def open_inventory_book(cfg: Any, ctx: Any, *, purpose: str = "service-record") -> Any:

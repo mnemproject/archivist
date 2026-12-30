@@ -85,6 +85,7 @@ SERVICES = {
     "chain": "binary:metarium-node", "media": "binary:mnem-media-server",
     # the console half (mnem-cloud ops/selfhost/deploy.py)
     "auth": "console", "console": "console", "custodian-session": "console", "selfhost-toolbox": "console",
+    "selfhost-keeper": "console",
 }
 
 #: a commit line that says the release writes to a chain when applied (a migration that signs, say). Like BREAKING,

@@ -46,8 +46,18 @@ class Store(Protocol):
     # ---- the joiner's preview of a pre-approved invite (A1): published by the custodian, never personal ----
     def put_invite_preview(self, deployment: str, invite_id: str, preview: dict) -> None: ...
     def get_invite_preview(self, deployment: str, invite_id: str) -> Optional[dict]: ...
-    def drop_invite_preview(self, deployment: str, invite_id: str) -> None: ...
+    # for good: one published after that (it was on its way) is not read either
+    def drop_invite_preview(self, deployment: str, invite_id: str, *, for_good: bool = True) -> None: ...
     def invite_first_use(self, deployment: str, invite_id: str) -> Optional[str]: ...   # read-only; None = unused
+    # how many times the custodian declined a join from this address (`who`: `app._who`): only ever goes up, whatever is
+    # deposited after. A count and no time, so it is never compared across two clocks
+    def note_declined(self, deployment: str, who: str) -> None: ...
+    def declines(self, deployment: str, who: str) -> int: ...
+    # what the custodian's automatic lane began and has not settled: one small object per note, so no write is over another
+    # `only_new`: written only when there is none yet; False = there was one, and it is as it was
+    def put_lane_note(self, deployment: str, key: str, note: dict, *, only_new: bool = False) -> bool: ...
+    def lane_notes(self, deployment: str) -> dict: ...
+    def drop_lane_note(self, deployment: str, key: str) -> None: ...     # raises when it may still be there
     # ---- the restore lane (docs/intake-restore-lane-plan.md) — its own namespace beside the joins ----
     def put_restore(self, deployment: str, req: dict) -> None: ...
     def get_restore(self, deployment: str, uuid: str) -> Optional[dict]: ...
@@ -88,6 +98,9 @@ class InMemoryStore:
         self._nonces: set = set()  # (deployment, address, nonce)
         self._invites: dict = {}   # (deployment, uuid) -> invite id the join came through
         self._first_use: dict = {}  # (deployment, invite id) -> the first join's uuid
+        self._declined: dict = {}   # (deployment, who) -> when the custodian last declined a join from that address
+        self._lane_notes: dict = {}
+        self._withdrawn: set = set()    # (deployment, invite_id) whose preview was taken back
         self._machines: dict = {}   # (deployment, uuid) -> the deposit's X-Mnem-Machine fingerprint
         self._deposits: dict = {}   # (deployment, invite id) -> {uuid, ...}: the join requests made through it
         self._previews: dict = {}   # (deployment, invite id) -> the joiner's preview of what it brings
@@ -255,13 +268,35 @@ class InMemoryStore:
 
     def get_invite_preview(self, deployment: str, invite_id: str) -> Optional[dict]:
         p = self._previews.get((deployment, invite_id))
-        return dict(p) if p else None
+        return dict(p) if p and (deployment, invite_id) not in self._withdrawn else None
 
-    def drop_invite_preview(self, deployment: str, invite_id: str) -> None:
+    def drop_invite_preview(self, deployment: str, invite_id: str, *, for_good: bool = True) -> None:
+        if for_good:                            # taken back: one still on its way is never shown
+            self._withdrawn.add((deployment, invite_id))
         self._previews.pop((deployment, invite_id), None)
 
     def invite_first_use(self, deployment: str, invite_id: str) -> Optional[str]:
         return self._first_use.get((deployment, invite_id))
+
+    def note_declined(self, deployment: str, who: str) -> None:
+        with self._lock:
+            self._declined[(deployment, who)] = self._declined.get((deployment, who), 0) + 1
+
+    def declines(self, deployment: str, who: str) -> int:
+        return self._declined.get((deployment, who), 0)
+
+    def put_lane_note(self, deployment: str, key: str, note: dict, *, only_new: bool = False) -> bool:
+        with self._lock:
+            if only_new and (deployment, key) in self._lane_notes:
+                return False
+            self._lane_notes[(deployment, key)] = dict(note)
+        return True
+
+    def lane_notes(self, deployment: str) -> dict:
+        return {k: dict(n) for (dep, k), n in self._lane_notes.items() if dep == deployment}
+
+    def drop_lane_note(self, deployment: str, key: str) -> None:
+        self._lane_notes.pop((deployment, key), None)
 
 
 class GcsStore:  # pragma: no cover — live backend (needs google-cloud-storage + a bucket)
@@ -273,6 +308,9 @@ class GcsStore:  # pragma: no cover — live backend (needs google-cloud-storage
         <prefix>/<deployment>/invites/<uuid>.json -> {"invite_id"}  (which invite the join came through)
         <prefix>/<deployment>/invite-uses/<invite_id>.json -> {"uuid"}  (the invite's first join)
         <prefix>/<deployment>/invite-previews/<invite_id>.json -> the joiner's preview of what it brings
+        <prefix>/<deployment>/invite-withdrawn/<invite_id>.json -> {} (its preview was taken back, for good)
+        <prefix>/<deployment>/lane-notes/<key>.json -> what the automatic lane began and has not settled
+        <prefix>/<deployment>/joins-declined/<who>.json -> how many joins from that address the custodian declined
     """
 
     def __init__(self, bucket: str, *, prefix: str = "intake", client=None) -> None:
@@ -569,14 +607,63 @@ class GcsStore:  # pragma: no cover — live backend (needs google-cloud-storage
             json.dumps(preview), content_type="application/json")
 
     def get_invite_preview(self, deployment: str, invite_id: str) -> Optional[dict]:
-        return self._read(self._blob(deployment, "invite-previews", f"{invite_id}.json"))
+        p = self._read(self._blob(deployment, "invite-previews", f"{invite_id}.json"))
+        # looked for LAST: a preview that was on its way when it was taken back is not shown
+        return None if p is None or self._read(self._blob(deployment, "invite-withdrawn", f"{invite_id}.json")) is not None else p
 
-    def drop_invite_preview(self, deployment: str, invite_id: str) -> None:
+    def drop_invite_preview(self, deployment: str, invite_id: str, *, for_good: bool = True) -> None:
+        if for_good:                            # taken back: one still on its way is never shown
+            self._blob(deployment, "invite-withdrawn", f"{invite_id}.json").upload_from_string("{}", content_type="application/json")
         blob = self._blob(deployment, "invite-previews", f"{invite_id}.json")
         try:
             if blob.exists():
                 blob.delete()
         except Exception as exc:  # noqa: BLE001 — a concurrent withdraw got there first: it is gone either way
+            if type(exc).__name__ not in ("NotFound", "FileNotFoundError"):
+                raise
+
+    def note_declined(self, deployment: str, who: str) -> None:
+        """One more. Written only over the count that was read, so two declines at once are two. Raises when it is not kept."""
+        for _ in range(8):
+            kept, gen = self._read_gen(deployment, "joins-declined", who)
+            try:
+                self._blob(deployment, "joins-declined", f"{who}.json").upload_from_string(
+                    json.dumps({"count": (0 if kept is None else int(kept["count"])) + 1}), content_type="application/json",
+                    if_generation_match=gen)
+                return
+            except Exception as exc:  # noqa: BLE001
+                if type(exc).__name__ != "PreconditionFailed":
+                    raise
+        raise RuntimeError("the decline could not be counted: others were written at the same time")
+
+    def declines(self, deployment: str, who: str) -> int:
+        kept = self._read(self._blob(deployment, "joins-declined", f"{who}.json"))
+        return 0 if kept is None else int(kept["count"])
+
+    def put_lane_note(self, deployment: str, key: str, note: dict, *, only_new: bool = False) -> bool:
+        try:
+            self._blob(deployment, "lane-notes", f"{key}.json").upload_from_string(
+                json.dumps(note), content_type="application/json", **({"if_generation_match": 0} if only_new else {}))
+        except Exception as exc:  # noqa: BLE001
+            if only_new and type(exc).__name__ == "PreconditionFailed":
+                return False
+            raise
+        return True
+
+    def lane_notes(self, deployment: str) -> dict:
+        prefix, out = f"{self._prefix}/{deployment}/lane-notes/", {}
+        for blob in self._bucket.list_blobs(prefix=prefix):
+            try:
+                out[blob.name[len(prefix):-len(".json")]] = json.loads(blob.download_as_bytes())
+            except Exception as exc:  # noqa: BLE001 — dropped since it was listed: there is none
+                if type(exc).__name__ not in ("NotFound", "FileNotFoundError"):
+                    raise
+        return out
+
+    def drop_lane_note(self, deployment: str, key: str) -> None:
+        try:
+            self._blob(deployment, "lane-notes", f"{key}.json").delete()
+        except Exception as exc:  # noqa: BLE001 — already gone is the goal
             if type(exc).__name__ not in ("NotFound", "FileNotFoundError"):
                 raise
 
@@ -673,14 +760,19 @@ class _FileBlob:  # one file, the way GcsStore uses a blob
         self._folders()
         with self._lock():
             if if_generation_match == 0:                 # create-if-absent: the first writer wins
+                if os.path.lexists(self.path):           # nobody writes it meanwhile: the lock is held
+                    raise _precondition_failed()
+                tmp = f"{self.path}.{os.getpid()}.{_s.token_hex(4)}.tmp"
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 try:
-                    fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                except FileExistsError:
-                    raise _precondition_failed() from None
-                with os.fdopen(fd, "wb") as f:
-                    f.write(raw)
-                    f.flush()
-                    os.fsync(f.fileno())
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(raw)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp, self.path)           # whole or not there: a stop in between leaves no empty file
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
                 return
             if if_generation_match is not None:
                 try:

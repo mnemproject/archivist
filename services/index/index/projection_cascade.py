@@ -28,8 +28,8 @@ import os
 import time
 from typing import Any, Callable, Dict, List, Optional, Protocol
 
-from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel
+from fastapi import FastAPI, Header, HTTPException, Request
+from pydantic import BaseModel, StrictBool
 
 from content.store import ContentError
 
@@ -43,6 +43,7 @@ PROJECTION_STATUS_ROUTE = "/projection/status"   # are the reported changes file
 ADOPT_ROUTE = "/_tasks/adopt"
 REPROJECT_ROUTE = "/_tasks/reproject"
 ACL_ROUTE = "/acl/projection"
+KEEPER_PAUSE_ROUTE = "/acl/keeper-pause"   # the same mark, from the service that puts the chain node to sleep
 HEARTBEAT_ROUTE = "/acl/heartbeat"   # cheap liveness (no table rewrite) — keeps the gate warm while up
 PAUSE_ROUTE = "/acl/pause"           # dynamic-chain: mark paused so a frozen chain's ACL keeps serving
 
@@ -100,6 +101,10 @@ class HeartbeatRequest(BaseModel):
     # lets `finalized_head − block_number` grow and the gate fails closed. This split is the whole
     # correctness of the heartbeat — see `acl_heartbeat` below.
     block_number: Optional[int] = None
+
+
+class KeeperPauseRequest(BaseModel):
+    paused: StrictBool
 
 
 class PauseRequest(BaseModel):
@@ -189,8 +194,11 @@ def add_cascade_routes(
     delta_rows: Optional[Callable[..., dict]] = None,
     full_rows: Optional[Callable[..., dict]] = None,
     landed_steps: Optional[Callable[..., list]] = None,
+    is_keeper: Optional[Callable[[str], bool]] = None,
 ) -> None:
     """Mount the cascade routes.
+
+    - `is_keeper(bearer) -> bool`: is this the Google identity token of the archive's own keeper? None: no such route.
 
     - `repository`: the index Repository (`refresh_paths`, `put_book`, `remove_book`, `root_kuri`,
       `apply_acl_snapshot`).
@@ -531,3 +539,14 @@ def add_cascade_routes(
             raise HTTPException(status_code=403, detail="not authorized")
         repository.set_acl_paused(req.paused)
         return {"status": "paused" if req.paused else "resumed"}
+
+    if is_keeper is not None:
+        @app.post(KEEPER_PAUSE_ROUTE)
+        def acl_keeper_pause(req: KeeperPauseRequest, authorization: str = Header(default="")) -> dict:
+            # The keeper holds no chain key, so it cannot sign like the watcher. Google says who it is instead. It can set
+            # this mark and nothing else: the access list itself still comes only from the watcher.
+            kind, _, token = authorization.partition(" ")
+            if kind.lower() != "bearer" or not token or not is_keeper(token):
+                raise HTTPException(status_code=403, detail="not authorized")
+            repository.set_acl_paused(req.paused)
+            return {"status": "paused" if req.paused else "resumed"}

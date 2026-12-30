@@ -375,6 +375,26 @@ def listener_only_refusal(params: dict, invite: Optional[dict]) -> Optional[str]
     return None
 
 
+def auto_seat_refusal(params: dict, invite: Optional[dict]) -> Optional[str]:
+    """None unless `params.auto_seat` asks for a seat this mode cannot make, else why not. `auto_seat` is the seat the
+    automatic lane makes for an address the custodian already approved by hand (`address_lane.seat_invited_address`): the
+    invite must say so itself (`auto_seat`, invite 1.6.0), and the machine's kind must be the one the custodian ticked then.
+    Absent or false: None. Not a bool: refused."""
+    auto = params.get("auto_seat", False)
+    if type(auto) is not bool:
+        return "auto_seat is true or false; nothing was written"
+    if not auto:
+        return None
+    inv = invite or {}
+    if not inv.get("for_address") or not isinstance(inv.get("auto_seat"), dict):
+        return "the custodian did not say this address may be let in without asking them again; nothing was written"
+    if params.get("tier", "reader") != "reader" or params.get("listener_only") or params.get("headless_actant") is not None:
+        return "an automatic seat is at tier reader, and never a headless actant's; nothing was written"
+    if params.get("machine_kind") != inv["auto_seat"].get("machine_kind"):
+        return "the machine is not the kind the custodian approved; nothing was written"
+    return None
+
+
 def seat_machine_name(address: str) -> str:
     """The name of the `machine` record a seat files for `address`: fixed by the address, so a re-run names the same
     machine (`m-` and 10 hex of the address key's sha256; the person renames it, the uuid stays)."""
@@ -469,7 +489,24 @@ def plan_seat(*, params: dict, principal: dict, stack: Any, rb_book: str, rb_cha
             notes.append(f"channel {a['channel']} is said to be none of theirs, but only they and the custodian{', and the console that reads it,' if reader else ''} are on it: "
                          "if it is their request book, a second one is made and what they sent is split between the two")
 
-    lo_why = listener_only_refusal(params, invite)
+    # AN INVITE FOR ONE ADDRESS: a joiner it may not seat now is refused here, before anything is written, and is never
+    # seated as a plain join instead (another address, used, expired, revoked, its asker gone, a namespace changed).
+    from .address_invites import address_seat_refusal  # noqa: PLC0415 — it imports this package's siblings
+    from .invites import ADDRESS_BOUND, UNREADABLE  # noqa: PLC0415
+    if invite is None and (invite_note or "").startswith(UNREADABLE):
+        raise SeatRefused(f"{invite_note}: it may be for another address, so nobody is seated through it until it can be "
+                          "read; try again; nothing was written")
+    if invite is None and (invite_note or "").startswith(ADDRESS_BOUND):
+        raise SeatRefused(f"{invite_note}; nothing was written")
+    if (invite or {}).get("for_address"):
+        from ..context import ToolContext  # noqa: PLC0415
+        why = address_seat_refusal(
+            ToolContext(stack=stack), stack, dep, invite, joiner, now=now, request_book=rb_book, request_channel=rb_channel,
+            inventory_book_uuid=params.get("inventory_book_uuid") or dep.get("custodian_principal_book"),
+            inventory_channel=params.get("inventory_channel") or dep.get("custodian_principal_channel"))
+        if why:
+            raise SeatRefused(f"{ADDRESS_BOUND}: {why}; nothing was written")
+    lo_why = listener_only_refusal(params, invite) or auto_seat_refusal(params, invite)
     if lo_why:
         raise SeatRefused(lo_why)
     listener_only = params.get("listener_only") is True
@@ -695,6 +732,10 @@ def plan_seat(*, params: dict, principal: dict, stack: Any, rb_book: str, rb_cha
         if invite.get("machine_of"):
             invite_view["machine_of"] = invite["machine_of"]
             invite_view["machine_kind"] = invite.get("machine_kind") or "unclassified"
+        if invite.get("for_address"):
+            invite_view["for_address"] = invite["for_address"]
+        if params.get("auto_seat") is True:       # likewise absent for every seat made by hand
+            invite_view["auto_seat"] = True
         if listener_only:                 # absent → the digest of every other invite seat is unchanged
             invite_view["listener_only"] = True
         n = len(invite_view["grants"])

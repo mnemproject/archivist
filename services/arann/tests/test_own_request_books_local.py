@@ -95,7 +95,8 @@ def test_the_preview_of_a_stopped_admission_knows_the_book_it_made(tmp_path):
     with pytest.raises(RuntimeError):
         a.admit(None, {"uuid": UUID})
     a.preview(None, {"uuid": UUID})
-    assert [p["existing"] for n, p in calls if n == "seat_preview"] == [{"channel_id": 40, "book_uuid": "their-book"}]
+    # the admission looks once itself, before it begins (they came through an invite): there is no book yet
+    assert [p.get("existing") for n, p in calls if n == "seat_preview"] == [None, {"channel_id": 40, "book_uuid": "their-book"}]
 
 
 def test_check_and_repair_name_this_archives_own_books(tmp_path):

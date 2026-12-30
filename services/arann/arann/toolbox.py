@@ -220,6 +220,17 @@ def channel_answers(params: dict) -> dict:
     return {k: params[k] for k in ANSWERS if params.get(k) not in (None, [])}
 
 
+def workstation_tick(params: dict) -> dict:
+    """The custodian's tick on the join, "a person sits at this machine": without it no read-and-write namespace seat is
+    given (`seat_records.seat_machine`). Any other kind is refused: a headless one is only ever the invite's own."""
+    said = params.get("machine_kind")
+    if said in (None, ""):
+        return {}
+    if said != "workstation":
+        raise ValueError("machine_kind is only ever ticked as workstation; nothing was written")
+    return {"machine_kind": "workstation"}
+
+
 class Admissions:
     """Who asked to join through this archive's intake, and the two answers. `admit` runs the toolbox's
     `join_accept` (the seat mnem.com's custodian console runs: scribe, fund, the joiner's principal book, the
@@ -454,6 +465,37 @@ class Admissions:
         return {"invite": out.get("invite"), "path": f"/join/{self.deployment}?invite={token}",
                 "expires_at": minted["expires_at"], "preview": preview}
 
+    def mint_door(self, *, deployment: str, ttl_seconds: int) -> dict:
+        """A door for an invite someone ASKED for (`invite_address`): the intake's answer, for the toolbox tool, which seals
+        the link to the asker. The link is in the answer alone: an error here names the status and never the body."""
+        import json
+        if deployment != self.deployment:
+            raise ValueError("a door is minted for this archive only")
+        status, raw = self.intake._http("POST", f"{self.intake._base}/invites/{self.deployment}", self.intake._headers(),
+                                        json.dumps({"ttl_seconds": int(ttl_seconds)}).encode())
+        if status != 200:
+            raise RuntimeError(f"the intake did not mint a link ({status})")
+        return json.loads(raw)
+
+    def publish_requested(self, ctx: Any, out: dict) -> str:
+        """Publish what an invite someone asked for brings (its address too, so the door can turn others away), and
+        withdraw it again if the invite was revoked meanwhile. Never fatal: see `_publish_preview`."""
+        said = self._publish_preview(out.get("joiner_preview"))
+        if said == "published":
+            try:
+                again = self._run_tool("invite_preview", ctx, {"deployment": self.dep, "invite_id": out["invite_id"]})
+            except Exception as exc:  # noqa: BLE001 — the invite stands; the seat checks it again
+                print(f"[arann] invite not read again: {type(exc).__name__}", file=sys.stderr, flush=True)
+                return said
+            if (again or {}).get("status") == "done" and not again.get("preview"):
+                self._withdraw_preview(out["invite_id"])
+                return "withdrawn"
+        return said
+
+    def withdraw_requested(self, invite_id: str) -> str:
+        """Take what a revoked invite brings off the intake. Never fatal: see `_withdraw_preview`."""
+        return self._withdraw_preview(invite_id)
+
     def _publish_preview(self, preview: Any) -> str:
         """Publish what the invite brings to the intake, where the joiner's room shows it before the deposit
         (A1). `published`, `none` (nothing to show) or `not_published` — never fatal: the invite stands either
@@ -545,7 +587,7 @@ class Admissions:
         if req is None:
             raise ValueError(f"no pending request {uuid!r} at {self.deployment}'s intake")
         p = {"packet": req, "custodian": self.custodian, "deployment": self._dep_for(params.get("via")),
-             "tier": params.get("tier") or "reader"}
+             "tier": params.get("tier") or "reader", **workstation_tick(params)}
         mark = self._remembered(uuid, params)
         p.update({**mark.get("answers", {}), **channel_answers(params)})
         made = mark.get("existing")     # an admission that stopped: without it their own book looks unexplained
@@ -624,6 +666,7 @@ class Admissions:
         tier = params.get("tier") or "reader"
         if tier not in ("reader", "writer"):
             raise ValueError("tier is reader or writer")
+        workstation_tick(params)            # a wrong one is refused before the admission begins
         mark = self._remembered(uuid, params)
         said = {**mark.get("answers", {}), **channel_answers(params)}
         if said and not params.get("preview_digest"):
@@ -639,6 +682,8 @@ class Admissions:
         if req is None:
             raise ValueError(f"no pending request {uuid!r} at {self.deployment}'s intake (answered already?)")
         existing = mark.get("existing")
+        if (via.get(uuid) or {}).get("invite_id") and not params.get("preview_digest") and not mark.get("begun"):
+            self.preview(ctx, params)       # raises when its invite seats nobody (another address, say): still declinable then
 
         def write(body: dict) -> None:
             tmp = state + ".tmp"
@@ -646,6 +691,15 @@ class Admissions:
             with _os.fdopen(fd, "w") as f:
                 f.write(_json.dumps(body))
             _os.replace(tmp, state)
+
+        # The intake is told that a person admits them, so its automatic lanes leave this join alone. Before "begun": where the
+        # intake refuses (it was answered meanwhile), nothing began. An older intake that keeps no such word goes on as before, and
+        # so does an admission that began earlier and whose answer was only half stored: admitting again finishes it.
+        try:
+            self.intake.set_seat_progress(self.deployment, uuid, "approved")
+        except RuntimeError as e:
+            if not str(e).endswith((" 404", " 405", " 501", *((" 409",) if mark.get("begun") else ()))):
+                raise
 
         # BEGUN, before any chain write: a decline is refused from here (this request holds chain access soon). What is
         # on file stays on file, also a book this try no longer names: the join may refuse the try, and a saved book
@@ -662,7 +716,7 @@ class Admissions:
             write({**new, "begun": on_file.get("begun") or self.now(), "existing": coords,
                    **({"answers": named} if named else {})})
         p = {"packet": req, "custodian": self.custodian, "deployment": self._dep_for(params.get("via")), "tier": tier,
-             **said}
+             **workstation_tick(params), **said}
         if params.get("preview_digest"):            # what the custodian saw on the sheet; changed since → refused
             p["preview_digest"] = str(params["preview_digest"])
         if existing:
@@ -732,11 +786,10 @@ class Admissions:
         if self._apply_invite is not None:
             return self._apply_invite
 
-        def apply(**kw: Any) -> dict:                # the tool adapter's own wiring, with this archive's ledger
-            from custodian_toolbox.tools.invites import apply_invite_grants
-            return apply_invite_grants(ctx, deployment=self.dep, inventory_book_uuid=self._dep["custodian_principal_book"],
-                                       inventory_channel=self._dep["custodian_principal_channel"], **kw)
-        return apply
+        # the tool adapter's own wiring, with this archive's ledger
+        from custodian_toolbox.tools.onboarding import invite_applier
+        return invite_applier(ctx, deployment=self.dep, inventory_book_uuid=self._dep["custodian_principal_book"],
+                              inventory_channel=self._dep["custodian_principal_channel"])
 
     def tools(self) -> dict:
         return {"door_status": self.door_status, "joining": self.joining, "preview": self.preview,
@@ -782,7 +835,7 @@ EXECUTED_KINDS = frozenset({"grant_balance", "create_book", "grant_read", "grant
 #: safe to run again: join_project files the same role, connect_book adopts a seat it made, create_namespace (NS1c)
 #: adopts the namespace its request made (`origin_request`).
 TOOL_KINDS = frozenset({"join_project", "connect_book", "create_namespace", "deliver_message", "request_keys",
-                        "design_namespaces"})
+                        "design_namespaces", "invite_address", "revoke_machine_invite"})
 #: organization plan D3: a message the post office HELD for a person. Approving RELEASES it (the post office drain's
 #: `release_held`, which re-checks the held bytes, the sender and the recipient's current policy before it files);
 #: rejecting DROPS it. Only a deliver_message the post office itself filed is acted on.
@@ -877,7 +930,8 @@ class Requests:
                  routed: Optional[Callable[[], dict]] = None, dispatch: Optional[Callable] = None,
                  seams: Optional[Callable] = None, releaser: Optional[Callable] = None,
                  postoffice: Optional[str] = None, own_books: Optional[Callable] = None,
-                 deployment: Optional[Callable[[], dict]] = None):
+                 deployment: Optional[Callable[[], dict]] = None, doors: Any = None):
+        self._doors = doors                         # `invite_address`: mints the door, publishes what it brings (Admissions)
         self._dep = deployment                      # this archive's coordinates, its directory included (Admissions.dep)
         self._pausing: set = set()                  # designs asked to stop after the step they are on (their state files)
         self.rb, self.rc, self.custodian = request_book, int(request_channel), custodian
@@ -1143,7 +1197,8 @@ class Requests:
         if by_hand(req):                            # NS1c: never through the Executor, which routes these
             return self._approve_by_hand(ctx, book, req, again=bool(params.get("again")))
         if req.get("kind") in TOOL_KINDS:
-            return self._approve_by_tool(ctx, book, req, index_page_ok=params.get("index_page_ok"))
+            return self._approve_by_tool(ctx, book, req, index_page_ok=params.get("index_page_ok"),
+                                         ticks={k: True for k in ("let_in", "workstation") if params.get(k) is True})
         if req.get("kind") not in EXECUTED_KINDS:
             raise ValueError(f"approving a {req.get('kind')!r} request here is not built yet: answer it with a note")
         st = self._state(uuid)
@@ -1254,7 +1309,7 @@ class Requests:
             raise ValueError(f"it cannot be shown that {req.get('requester')} filed this request "
                              f"({type(e).__name__}: {str(e)[:200]}): not carried out") from None
 
-    def _approve_by_tool(self, ctx: Any, book: Any, req: dict, *, index_page_ok: Any = None) -> dict:
+    def _approve_by_tool(self, ctx: Any, book: Any, req: dict, *, index_page_ok: Any = None, ticks: Any = None) -> dict:
         """join_project: the role on the project (filed in the ledger, the requester seated on its books), then
         the request closed with what was done, delivered into their book. connect_book: the tool re-reads the
         request, seats the address on the book the CHAIN names, and advances the request itself."""
@@ -1266,6 +1321,10 @@ class Requests:
             return self._release_held(ctx, book, req)
         if kind == "request_keys":
             return self._deliver_keys(ctx, book, req, seams, index_page_ok=index_page_ok)
+        if kind == "invite_address":
+            return self._invite_address(ctx, book, req, seams, ticks or {})
+        if kind == "revoke_machine_invite":
+            return self._take_back_invite(ctx, book, req)
         if kind == "join_project":
             p = req.get("params") or {}
             st = self._state(uuid)
@@ -1307,6 +1366,41 @@ class Requests:
         if out.get("status") != "done":
             raise RuntimeError(f"not carried out: {out.get('reason') or out.get('status')}")
         return {"request": uuid, "kind": kind, "status": "done", "note": out.get("reason")}
+
+    def _invite_address(self, ctx: Any, book: Any, req: dict, seams: dict, ticks: dict) -> dict:
+        """Let ONE ADDRESS into the namespaces asked for (the toolbox's `invite_address`, which checks everything again and
+        settles the request): a new one gets a link, sealed to the person who asked and never in what this returns; one
+        already in the archive is given the access itself (`outcome` `seated` or `already`), and there is no link. `ticks` are
+        the custodian's own, from this approval: let them in without a second one (`let_in`), and this is a person's own
+        computer (`workstation`). A sudo act waits for a signature here, so `let_in` comes back not ready, with why, and
+        their join waits for the custodian as before."""
+        dep = self._dep() if self._dep is not None else {}
+        if self._doors is None or not dep.get("directory_databook"):
+            raise ValueError("this archive cannot make invites yet: set up its people directory first")
+        out = self._tool("invite_address", ctx, {
+            "request": req, "request_book": self.rb, "request_channel": self.rc, "live_book": book, "deployment": dep,
+            "mint_link": self._doors.mint_door, "deliver": seams.get("key"), "inventory_book_uuid": self.inv,
+            "inventory_channel": self.inv_ch, "committed_at": self.now(), **ticks})
+        if out.get("status") != "done":
+            raise RuntimeError(f"not carried out: {out.get('reason') or out.get('status')}")
+        return {"request": req.get("uuid"), "kind": "invite_address", "status": "done", "note": out.get("reason"),
+                **{k: out.get(k) for k in ("address", "invite_id", "expires_at", "namespaces", "outcome", "notices", "let_in")
+                   if out.get(k) is not None},
+                "preview": self._doors.publish_requested(ctx, out) if out.get("invite_id") else "none"}
+
+    def _take_back_invite(self, ctx: Any, book: Any, req: dict) -> dict:
+        """An invite someone asked for, taken back at their own word (the toolbox's `revoke_machine_invite`, which checks that
+        the invite is theirs and settles the request). It only narrows."""
+        dep = self._dep() if self._dep is not None else {}
+        if self._doors is None or not dep.get("directory_databook"):
+            raise ValueError("this archive has no invites: it has no people directory")
+        out = self._tool("revoke_machine_invite", ctx, {
+            "request": req, "request_book": self.rb, "request_channel": self.rc, "live_book": book, "deployment": dep,
+            "committed_at": self.now()})
+        if out.get("status") != "done":
+            raise RuntimeError(f"not carried out: {out.get('reason') or out.get('status')}")
+        return {"request": req.get("uuid"), "kind": "revoke_machine_invite", "status": "done", "note": out.get("reason"),
+                "invite_id": out.get("invite_id"), "preview": self._doors.withdraw_requested(str(out.get("invite_id") or ""))}
 
     # ---- request_keys (O17 K1): a seated address asks for a book's key --------------------------------------------
 
@@ -2649,7 +2743,7 @@ def live_app():  # pragma: no cover — wires the live chain, stores and the sto
                    keyring_path=os.environ.get("MNEM_KEYRING_PATH", ""), state_dir=os.environ["TOOLBOX_STATE_DIR"],
                    index_url=os.environ.get("MNEM_SHARED_INDEX_URL", ""), routed=_processor_routed,
                    releaser=_post_office_releaser() if os.environ.get("POSTOFFICE_BUCKET") else None,
-                   postoffice=os.environ.get("POSTOFFICE_ADDRESS") or None, deployment=lambda: adm.dep)
+                   postoffice=os.environ.get("POSTOFFICE_ADDRESS") or None, deployment=lambda: adm.dep, doors=adm)
     books = Books(admissions=adm, keyring_path=os.environ.get("MNEM_KEYRING_PATH", ""), folder_gate=_folder_gate(deployment))
     people = People(admissions=adm)
     seat_terms = SeatTerms(processor_url=os.environ.get("TOOLBOX_PROCESSOR_URL", ""), token=token)

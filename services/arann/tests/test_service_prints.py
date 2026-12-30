@@ -26,9 +26,9 @@ def files_of(*extra):
 @pytest.mark.parametrize("path,changed", [
     ("services/index/code.py", {"index", "processor", "watcher", "selfhost-relay", "selfhost-toolbox", "custodian-session"}),
     ("services/intake/new.py", {"intake", "selfhost-relay", "selfhost-toolbox", "custodian-session"}),
-    ("services/_wheels/code.py", set(P.MADE_FROM) - {"media", "auth", "console"}),
+    ("services/_wheels/code.py", set(P.MADE_FROM) - {"media", "auth", "console", "selfhost-keeper"}),
     ("vendor/mnem-media-server/code.py", {"media"}),
-    ("services/_cloudkit/code.py", {"selfhost-relay", "selfhost-toolbox", "custodian-session", "auth", "console"}),
+    ("services/_cloudkit/code.py", {"selfhost-relay", "selfhost-toolbox", "custodian-session", "auth", "console", "selfhost-keeper"}),
     ("services/arann/arann/tenantrun.py", {"intake", "processor", "watcher"}),
     ("services/arann/arann/custody.py", set(P.MADE_FROM) - {"index", "media"}),
     ("services/arann/arann/gcprender.py", set(P.MADE_FROM)),

@@ -15,7 +15,7 @@ secrets mounted as files (``secret_files``), the code source (``image`` digest, 
 region and service account (``cloud``), the VPC connector and egress (``vpc``), min/max instances and
 concurrency (``scaling``), cpu, memory, cpu throttling and the request timeout (``resources``), and ingress and
 the public invoker (``access``). Every other setting is left as it is live: probes, startup cpu boost, ports,
-non-secret ``valueFrom`` env, non-secret volumes. Those are never a diff entry — the deploy does not touch them
+non-secret ``valueFrom`` env, a service's own key and book card (``SERVICE_OWN``), non-secret volumes. Those are never a diff entry — the deploy does not touch them
 — and ``unmanaged_live`` names the ones present, so ``adopt`` can warn the custodian that they are unmanaged.
 
 THE DIFF NAMES KEYS, NEVER VALUES. Its lines travel into terminals, request responses and logs; an env value is
@@ -70,6 +70,10 @@ LIVE_INGRESS_TIERS = {
     "internal-and-cloud-load-balancing": "private",
 }
 assert set(LIVE_INGRESS_TIERS.values()) <= set(INGRESS_TIERS)
+
+#: what a deploy gives a service of its own (custodian_toolbox/service_identity.py): its key and its book card. Never a spec's,
+#: so never adopted, compared or removed
+SERVICE_OWN = ("MNEM_SERVICE_KEY", "MNEM_SERVICE_BOOK")
 
 PUBLIC_INVOKER_ROLE = "roles/run.invoker"
 PUBLIC_MEMBER = "allUsers"
@@ -138,13 +142,17 @@ def _container(service: dict) -> dict:
 
 
 def _split_env(container: dict) -> tuple:
-    """(plain env {name: value}, secret env {name: {secret, version}}, non-secret valueFrom names)."""
+    """(plain env {name: value}, secret env {name: {secret, version}}, names the spec leaves alone: a non-secret valueFrom, and
+    a service's own key and book card, whose values go no further than here)."""
     env: dict = {}
     secrets: dict = {}
     other: list = []
     for item in container.get("env") or []:
         name = item.get("name")
         if not name:
+            continue
+        if name in SERVICE_OWN:
+            other.append(name)
             continue
         ref = (item.get("valueFrom") or {}).get("secretKeyRef")
         if ref is not None:
@@ -313,7 +321,8 @@ def unmanaged_live(service: dict) -> list:
             _template_annotations(service).get(_ANN_VPC_CONNECTOR):
         out.append("vpc egress with no connector (left as it is live)")
     _env, _secrets, other = _split_env(container)
-    out += [f"env {n} from a non-secret valueFrom (left as it is live)" for n in sorted(other)]
+    out += [f"env {n} " + ("is the service's own" if n in SERVICE_OWN else "from a non-secret valueFrom") + " (left as it is live)"
+            for n in sorted(other)]
     secret_vols = _secret_volumes(service)
     out += [f"volume mounted at {m.get('mountPath') or m.get('name')} (not a secret; left as it is live)"
             for m in container.get("volumeMounts") or [] if m.get("name") not in secret_vols]

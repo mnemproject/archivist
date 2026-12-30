@@ -65,6 +65,7 @@ INTAKE_PUBLIC = (
 INDEX_PUBLIC = (
     ("GET", re.compile(r"/health")),
     ("GET", re.compile(rf"/books/{UUID}/(root_kuri|head)")),
+    ("POST", re.compile(r"/books/versions")),            # the same fact as /root_kuri, for many books at once
     ("GET", re.compile(r"/principal-book")),
     ("GET", re.compile(r"/public/feed")),
     ("POST", re.compile(r"/authorize-(request|batch|prefix|write|write-prefix|write-batch)")),

@@ -32,7 +32,7 @@ ACTIONS = ("install", "update", "rollback", "retry", "open")
 #: chain upgrade needs a wallet sign-in as one of the archive's identities: a new id never becomes reachable from the
 #: link by appearing in a record.
 SERVICE_IDS = ("google-project", "keys-backup", "chain-node", "store-index", "media", "founding", "intake", "relay",
-               "processor-watcher", "toolbox-session", "console", "chain-records", "save-test", "reading-room")
+               "processor-watcher", "toolbox-session", "auto-pause", "console", "chain-records", "save-test", "reading-room")
 CHAIN_UPGRADE = "chain-upgrade"
 #: the whole archive, in `now` and in the address of its two actions
 ARCHIVE = "archive"
@@ -65,6 +65,8 @@ REGIONS = (("asia-southeast1", "Singapore"), ("asia-south1", "Mumbai"), ("asia-e
            ("us-east1", "South Carolina"), ("us-west1", "Oregon"), ("southamerica-east1", "São Paulo"))
 PROJECT = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
 
+NAP_HOURS = 2                    # what a new archive starts with (arann/autopause.py, DEFAULT_HOURS)
+HOURS = range(1, 25)             # how long without use before the chain node sleeps
 READ_TIMEOUT = 45.0
 _UNSAFE = re.compile("[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")      # and half a character, which no page can send
 _ISO = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?(Z|[+-]\d\d:?\d\d)")
@@ -285,6 +287,21 @@ def _updates(raw: object) -> Optional[dict]:
     return {"automatic": raw["automatic"], "timer": raw.get("timer") is True, "problem": _problem(raw.get("problem"))}
 
 
+NAP_STATES = ("off", "awake", "asleep", "waking", "failed", "unknown")
+
+
+def _nap(raw: object) -> Optional[dict]:
+    """Does the chain node sleep while nobody uses the archive, and does it sleep now? None: this archive cannot have it."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("on"), bool) or raw.get("state") not in NAP_STATES:
+        return None
+    hours = _count(raw.get("hours"))
+    return {"on": raw["on"], "installed": raw.get("installed") is True, "hours": hours if hours in HOURS else NAP_HOURS, "state": raw["state"],
+            "since": _iso(raw.get("since")), "saved_usd": _usd(raw.get("saved_usd")), "looked_at": _iso(raw.get("looked_at")),
+            "problem": _problem(raw.get("problem")),
+            "why_awake": [" ".join(x.split())[:200] for x in _list(raw.get("why_awake"))[:5] if isinstance(x, str) and x.strip()],
+            "actions": [x for x in ("on", "hours", "off", "wake") if x in _list(raw.get("actions"))]}
+
+
 def clean_checklist(raw: object, dep: str) -> dict:
     if not isinstance(raw, dict) or raw.get("format") != CHECKLIST_FORMAT or raw.get("deployment") != dep:
         raise svcmod.ServicesError("arann checklist printed something this page does not know")
@@ -307,7 +324,7 @@ def clean_checklist(raw: object, dep: str) -> dict:
             "account": _opt(raw.get("account"), 200), "monthly_usd": _usd(raw.get("monthly_usd")),
             "plan": _plan(raw.get("plan")), "checked_at": _iso(raw.get("checked_at")),
             "archivist": _archivist(raw.get("archivist")),
-            "updates": _updates(raw.get("updates")), "console_url": console_url, "first_steps": _link(raw.get("first_steps")),
+            "updates": _updates(raw.get("updates")), "auto_pause": _nap(raw.get("auto_pause")), "console_url": console_url, "first_steps": _link(raw.get("first_steps")),
             "finish": _finish(raw.get("finish")), "now": now, "pause": _pause(raw.get("pause")), "services": rows,
             "activity": [{"at": _iso(x.get("at")), "text": _t(x.get("text")), "ok": x.get("ok") is not False}
                          for x in _list(raw.get("activity"))[:50] if isinstance(x, dict) and _t(x.get("text"))]}
@@ -403,6 +420,7 @@ LOOK_EVERY, UPDATES_EVERY, RETRY_UPDATES = 600.0, 24 * 3600.0, 3600.0
 CHECK_TIMEOUT = 900.0
 LOOK, UPDATES = "look", "updates"
 AUTO_ON, AUTO_OFF = "automatic-on", "automatic-off"          # the switch on the deployment's page
+NAP_ON, NAP_OFF, NAP_WAKE = "auto-pause-on", "auto-pause-off", "auto-pause-wake"    # the chain node sleeps while nobody uses the archive
 
 
 def age(iso: Optional[str], now: float) -> float:
@@ -577,6 +595,13 @@ def finish_argv(arann: svcmod.Arann, dep: str, step: str, state: str) -> list[st
 def automatic_argv(arann: svcmod.Arann, dep: str, on: bool) -> list[str]:
     arann.check(dep)
     return arann._argv("upgrade", dep, "--auto", "nightly" if on else "off", "--yes")
+
+
+def nap_argv(arann: svcmod.Arann, dep: str, verb: str, hours: Optional[int] = None) -> list[str]:
+    arann.check(dep)
+    if verb not in (NAP_ON, NAP_OFF, NAP_WAKE) or (verb == NAP_ON) != (hours in HOURS):
+        raise svcmod.ServicesError("choose 1 to 24 hours")
+    return arann._argv("autopause", dep, verb.rsplit("-", 1)[1], *(["--hours", str(hours)] if hours else []), "--yes")
 
 
 def release(rows: list[dict]) -> str:

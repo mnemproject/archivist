@@ -517,7 +517,9 @@ def _survey_jobs(s: Survey, run: Run, rec_before: dict) -> None:
     mine = {f"arann-{s.deployment}-processor": ("the job that wakes the request processor every minute",
                                                 "let the job wake the request processor every minute again"),
             ConsoleNames().sweep_job: ("the job that looks every 15 minutes for seats whose end date has come",
-                                       "let the job end the seats whose end date has come again")}
+                                       "let the job end the seats whose end date has come again"),
+            ConsoleNames().keeper_job: ("the job that asks every ten minutes whether the chain node may sleep",
+                                        "let the job look whether the chain node may sleep again")}
     recorded = {n for (k, n) in rec_before if k == "scheduler"}
     rc, out = run(["gcloud", "scheduler", "jobs", "list", "--location", s.region, "--project", s.project, "--format", "json"])
     if rc != 0:
@@ -668,7 +670,8 @@ def pause(data: Path, s: Survey, *, run: Run, app_serving: AppServing, say: Call
     """Stop each part not yet stopped, App Engine first, the VM last. The record is written before the first
     change; a failure leaves it ("pausing"), so running pause again continues and resume brings back what
     stopped."""
-    rec = s.record
+    from . import autopause
+    rec, keeper = s.record, autopause.there(data)
     if rec is None:
         if s.paused():
             say(f"{s.deployment}'s cloud side is already stopped, and arann did not stop it: nothing to do.")
@@ -679,8 +682,21 @@ def pause(data: Path, s: Survey, *, run: Run, app_serving: AppServing, say: Call
         rec["parts"] += [{"kind": p.kind, "name": _key(p)[1], "before": p.before}
                          for p in s.parts if _key(p) not in known and not p.paused]
         rec["state"] = "pausing"
-    _write(data, rec)
     todo = s.todo("pause")
+    if keeper:                                   # it may be asleep now, and may be starting: either way the pause is its owner's
+        for p in s.parts:
+            if p.kind == "vm" and p not in todo:
+                todo.append(p)
+                if _key(p) not in {(x.get("kind"), x.get("name")) for x in rec["parts"]}:
+                    rec["parts"].append({"kind": p.kind, "name": _key(p)[1], "before": p.before})
+    # Recorded here first: a pause cut off right after it told the keeper is then seen, and Resume takes both back
+    _write(data, rec)
+    try:
+        _tell_keeper(autopause.owner_paused, data, s, run)      # before the first change, so that it wakes nothing after it
+    except PauseError:
+        if s.record is None:                                    # nothing was stopped and nobody was told: no pause
+            path(data).unlink(missing_ok=True)
+        raise
     for n, p in enumerate(todo, 1):
         on_part(p, n, len(todo))
         say(f"  {p.name}: {p.pause_does}…")
@@ -691,6 +707,14 @@ def pause(data: Path, s: Survey, *, run: Run, app_serving: AppServing, say: Call
     return {"state": "paused"}
 
 
+def _tell_keeper(tell: Callable, data: Path, s: Survey, run: Run) -> None:
+    from .autopause import AutoPauseError
+    try:
+        tell(data, s.project, run)
+    except AutoPauseError as e:
+        raise PauseError(str(e)) from None
+
+
 def resume(data: Path, s: Survey, *, run: Run, app_serving: AppServing, say: Callable[[str], None] = print,
            on_part: OnPart = lambda p, n, of: None) -> dict:
     """Start each part the pause stopped (Survey.todo), the VM first, App Engine last, restoring the recorded
@@ -699,6 +723,8 @@ def resume(data: Path, s: Survey, *, run: Run, app_serving: AppServing, say: Cal
     rec = s.record
     if rec is None:
         if not todo:
+            from . import autopause
+            _tell_keeper(autopause.owner_resumed, data, s, run)      # a pause cut off right after it told the keeper
             say(f"{s.deployment}'s cloud side is not paused: nothing to start.")
             return {"state": "running"}
         rec = {"format": FORMAT, "deployment": s.deployment, "project": s.project, "state": "resuming",
@@ -713,6 +739,8 @@ def resume(data: Path, s: Survey, *, run: Run, app_serving: AppServing, say: Cal
         _do(p, p.start_argv(s), str(p.before.get("servingStatus") or "SERVING"), s, run, app_serving, data, rec,
             verb="start")
     _check_connector_users(s, run, say)
+    from . import autopause
+    _tell_keeper(autopause.owner_resumed, data, s, run)
     path(data).unlink(missing_ok=True)
     (Path(data) / DRIFT).unlink(missing_ok=True)
     say(f"{s.deployment}'s cloud side is started.")

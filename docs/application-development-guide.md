@@ -214,10 +214,54 @@ distribution ride `release_project` / `publish_release` / `install_application`
 ([naming-and-taxonomy.md](naming-and-taxonomy.md)). Domain rules — testnet-by-default,
 mainnet bindings permanent — are in [domain-and-branding-design.md](domain-and-branding-design.md).
 
-## 8. Runtime: the config and the runtime key
+## 8. Runtime: saving, the config and the runtime key
 
-What your deployed service receives — **custodian-provided at deploy, never baked into the
-image**:
+### 8.1 A service from a code book: `book.save`
+
+On an archive whose setup gives services a key of their own (a self-hosted one with a relay, once it is updated to that
+version; not App Engine, and not hosted archives yet), one approval of a `deploy_service` from a code book gives the service a
+key of its own, a data book of its own (beside the code, or the one the request names as `state_book`) and a first balance.
+Elsewhere `book.save` raises `NoBook`; ask the custodian first, or use §8.2. The deploy sets two settings on the service, `MNEM_SERVICE_KEY` and `MNEM_SERVICE_BOOK`, and
+[apps/starter-fastapi/book.py](../apps/starter-fastapi/book.py) reads them:
+
+```python
+from book import book
+
+book.save("report.json", {"total": 3}, note="the daily count")   # bytes, text, or anything JSON can hold
+book.read("report.json")                                          # the bytes; KeyError: no such file. ReadFailed: no answer
+```
+
+- There is nothing to set yourself: a deploy request that names either setting is refused. Never print, copy or log them,
+  never return `os.environ` from a route, and never put a key in the code, the code book or the image. `book.py` takes both
+  out of the environment when it is imported, so import it at the top of the app. A program the app starts is not handed the
+  key, but like any code in the container it can still look it up in `/proc`: run only code you trust there.
+- **Who can read the key.** Anybody who may view the services of the archive's Google project can read it there. Take it that
+  Google's activity log holds it too: its documentation does not say that settings are left out, it keeps that log for 400
+  days, and nobody can remove an entry. This is accepted because the key is worth little: it writes and reads one book and
+  spends one small balance. If it leaks, stop the service's access and deploy under a new name.
+- At its first deploy a service starts some seconds before its key may write, so do not save while the app starts.
+- `save` returns when the chain has it, after some seconds. Save a report or a day's records, not each click: many small
+  writes use the windowed pattern (`session_write.py`). It raises `SaveFailed`, with the reason, when it did not save. With
+  `e.maybe_saved` the last answer was lost and the data may still arrive: read it back before saving it again. `read` raises
+  `KeyError` when the book has no such file and `ReadFailed` when the archive does not answer: never take that for an empty book.
+- The chain may be asleep, and waking it takes some minutes. `save` and `read` wait more than three minutes, so call them from a
+  plain `def` route or a job, not from an `async def` route, which would stop the whole service meanwhile. For a job behind
+  an HTTP request, leave Cloud Run's 5 minutes as they are.
+- Two copies of a service may save at once and neither save is lost. But if both read one name, change it and save it, the
+  last one is the current version. Give each item its own name, or run one instance.
+- A file is held in memory several times while it is saved. Keep it well under the instance's memory: tens of megabytes at most.
+- The key writes that one book. It cannot read another book, seat anybody or govern the archive. An update keeps the key
+  and the book. After the archive stops the service's access, `save` raises `SaveFailed`, and `NoBook` in a copy started later.
+- **Its balance.** Each save costs a little, paid from the service's own balance. On an archive whose console offers it, the
+  console's timer fills that balance from the custodian's own when it is below 1 MAI, up to 5 MAI and at most 20 MAI in 24
+  hours, and never wakes a sleeping chain for it. The custodian sees the balance and the last top-up on the Services page and
+  can change those amounts, switch it off, or stop the service's access there. A custodian with too little of their own fills
+  nothing, and the page says so.
+- Put a growing collection under dated folders: `reports/2027-01/05/daily.json`, not thousands of files in one folder.
+
+### 8.2 A service set up by hand
+
+Older services, and ones the custodian wires by hand, receive this, never baked into the image:
 
 | env | meaning |
 |---|---|

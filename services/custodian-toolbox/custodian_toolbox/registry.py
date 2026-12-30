@@ -152,6 +152,8 @@ from .tools import concierge_chores as _concierge_chores_tools  # noqa: E402,F40
 # `service_keys` (mint_service_key; PR I3, Q22): a deployed service's own key into Secret Manager, through the ONE
 # shared pre-send check (`gcp_secret_checks`, which arann's gcpkeys uses too).
 from .tools import service_keys as _service_keys_tools  # noqa: E402,F401
+# `service_balances` (list_service_access, top_up_service): the services with a key of their own.
+from .tools import service_balances as _service_balances_tools  # noqa: E402,F401
 # `directory_rename` (rename_directory_people; actants PR A2, the copy to /people/) imports `identity_admin`,
 # `onboarding` and `seat_records` — listed after them.
 from .tools import directory_rename as _directory_rename_tools  # noqa: E402,F401
@@ -160,6 +162,8 @@ from .tools import directory_rename as _directory_rename_tools  # noqa: E402,F40
 # Actants PR C) and `key_cleanup` (remove_from_namespace, key_cleanup_status; the cleanup command, Q12) import
 # `invites`, `onboarding`, `governance` and `revocation`, so they come after them.
 from .tools import machine_invites as _machine_invites_tools  # noqa: E402,F401
+# `address_invites` (invite_address: an invite for another person's address) builds on `machine_invites`.
+from .tools import address_invites as _address_invites_tools  # noqa: E402,F401
 from .tools import key_cleanup as _key_cleanup_tools  # noqa: E402,F401
 # `seat_terms` (set_seat_term, expire_seat; seat-expiry row X2; and the read list_seat_terms) removes through
 # `key_cleanup.remove_from_namespace` and checks `invites.namespace_refusal` and `revocation`, so it comes after them.
@@ -167,6 +171,9 @@ from .tools import seat_terms as _seat_terms_tools  # noqa: E402,F401
 # `machine_listeners` (seat_machine_listener; Actants PR G, the narrow listener rule, OFF unless the autoapprover's
 # AUTOAPPROVER_MACHINE_LISTENERS says so) imports `invites`, `machine_invites`, `machines` and `onboarding`.
 from .tools import machine_listeners as _machine_listeners_tools  # noqa: E402,F401
+# `address_lane` (seat_invited_address: let in an address the custodian already approved by hand; OFF unless the
+# autoapprover's AUTOAPPROVER_ADDRESS_INVITES says so) builds on `address_invites` and `onboarding`.
+from .tools import address_lane as _address_lane_tools  # noqa: E402,F401
 # `tool_timing` (CW5): a read of the per-tool seconds `dispatch` records.
 from .tools import tool_timing as _tool_timing_tools  # noqa: E402,F401
 # `seat_status` (SR2: did this seat land? a read) imports `reads` (the chain-read helpers) and `seat_answer`.

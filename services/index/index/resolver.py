@@ -56,6 +56,10 @@ class Resolver:
     def root_kuri(self, book_uuid: str) -> Optional[str]:
         return self._repo.root_kuri(book_uuid)
 
+    def root_kuris(self, book_uuids) -> dict:
+        """`root_kuri` for many books in one read; a book with none is left out."""
+        return self._repo.root_kuris(book_uuids)
+
     def children(self, book_uuid: str, folder: str = "/", *,
                  limit: int = DEFAULT_CHILDREN_LIMIT, after: Optional[str] = None):
         """A BOUNDED page of `folder`'s direct children — `(entries, next_cursor)`. This is the read

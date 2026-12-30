@@ -33,16 +33,17 @@ from pathlib import Path
 from typing import Optional
 
 from . import custody
-from .gcprender import PRICE, TASKS_API, GcpPlan, GcpSettings, Item, RenderError, names
+from .gcprender import KEEPER_SA, PRICE, SUBNET_RANGE, TASKS_API, GcpPlan, GcpSettings, Item, RenderError, names
 
 PART = "services"
 #: every Cloud Run service a one-key archive has beside `media`: these, and the cloud kit's
-RUN_SERVICES = ("intake", "processor", "selfhost-relay", "selfhost-toolbox", "custodian-session")
+RUN_SERVICES = ("intake", "processor", "selfhost-relay", "selfhost-toolbox", "custodian-session", KEEPER_SA)
 INTAKE_TOKEN = "intake-custodian-token"
 PQ_NATIVE = "custodian-pq-native-since"
 #: names shared with the cloud kit (mnem-cloud ops/selfhost/deploy.py): it skips what already exists under them
 TOOLBOX_SA, SESSION_SA = "selfhost-toolbox", "selfhost-session"
 CONNECTOR, CONNECTOR_RULE = "selfhost-connector", "selfhost-connector-rpc"
+SUBNET_RULE = "selfhost-subnet-rpc"                   # with `directVpc`, instead of those two
 CONNECTOR_RANGE = "10.8.0.0/28"      # ship-scan: allow private-ip (a default connector range, not an address of ours)
 INTAKE_SA, PROCESSOR_SA, WAKER_SA, NODE_SA = "arann-intake", "arann-processor", "arann-waker", "arann-node"
 
@@ -147,6 +148,12 @@ def _env(pairs: dict) -> str:
     return "^|^" + "|".join(f"{k}={v}" for k, v in pairs.items())
 
 
+def keeper_env(s: GcpSettings, keeper: bool) -> dict:
+    """Where the service that puts the chain node to sleep is (autopause.py). A service that is told, and finds none there,
+    goes on as if it had not been told."""
+    return {"MNEM_KEEPER_URL": f"https://{KEEPER_SA}-<project-number>.{s.region}.run.app"} if keeper else {}
+
+
 def intake_env(dep: str, content_bucket: str, f: Facts) -> dict:
     return {"INTAKE_BUCKET": content_bucket, "INTAKE_DEPLOYMENT": dep, "INTAKE_GENESIS": f.genesis,
             "INTAKE_PREFIX": "intake", "INTAKE_SS58_FORMAT": "42", "MNEM_DEPLOYMENT": dep}
@@ -205,16 +212,19 @@ def made_app(data: Path, project: Optional[str]) -> bool:
 def doctor_facts(data: Path, project: Optional[str]) -> dict:
     """What `gcpdoctor.checks` must know of the archive in `data`: its own services, whether its index has a queue, and
     whether the App Engine application is its own."""
+    from . import autopause
     from .found import one_key
     try:
         queue = one_key(Path(data))
     except ValueError:                                     # as above: no known kind of key
         queue = False
-    return {"own_services": own_services(data), "index_queue": queue, "own_app": made_app(data, project)}
+    return {"own_services": own_services(data), "index_queue": queue, "own_app": made_app(data, project),
+            "keeper": autopause.there(data)}
 
 
-def render_services(dep: str, s: GcpSettings, f: Facts) -> GcpPlan:
-    """The plan for everything after founding. Run by the same resumable apply as the first one."""
+def render_services(dep: str, s: GcpSettings, f: Facts, *, keeper: bool = False) -> GcpPlan:
+    """The plan for everything after founding. Run by the same resumable apply as the first one. `keeper`: this Archivist
+    can install the service that puts the chain node to sleep, so the services are told where it is."""
     n = names(dep, s)
     P = ("--project", s.project)
     sa = lambda name: f"{name}@{s.project}.iam.gserviceaccount.com"  # noqa: E731
@@ -249,16 +259,28 @@ def render_services(dep: str, s: GcpSettings, f: Facts) -> GcpPlan:
                  note=f"readable only by {', '.join(readers)}. Whoever controls this Google project controls it"
                       if name != INTAKE_TOKEN else f"readable only by {', '.join(readers)}"))
 
-    add(Item("connector", "a private way from Cloud Run to the chain node",
-             (("gcloud", "compute", "networks", "vpc-access", "connectors", "create", CONNECTOR, *P, "--region",
-               s.region, "--network", n["network"], "--range", CONNECTOR_RANGE, "--min-instances", "2",
-               "--max-instances", "3"),
-              ("gcloud", "compute", "firewall-rules", "create", CONNECTOR_RULE, "--network", n["network"],
-               "--direction", "INGRESS", "--action", "ALLOW", "--rules", "tcp:9944", "--source-ranges",
-               CONNECTOR_RANGE, "--target-tags", n["node"], *P)),
-             creates=f"connector {CONNECTOR} and its firewall rule", monthly_usd=CONNECTOR_USD,
-             after=("services-apis",),
-             note="two very small machines, always on. The node still has no public address"))
+    if s.direct_vpc:
+        reach = ("--network", n["network"], "--subnet", n["subnet"])
+        # what comes in this way cannot be named in a rule by a tag or an account, only by the subnet's addresses
+        add(Item("connector", "a private way from Cloud Run to the chain node",
+                 (("gcloud", "compute", "firewall-rules", "create", SUBNET_RULE, "--network", n["network"],
+                   "--direction", "INGRESS", "--action", "ALLOW", "--rules", "tcp:9944", "--source-ranges",
+                   SUBNET_RANGE, "--target-tags", n["node"], *P),),
+                 creates=f"firewall rule {SUBNET_RULE}", after=("services-apis",),
+                 note="each service gets an address in the archive's own network while it runs, so there is no machine in "
+                      "between. The node still has no public address"))
+    else:
+        reach = ("--vpc-connector", CONNECTOR)
+        add(Item("connector", "a private way from Cloud Run to the chain node",
+                 (("gcloud", "compute", "networks", "vpc-access", "connectors", "create", CONNECTOR, *P, "--region",
+                   s.region, "--network", n["network"], "--range", CONNECTOR_RANGE, "--min-instances", "2",
+                   "--max-instances", "3"),
+                  ("gcloud", "compute", "firewall-rules", "create", CONNECTOR_RULE, "--network", n["network"],
+                   "--direction", "INGRESS", "--action", "ALLOW", "--rules", "tcp:9944", "--source-ranges",
+                   CONNECTOR_RANGE, "--target-tags", n["node"], *P)),
+                 creates=f"connector {CONNECTOR} and its firewall rule", monthly_usd=CONNECTOR_USD,
+                 after=("services-apis",),
+                 note="two very small machines, always on. The node still has no public address"))
 
     def built(svc: str, title: str) -> None:
         add(Item(f"image-{svc}", title,
@@ -288,7 +310,7 @@ def render_services(dep: str, s: GcpSettings, f: Facts) -> GcpPlan:
                "roles/storage.objectUser", "--condition", intake_folder_only(n["content"]), *P),
               run("intake", INTAKE_SA, "--allow-unauthenticated", "--max-instances", "2", "--memory", "512Mi",
                   "--set-secrets", f"INTAKE_CUSTODIAN_TOKEN={INTAKE_TOKEN}:latest",
-                  "--set-env-vars", _env(intake_env(dep, n["content"], f)))),
+                  "--set-env-vars", _env({**intake_env(dep, n["content"], f), **keeper_env(s, keeper)}))),
              creates="Cloud Run service intake (PUBLIC)", after=("image-intake", f"custody-{INTAKE_TOKEN}"),
              note="anyone may ask to join; only your custodian's services can read what they sent. It holds no key "
                   "and can touch only the intake folder of your bucket"))
@@ -302,11 +324,11 @@ def render_services(dep: str, s: GcpSettings, f: Facts) -> GcpPlan:
               ("gcloud", "storage", "buckets", "add-iam-policy-binding", content, *member(PROCESSOR_SA), "--role",
                "roles/storage.objectUser", "--condition", "None", *P),
               run("processor", PROCESSOR_SA, "--no-allow-unauthenticated", "--max-instances", "1", "--concurrency",
-                  "1", "--memory", "1Gi", "--timeout", "600", "--vpc-connector", CONNECTOR, "--vpc-egress",
+                  "1", "--memory", "1Gi", "--timeout", "600", *reach, "--vpc-egress",
                   "private-ranges-only", "--set-secrets",
                   f"MNEM_OPERATOR_MNEMONIC={custody.RUNTIME_KEY}:latest,"
                   f"MNEM_CAPABILITY_KEY_HEX={n['capability']}:latest,{KEYRING_MOUNT}={custody.KEYRING}:latest",
-                  "--set-env-vars", _env(processor_env(dep, n["content"], f))),
+                  "--set-env-vars", _env({**processor_env(dep, n["content"], f), **keeper_env(s, keeper)})),
               ("gcloud", "run", "services", "add-iam-policy-binding", "processor", "--region", s.region,
                *member(WAKER_SA), "--role", "roles/run.invoker", *P),
               ("gcloud", "scheduler", "jobs", "create", "http", f"arann-{dep}-processor", "--location", s.region,

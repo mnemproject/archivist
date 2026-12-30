@@ -84,3 +84,9 @@ def find(repo: Path) -> Optional[Path]:
     damaged kit, not an absent one: it is returned, and `verify` refuses it."""
     d = Path(repo) / "services" / "_cloudkit"
     return d if d.is_dir() else None
+
+
+def carries(repo: Path, service: str) -> bool:
+    """Is this service in the kit of the release at `repo`? A kit from before it does not know its flags either."""
+    kit = find(repo)
+    return kit is not None and (kit / "services" / service).is_dir()

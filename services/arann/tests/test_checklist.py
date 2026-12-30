@@ -27,7 +27,7 @@ def ok(body):
 
 def test_the_ids_are_the_contracts_in_install_order_and_each_waits_only_on_an_earlier_one():
     ids = [r.id for r in cl.ROWS]
-    assert tuple(ids) == cf.SERVICE_IDS and set(cl.BASE) == set(ids[:5])
+    assert tuple(i for i in ids if i != cf.AUTO_PAUSE) == cf.SERVICE_IDS and set(cl.BASE) == set(ids[:5])
     for i, r in enumerate(cl.ROWS):
         assert all(x in ids[:i] for x in r.after) and r.name and r.what.endswith(".") and r.updated
 

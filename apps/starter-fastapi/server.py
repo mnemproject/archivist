@@ -13,7 +13,10 @@ locally (`uvicorn server:app`) and on Cloud Run (which injects $PORT):
   APP_NAME       — display name shown on `/` (default "mnem app")
   APP_OWNER      — the owner ss58, informational (default "")
 
-It ALSO ships a WORKING REFERENCE for the one write discipline every databook-writing mnem app must use:
+To keep what the service makes, use `book.py`: `from book import book; book.save("report.json", data)`. On an
+archive that gives services a key of their own, a service deployed from a code book has its key and data book already.
+
+It ALSO ships a WORKING REFERENCE for the write discipline of an app with many small writes:
 the fast-ACK windowed session-write (NEVER a synchronous inline anchor — the loops 37 s-signup bug). The
 pure logic is `session_write.GuestbookService`; the routes below (`POST /notes`, `GET /notes`,
 `POST /handle`, `POST /commit-window`) wire it to a data book + Cloud Tasks. That wiring needs the mnem

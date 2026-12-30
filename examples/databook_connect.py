@@ -16,6 +16,9 @@ RUN IT (from a repo checkout, with the bootstrap venv):
         --book <databook-uuid> --channel <N> \
         --write notes/2026-09/hello.md --data "hello" -m "first note"
 
+INSIDE A SERVICE the archive deployed from a code book you need none of this: `book.save("report.json", data)` in
+apps/starter-fastapi/book.py finds the service's own key and data book by itself.
+
 THE RUNTIME KEY. A deployed application does not hold an operator's mnemonic. It holds its
 own low-privilege sr25519 identity — the RUNTIME KEY — minted and scribe'd by the custodian
 at app creation and seated as the ACTANT on the app's databook. The custodian injects it at

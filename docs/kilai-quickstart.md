@@ -274,6 +274,10 @@ Two disciplines every serving app follows (scripts and batch jobs are exempt):
 
 ## 6. The runtime key
 
+On an archive that gives services a key of their own, a service deployed from a code book gets it by itself, as a setting only it is given, and saves with `book.save(name, data)`:
+[application development guide §8.1](application-development-guide.md). The rest of this section is for a service whose
+custodian wires the key by hand.
+
 A deployed application never holds an operator's mnemonic. It holds its own
 **runtime key** — a low-privilege sr25519 identity that is:
 

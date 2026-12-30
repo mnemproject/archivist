@@ -13,6 +13,8 @@
 - `POST /presence-batch` → which of N kuris the authoritative store already holds — the push NEGOTIATION,
   so a pusher stops GETting every object just to learn it need not send it.
 - `GET /books/{book}/root_kuri` → the book's whole-book version (404 if unknown).
+- `POST /books/versions {books: [uuid, …]}` → the same whole-book version for MANY books in one question,
+  each with its own routing answer: what a page listing every book asks, instead of once per book.
 - `GET /books/{book}/list?folder=` → a folder's direct children (navigation).
 - `GET /books/{book}/recent?prefix=&ytype=&before=&since=&cursor=&limit=` → IX2: one page of the book's LEAF
   rows under a prefix, newest `changed_at` first (`path` ascending within a second), `{rows, cursor}`.
@@ -43,9 +45,11 @@ mnembook client) against the live chain. This is `:` a SEPARATE port from the me
 """
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Annotated, Any, Optional
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StringConstraints
 
@@ -73,6 +77,22 @@ class ResolveRequest(BaseModel):
     # dedupe. An oversized body is a 422 before any handler code, gate included.
     paths: list[Annotated[str, StringConstraints(max_length=MAX_RESOLVE_PATH_CHARS)]] = Field(
         default_factory=list, max_length=MAX_RESOLVE_PATHS)
+
+
+#: The most books one `/books/versions` answers, and the longest book uuid it looks up. Bounded at the model for
+#: the reason `ResolveRequest` is.
+MAX_VERSION_BOOKS = 1000
+MAX_BOOK_UUID_CHARS = 64
+#: How long one `/books/versions` spends finding out which books this index serves: a book not reached in time is
+#: `unread`, never guessed at. ONE routing read at a time, and one request reading at a time, for the WHOLE app: the
+#: reads share the chain client's one websocket, which hands one thread's answer to another when several use it, and a
+#: request that waits holds a handler thread the authorize routes need. Verdicts already known cost neither.
+VERSIONS_ROUTING_SECONDS = 8.0
+
+
+class VersionsRequest(BaseModel):
+    books: list[Annotated[str, StringConstraints(min_length=1, max_length=MAX_BOOK_UUID_CHARS)]] = Field(
+        max_length=MAX_VERSION_BOOKS, min_length=1)
 
 
 class AuthorizeRequest(BaseModel):
@@ -445,6 +465,75 @@ def create_app(authorizer: Any, resolver: Any, *, upload_spool: Any = None,
         if rk is None:
             raise HTTPException(status_code=404, detail="unknown book")
         return {"book_uuid": book_uuid, "root_kuri": rk}
+
+    if hasattr(resolver, "root_kuris"):
+        versions_lock, versions_pool, versions_reading = threading.Lock(), [], threading.Lock()
+
+        def _pool() -> ThreadPoolExecutor:
+            with versions_lock:
+                if not versions_pool:
+                    versions_pool.append(ThreadPoolExecutor(1, "versions-routing"))
+                return versions_pool[0]
+
+        def _route_of(book_uuid: str) -> Optional[dict]:
+            """None when this index serves the book, else the facts its own 421 carries."""
+            try:
+                routing_guard.check(book_uuid)
+            except MisdirectedBook as exc:
+                return {"channel_id": exc.channel_id, "index_endpoint": exc.index_endpoint,
+                        "media_endpoint": exc.media_endpoint}
+            return None
+
+        def _routes(books: list) -> tuple:
+            """`(misdirected, unread)` of `books`."""
+            misdirected: dict = {}
+            ask = []
+            for b in books:
+                hit, facts = routing_guard.cached(b)
+                if not hit:
+                    ask.append(b)
+                elif facts is not None:
+                    misdirected[b] = dict(zip(("channel_id", "index_endpoint", "media_endpoint"), facts))
+            if not ask:
+                return misdirected, []
+            if not versions_reading.acquire(blocking=False):
+                return misdirected, ask         # another request is reading: these are asked again, not queued here
+            try:
+                jobs = {_pool().submit(_route_of, b): b for b in ask}
+                done, late = wait(jobs, timeout=VERSIONS_ROUTING_SECONDS)
+                for job in late:
+                    job.cancel()
+            finally:
+                versions_reading.release()
+            misdirected.update({jobs[job]: job.result() for job in done if job.result() is not None})
+            return misdirected, [b for job, b in jobs.items() if job in late]
+
+        def _count_versions(found: list, unknown: list) -> None:
+            for b in found:
+                metrics.record(b, "list", True)
+            for b in unknown[:1]:       # one, never one per element: the caller chooses how many there are
+                metrics.record(b, "list", False)
+
+        @app.post("/books/versions")
+        def book_versions(req: VersionsRequest, after: BackgroundTasks) -> dict:
+            """`/books/{book}/root_kuri` for MANY books: `{versions: {book: root_kuri}, unknown: [book, …],
+            misdirected: {book: {channel_id, index_endpoint, media_endpoint}}, unread: [book, …]}`.
+
+            Every book asked for is in exactly one of the four, and each says only what `/root_kuri` answers for
+            that book alone: its version (200), that this index knows none (404), or who serves it (421). No
+            commit, size or time: `/head` withholds those when it cannot read the commit, and checking that is a
+            blob read per book. Each book's routing check runs before anything is read of it. `unread` is a book
+            whose check did not finish in time, or was not begun because another request was reading: ask again in a
+            while, and never take it for an empty one."""
+            asked = list(dict.fromkeys(req.books))
+            misdirected, unread = _routes(asked) if routing_guard is not None else ({}, [])
+            late_books = set(unread)
+            here = [b for b in asked if b not in misdirected and b not in late_books]
+            versions = resolver.root_kuris(here)
+            unknown = [b for b in here if b not in versions]
+            if metrics is not None:     # after the answer: a first count of a book may read its channel
+                after.add_task(_count_versions, list(versions), unknown)
+            return {"versions": versions, "unknown": unknown, "misdirected": misdirected, "unread": unread}
 
     if principal_resolver is not None:
         @app.get("/principal-book")

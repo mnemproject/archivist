@@ -109,7 +109,7 @@ def test_add_machine_address_is_listed_non_delegable_and_pointer_only():
 # ---- 1.22.0 (O18): owner, kind and a department's machine -------------------------------------------------------
 
 def test_the_request_type_is_1_22_0_and_adds_no_property_or_vocabulary():
-    assert REQUEST_LOCAL_TYPE["$version"] == "1.25.0"          # 1.25.0: + design_namespaces
+    assert REQUEST_LOCAL_TYPE["$version"] == "1.26.0"          # 1.26.0: + invite_address
     assert "owner" not in REQUEST_LOCAL_TYPE["schema"]["properties"]            # params ride the existing object
 
 

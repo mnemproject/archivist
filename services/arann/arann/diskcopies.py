@@ -47,7 +47,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import backup as bk, chainexport as cx, chainnode as cn, chainupgrade as cu, checklist as cl, checklistrun as cr, gcppause, gcpplace, upgrade as up
+from . import autopause, backup as bk, chainexport as cx, chainnode as cn, chainupgrade as cu, checklist as cl, checklistrun as cr, gcppause, gcpplace, upgrade as up
 from .checklist import ChecklistError, clean
 from .checklistformat import COPIES
 from .manifest import REPO_ROOT
@@ -641,9 +641,11 @@ class Copies:
         try:
             with _ends_cleanly(), _as_this_archive(self.a.settings.project), contextlib.redirect_stdout(io.StringIO()):
                 self._let_go(vid, mount, checked)
-                history = self._history(vid)
-                self._note(now=now)
-                out, compared = self._tap(vid, mount)
+                with autopause.keep_awake(self.a, "a copy onto one of your disks is running", run=self.gcloud, say=self.say,
+                                          sleep=self.sleep):
+                    history = self._history(vid)
+                    self._note(now=now)
+                    out, compared = self._tap(vid, mount)
         except KeyboardInterrupt:
             self._ended(vid, self._cut_off(vid))
             self.rec.say(f"The copy onto {vid} was stopped before it finished", ok=False)

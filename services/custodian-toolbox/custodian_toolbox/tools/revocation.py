@@ -35,7 +35,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from ..registry import tool
-from .onboarding import SETTLE_TRIES, AnchorRaised, ConcurrentChange, _now_iso, _open_settled, _pinned_anchor
+from .onboarding import SETTLE_TRIES, AnchorRaised, ConcurrentChange, _now_iso, _open_loaded, _open_settled, _pinned_anchor
 
 NOTE = ("taking an address off a book's ACL does not take back a content key it already holds — the books in "
         "key_exposure may need re-keying; that is a separate, explicit act")
@@ -135,7 +135,39 @@ class _Unread(Refused):
     """The chain could not be read: nothing was judged and nothing removed, so the same request may simply run again."""
 
 
-def _revoke(ctx: Any, address: str, *, deployment: dict, dry_run: bool) -> dict:
+def _close_invites(ctx: Any, directory: dict, deployment: dict, address: str, *, now: str) -> list:
+    """Revoke every OPEN invite made for `address` alone (`for_address`, matched by key), and return their ids. The address
+    may not be in the directory yet, so nothing else would keep it from joining after its access was ended."""
+    from content import invites as iv  # noqa: PLC0415
+
+    from .invites import _file_invite  # noqa: PLC0415 — it imports this module's siblings
+    def find(db: Any) -> Optional[dict]:
+        for path in sorted(p for p in db.leaf_map() if p.startswith(iv.INVITES_FOLDER + "/") and p.endswith(".yobj")):
+            doc = iv.read_invite(db.retrieve(path), invite_id=path.rsplit("/", 1)[-1][: -len(".yobj")])
+            if doc and doc.get("for_address") and doc.get("state") == "open" and iv.address_refusal(doc, address) is None:
+                return doc
+        return None
+    closed: list = []
+    stack = getattr(ctx.stack, "raw", ctx.stack)
+    stack = stack() if callable(stack) else stack
+    if find(_open_loaded(stack, str(directory["uuid"]), int(directory["channel"]))) is None:
+        return closed                       # looking needs no settled directory; only closing one does
+    for left in reversed(range(SETTLE_TRIES)):
+        db, root, _people = _open_directory(ctx, directory, deployment)
+        found = find(db)
+        if found is None:
+            return closed
+        by = getattr(ctx.signer, "ss58_address", None) or "custodian"
+        try:
+            _file_invite(db, iv.mark_revoked(found, by=by, now=now), signer=ctx.signer, now=now, root=root)
+            closed.append(found["invite_id"])
+        except ConcurrentChange:
+            if not left:
+                raise
+    raise ConcurrentChange("more invites are open for this address than one run closes")
+
+
+def _revoke(ctx: Any, address: str, *, deployment: dict, dry_run: bool, first: Optional[Any] = None) -> dict:
     """The core: plan, remove, read back. Returns `{status, address, removed, still_on, key_exposure, ...}`;
     `status` is "done" only when nothing is left on any channel."""
     stack = getattr(ctx.stack, "raw", ctx.stack)
@@ -155,6 +187,8 @@ def _revoke(ctx: Any, address: str, *, deployment: dict, dry_run: bool) -> dict:
                               "extrinsic": "node_removed_from_channel_" + ("actant_set" if s == "writer"
                                                                          else "listener_set")}
                              for c, s in plan["seats"]]}
+    if first is not None:                   # what must be done before a seat comes off, once nothing refuses this
+        first()
     failures = _remove(ctx, mb, address, plan["seats"])
     try:
         after = _seats(mb, address, plan["channels"])
@@ -277,33 +311,53 @@ def _cleanup(ctx: Any, result: dict, deployment: dict, now: str) -> dict:
 def revoke_access(ctx: Any, *, address: str, deployment: dict, directory: Optional[dict] = None,
                   reason: Optional[str] = None, dry_run: bool = False,
                   committed_at: Optional[str] = None, send_cleanup: bool = True) -> dict:
-    """The custodian revokes ONE address: off every channel (read back), then marked `revoked` in the
-    directory when it is there, and sent ONE cleanup command (`cleanup`). `dry_run` returns the exact removals and
+    """The custodian revokes ONE address: every open invite made for it alone is closed (`invites_closed`), it is taken
+    off every channel (read back), then marked `revoked` in the directory when it is there, and sent ONE cleanup command
+    (`cleanup`). An invite that could not be closed makes the answer `failed`: re-run it. `dry_run` returns the exact removals and
     writes nothing. `send_cleanup=False` is for a removal that is not the custodian's own act (a retire filed by the
     person's own machine): it sends none."""
     now = committed_at or _now_iso()
+    closed: dict = {}
+    listed = directory or (deployment or {}).get("directory_databook")       # the invites are there, whether or not it is marked
+
+    def close() -> None:
+        try:
+            closed["ids"] = _close_invites(ctx, listed, deployment, address, now=now)
+        except Exception as exc:  # noqa: BLE001 — the seats come off anyway; the answer says what is left
+            closed["why"] = type(exc).__name__
     try:
-        out = _revoke(ctx, address, deployment=deployment, dry_run=dry_run)
+        out = _revoke(ctx, address, deployment=deployment, dry_run=dry_run, first=close if listed else None)
     except Refused as exc:
         return {"tool": "revoke_access", "status": "routed", "address": address, "reason": f"{exc}; nothing was written"}
     out["tool"] = "revoke_access"
     if not dry_run and send_cleanup and out.get("address"):
         out["cleanup"] = _cleanup(ctx, out, deployment, now)
-    if dry_run or out["status"] != "done" or not directory:
+    if closed.get("ids"):
+        out["invites_closed"] = closed["ids"]
+    open_still = f"an invite made for this address may still be open and let it in again ({closed.get('why')})"
+    if closed.get("why") and out["status"] != "done":
+        out["reason"] = f"{out.get('reason')}; and {open_still}"
+    if dry_run or out["status"] != "done":
+        return out
+    if not directory:
+        if closed.get("why"):
+            out.update(status="failed", reason=f"{open_still} — re-run to finish")
         return out
     try:
         handle = _record_revoked(ctx, directory, deployment, address, now=now, reason=reason, request=None)
         if handle is None:
             out["directory"] = "not in the directory"
-            return out
-        out["directory"] = "marked revoked"
-        out["handle"] = handle
+        else:
+            out["directory"] = "marked revoked"
+            out["handle"] = handle
     except ConcurrentChange:
         out["directory"] = "deferred: the directory changed concurrently — re-run to record it"
     except AnchorRaised as exc:
         out["directory"] = "marked revoked (the anchor then raised)" if exc.landed else f"not known: {exc}"
     except Exception as exc:  # noqa: BLE001 — the chain revocation stands; the record is re-runnable
         out["directory"] = f"deferred ({type(exc).__name__}) — re-run to record it"
+    if closed.get("why"):
+        out.update(status="failed", reason=f"{open_still} — re-run to finish")
     return out
 
 

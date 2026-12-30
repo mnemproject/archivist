@@ -848,6 +848,23 @@ def _restart(m, backend, *, say, names: Sequence[str] = SERVICES, check=None, ti
         say(f"  {svc.name}: up")
 
 
+def told_of_directory(m, *, backend=None, check=None, say=print, wait: float = 30.0) -> None:
+    """The people directory was just made: start the console's session again if it runs, since it reads which book that is
+    when it starts (`launch.prepared`). Nothing to do where the console is not installed or not running."""
+    if installed(m.data) is None:
+        return
+    from .backends import label_for
+    if backend is None:
+        from .cli import backend_for
+        backend = backend_for(m)
+    with _console_lock(m.data, wait=wait, say=say):
+        if backend.is_running(label_for(m.deployment, "console-session")):
+            why = _ready_to_restart(m, backend, ["console-session"], check=check)
+            if why:
+                raise ConsoleError(why)
+            _restart(m, backend, say=say, names=["console-session"], check=check)
+
+
 def _ready_to_restart(m, backend, names: Sequence[str], *, check=None) -> Optional[str]:
     """Why the named console services cannot be restarted now (what they need is down), or None."""
     from . import controller

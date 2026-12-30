@@ -33,7 +33,7 @@
   if (!document.addEventListener) return;
   document.addEventListener("submit", function (ev) {
     var f = ev.target;
-    if (!f || !/^\/acts\/([^\/]+\/confirm|(check|automatic-off)\/[^\/]+|finish\/[^\/]+\/[^\/]+\/[^\/]+|check-updates)$/.test(f.getAttribute("action") || "")) return;
+    if (!f || !/^\/acts\/([^\/]+\/confirm|(check|automatic-off|auto-pause-off|auto-pause-wake)\/[^\/]+|finish\/[^\/]+\/[^\/]+\/[^\/]+|check-updates)$/.test(f.getAttribute("action") || "")) return;
     var i = f.querySelector('input[name="page_key"]');
     if (!i) { i = document.createElement("input"); i.type = "hidden"; i.name = "page_key"; f.appendChild(i); }
     i.value = window.MnemPageKey.get();

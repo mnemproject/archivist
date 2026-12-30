@@ -40,6 +40,14 @@ SOON = {
 }
 
 
+#: The mnem logo at the foot of every page: the word made from one rope, the drawing mnem.com uses (static/mnem.svg).
+#: The page points at the file's drawing instead of loading it as a picture, so it takes the page's text colour in
+#: light and dark.
+MNEM_LOGO = ('<a class="mnem" href="https://mnem.com/" target="_blank" rel="noopener noreferrer" aria-label="mnem" '
+             'title="mnem.com, opens in a new tab"><svg viewBox="-1 9 366.8 104" aria-hidden="true">'
+             '<use href="/static/mnem.svg#mnem"/></svg></a>')
+
+
 def e(v) -> str:
     return html.escape("" if v is None else str(v), quote=True)
 
@@ -134,6 +142,7 @@ def layout(title: str, active: str, body: str, *, snap: dict, csrf: str, who: Op
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="csrf" content="{e(csrf)}">
 <title>{e(title)} · Archivist</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <script src="/static/theme.js"></script>
 <link rel="stylesheet" href="/static/console.css">
 <script src="/static/console.js" defer></script>
@@ -143,6 +152,7 @@ def layout(title: str, active: str, body: str, *, snap: dict, csrf: str, who: Op
 <span class="grow"></span>{who_bar(who, csrf, available=signin_available) if show_who else ""}
 {read}</header>
 <div class="wrap"><nav>{''.join(nav)}</nav><main>{banner}{body}</main></div>
+<footer>{MNEM_LOGO}</footer>
 </body></html>"""
 
 

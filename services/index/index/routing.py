@@ -85,7 +85,7 @@ class RoutingGuard:
         self._ttl = ttl_seconds
         self._failure_ttl = failure_ttl_seconds
         self._clock = clock
-        # book_uuid -> (facts, expires_at); facts is None (served here) or the misdirect triple
+        # book_uuid -> (facts, expires_at, whether it was a clean read of a bound book); facts is None (served here) or the misdirect triple
         # (channel_id, index_endpoint, media_endpoint). FACTS, not an exception instance: a fresh
         # MisdirectedBook is raised per request (re-raising one cached instance chains a traceback
         # frame per raise). The lock covers every cache read/write/prune — uvicorn runs sync handlers
@@ -93,7 +93,14 @@ class RoutingGuard:
         # break the guard's never-500 contract. Classify (chain + store I/O) runs OUTSIDE the lock;
         # a raced duplicate classify is harmless (last write wins, same chain-public answer).
         self._lock = threading.Lock()
-        self._cache: dict[str, tuple[Optional[tuple[int, str, Optional[str]]], float]] = {}
+        self._cache: dict[str, tuple[Optional[tuple[int, str, Optional[str]]], float, bool]] = {}
+
+    def cached(self, book_uuid: str) -> tuple:
+        """`(True, facts)` when a verdict stands, without any chain or store read; else `(False, None)`. `facts` is
+        None (served here) or `(channel_id, index_endpoint, media_endpoint)`."""
+        with self._lock:
+            got = self._cache.get(book_uuid)
+            return (True, got[0]) if got is not None and self._clock() < got[1] else (False, None)
 
     def check(self, book_uuid: str) -> None:
         now = self._clock()
@@ -102,37 +109,41 @@ class RoutingGuard:
             hit = cached is not None and now < cached[1]
             facts = cached[0] if hit else None
         if not hit:
-            facts, ttl = self._classify(book_uuid)
+            facts, ttl, bound = self._classify(book_uuid)
             with self._lock:
                 if len(self._cache) >= _CACHE_CAP:
                     self._prune(now)
-                self._cache[book_uuid] = (facts, now + ttl)
+                self._cache[book_uuid] = (facts, now + ttl, bound)
         if facts is not None:
             raise MisdirectedBook(book_uuid, *facts)
 
-    def _classify(self, book_uuid: str) -> tuple[Optional[tuple[int, str, Optional[str]]], float]:
+    def _classify(self, book_uuid: str) -> tuple[Optional[tuple[int, str, Optional[str]]], float, bool]:
         """One routing read: live chain binding → published config → endpoint comparison. Returns the
-        misdirect facts (or None = served here) + the ttl to cache them for. ANY failure (including a
+        misdirect facts (or None = served here) + the ttl to cache them for + whether the book was cleanly read as
+        bound to a channel (what `_prune` keeps). ANY failure (including a
         book with no on-chain channel binding yet) is "served here" on the SHORT ttl — fail-open for
         routing, the ACL gate still decides."""
         try:
             channel_id = self._mnembook.channel_for_book(book_uuid)
             if channel_id is None:
-                return None, self._failure_ttl          # unbound / pre-upgrade book: today's behavior
+                return None, self._failure_ttl, False   # unbound / pre-upgrade book: today's behavior
             # lazy: `physical` is a sibling service (mirrors the runtime's lazy physical imports)
             from physical.channel_config import read_channel_config
             cfg = read_channel_config(self._mnembook, self._store_factory(book_uuid), channel_id)
             if not cfg:
-                return None, self._ttl                  # no published policy: every index serves it
+                return None, self._ttl, True            # no published policy: every index serves it
             endpoint = cfg.get("index_endpoint")
             if not endpoint or normalize_endpoint(endpoint) == self._self:
-                return None, self._ttl                  # no override, or the override IS me
-            return (channel_id, endpoint, cfg.get("media_endpoint")), self._ttl
+                return None, self._ttl, True            # no override, or the override IS me
+            return (channel_id, endpoint, cfg.get("media_endpoint")), self._ttl, True
         except Exception:  # noqa: BLE001 — a routing-classify failure must never deny or 500; serve.
-            return None, self._failure_ttl
+            return None, self._failure_ttl, False
 
     def _prune(self, now: float) -> None:
-        """Drop expired verdicts; if everything is live (cap of distinct hot books), reset — a re-read
-        of chain-public config beats unbounded growth. Caller holds `self._lock`."""
+        """Drop expired verdicts, then those of books bound to no channel (anyone can ask about any number of made-up
+        books, and must not push out the real ones); if everything is live (cap of distinct hot books), reset — a
+        re-read of chain-public config beats unbounded growth. Caller holds `self._lock`."""
         live = {b: v for b, v in self._cache.items() if now < v[1]}
+        if len(live) >= _CACHE_CAP:
+            live = {b: v for b, v in live.items() if v[2]}
         self._cache = live if len(live) < _CACHE_CAP else {}

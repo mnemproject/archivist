@@ -201,6 +201,7 @@ class World:
         monkeypatch.setattr(machines, "directory_book", lambda *_a, **_k: self.directory)
         # this fake stack opens no databook: the mark itself is tests/test_revocation.py's and test_settled_writers.py's
         monkeypatch.setattr(revocation, "_record_revoked", lambda *_a, **_k: "handle")
+        monkeypatch.setattr(revocation, "_close_invites", lambda *_a, **_k: [])       # tests/test_address_lane_end_to_end.py's
         ctx = ToolContext(stack=self.stack, signer=Signer())
         return dispatch(kind, ctx, {"committed_at": NOW, "deployment": DEP, **kw})
 

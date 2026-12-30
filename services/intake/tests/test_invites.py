@@ -299,3 +299,76 @@ def test_a_redeposit_of_an_accepted_seat_changes_none_of_its_bookkeeping():
     assert store.get_machine("mnembyte", uuid) == FP_A                        # fingerprint not overwritten
     assert store.count_invite_deposits("mnembyte", "jti2") == 0               # the second invite saw no deposit
     assert store.invite_first_use("mnembyte", "jti2") is None                 # and was not used up
+
+
+def test_a_decline_is_kept_for_its_address_and_an_automatic_answer_never_replaces_it():
+    from content.joinpackets import build_join_response
+    store, clock = InMemoryStore(), [NOW]
+    c = TestClient(create_app(store, custodian_token="cap", invite_secret=SECRET, now=lambda: clock[0], directory=DIRECTORY))
+    head = {"x-custodian-token": "cap"}
+    inv = _valid_invite()
+    uuid = _deposit(c, inv, "5alice")["uuid"]
+
+    def says(status, **q):
+        extra = {"principal_channel": 7} if status == "accepted" else {"reason": "no"}
+        return c.post("/respond/mnembyte", params=q, headers=head, json=build_join_response(
+            uuid, "mnembyte", status=status, created_at="2026-07-22T00:00:02Z", **extra))
+
+    def count():
+        return c.get(f"/declined/mnembyte/{uuid}", headers=head).json()["declines"]
+    assert c.get(f"/declined/mnembyte/{uuid}", headers=head).json() == {
+        "declines": 0, "status": "pending", "seating": False, "invite_id": store.get_invite_ref("mnembyte", uuid), "answer": None}
+    assert c.get(f"/declined/mnembyte/{uuid}").status_code in (401, 403)
+    assert c.get("/declines/mnembyte", params={"address": "5alice"}).status_code in (401, 403)
+    assert c.get("/declined/mnembyte/nobody", headers=head).status_code == 404
+    assert says("rejected").status_code == 200 and count() == 1
+    assert c.get("/declines/mnembyte", params={"address": "5alice"}, headers=head).json() == {"declines": 1}
+    assert c.get("/declines/mnembyte", params={"address": "5bob"}, headers=head).json() == {"declines": 0}
+    assert _deposit(c, inv, "5alice")["status"] == "pending" and count() == 1             # a new deposit hides nothing
+    for seen in (0, 2):                                     # approved before the decline, or a count that was lost
+        clock[0] = NOW + (seen - 1) * 3600                  # whatever the clock says
+        assert says("accepted", if_declines=seen).status_code == 409, seen
+    assert says("accepted", if_declines=1).json()["declined"] is False                    # approved after the decline
+    clock[0] = NOW + 5
+    r = says("rejected")
+    assert r.status_code == 409 and "revoke_access" in r.text and store.get_request("mnembyte", uuid)["status"] == "accepted"
+
+
+def test_a_decline_that_cannot_be_kept_is_an_error_not_a_lost_no():
+    from content.joinpackets import build_join_response
+
+    class Broken(InMemoryStore):
+        def note_declined(self, *_a):
+            raise OSError("down")
+    store = Broken()
+    c = TestClient(create_app(store, custodian_token="cap", invite_secret=SECRET, now=lambda: NOW, directory=DIRECTORY),
+                   raise_server_exceptions=False)
+    uuid = _deposit(c, _valid_invite(), "5alice")["uuid"]
+    r = c.post("/respond/mnembyte", headers={"x-custodian-token": "cap"}, json=build_join_response(
+        uuid, "mnembyte", status="rejected", created_at="2026-07-22T00:00:02Z", reason="no"))
+    assert r.status_code == 500 and store.get_request("mnembyte", uuid)["status"] == "pending"
+
+
+def test_the_lanes_notes_are_the_custodians_and_last(tmp_path):
+    from intake.store import FileStore
+    head = {"x-custodian-token": "cap"}
+    for store in (InMemoryStore(), FileStore(str(tmp_path / "intake"))):
+        c = TestClient(create_app(store, custodian_token="cap", invite_secret=SECRET, now=lambda: NOW, directory=DIRECTORY))
+        key = "given~0000-1~a_b-C"
+        assert c.get("/lane/mnembyte").status_code in (401, 403) and c.put(f"/lane/mnembyte/{key}", json={}).status_code in (401, 403)
+        assert c.delete(f"/lane/mnembyte/{key}").status_code in (401, 403)
+        assert c.put(f"/lane/mnembyte/{key}", headers=head, json={"joiner": "5a"}).status_code == 200
+        assert c.get("/lane/mnembyte", headers=head).json() == {"notes": {key: {"joiner": "5a"}}}
+        assert c.get("/lane/other", headers=head).json() == {"notes": {}}
+        assert c.put(f"/lane/mnembyte/{key}", headers=head, params={"only_new": True}, json={"joiner": "other"}).json() == {
+            "ok": True, "created": False}                   # there was one: it stays, and the sender is told
+        assert c.get("/lane/mnembyte", headers=head).json() == {"notes": {key: {"joiner": "5a"}}}
+        for new in ("listener-making~u~i", "listener-book~u", "answer~u~i~" + "a" * 64):
+            assert c.put(f"/lane/mnembyte/{new}", headers=head, params={"only_new": True}, json={}).json()["created"] is True
+            assert c.delete(f"/lane/mnembyte/{new}", headers=head).status_code == 200
+        for bad in ("requests~x", "given", "given~..", "given~a~b~c", "answer~a~b", "listener-given~a"):
+            assert c.put(f"/lane/mnembyte/{bad}", headers=head, json={}).status_code == 400, bad
+        assert c.put(f"/lane/mnembyte/{key}", headers=head, json={"x": "y" * 2000}).status_code == 413
+        for _ in range(2):                                  # gone already is gone
+            assert c.delete(f"/lane/mnembyte/{key}", headers=head).status_code == 200
+        assert c.get("/lane/mnembyte", headers=head).json() == {"notes": {}}

@@ -137,7 +137,7 @@ def node_ip(run: Callable, placement: dict) -> str:
     return ip
 
 
-def plan(data: Path, settings, *, run: Callable):
+def plan(data: Path, settings, *, run: Callable, keeper: bool = False):
     """The services plan of a founded one-key archive, from its own records and the node's address."""
     from . import found, gcpplace
     data = Path(data)
@@ -148,4 +148,4 @@ def plan(data: Path, settings, *, run: Callable):
         raise TenantError(f"this archive is in {placement['project']} ({placement['region']}), not "
                           f"{settings.project} ({settings.region})")
     facts = gcptenant.Facts.read(founding, placement, node_ip=node_ip(run, placement))
-    return gcptenant.render_services(founding["deployment"], settings, facts)
+    return gcptenant.render_services(founding["deployment"], settings, facts, keeper=keeper)

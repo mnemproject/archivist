@@ -145,6 +145,16 @@ Ask: *is content batch-drainable, or live?*
 - **Build from the canonical recipe**, not a named app: `docs/mnem-application-pattern.md` → "The canonical app
   recipe" (the four save patterns, the index-read surface, the Python-backend + prebuilt-static + injected-wheels
   deployable). Starting point: `apps/starter-fastapi/`.
+- **A deployed service saves with `book.save(name, data)`** (`apps/starter-fastapi/book.py`; copy it, its lines in
+  `requirements.txt`, `constraints.txt` and its lines in the `Dockerfile`). An archive that gives services a key of their own
+  does it in the one approval of `deploy_service` from a code book; there is nothing to configure. Not every archive does yet
+  (hosted ones and App Engine do not), so ask the custodian before you build on it: elsewhere `save` raises `NoBook`. Never ask the person for a key, never
+  read, print or copy the settings `MNEM_SERVICE_KEY` and `MNEM_SERVICE_BOOK` (the deploy sets them, `book.py` reads them), never
+  return `os.environ` from a route, and never put a key in a setting yourself, the code or the image. Import `book` at the top
+  of the app and do not save while it starts. In tests pass a fake book. `save` takes seconds, or minutes when the chain was asleep, so call it from a plain
+  `def` route. It raises `SaveFailed`: show that to the user of the app, do not swallow it, and when `e.maybe_saved` read the
+  name back before saving again. `read` raises `KeyError` for no such file and `ReadFailed` for no answer, which is not an
+  empty book. Never read, change and save one shared name from several instances: one name per item. Details: `docs/application-development-guide.md` §8.1.
 - **User-facing writes use the session-write pattern** (`docs/app-session-write-pattern.md`): fast ACK, one
   anchor per 18 s window, session-scratch cache first then the index on reads, user state as a field on the
   entity yObj updated in place. A user-facing write never blocks on a chain anchor. Full recipe:

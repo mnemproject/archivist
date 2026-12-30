@@ -7,7 +7,7 @@ requires-python = ">=3.11"
 dependencies = ["pyyaml>=6", "cryptography>=42", "substrate-interface>=1.7", "xxhash>=3", "py-bip39-bindings>=0.1.11", "mnemonic>=0.21"]
 
 [project.optional-dependencies]
-test = ["pytest>=8", "pytest-xdist>=3.5", "mnem-core==0.26.0"]  # B10: content re-exports it; from services/_wheels (PIP_FIND_LINKS)
+test = ["pytest>=8", "pytest-xdist>=3.5", "mnem-core==0.27.0"]  # B10: content re-exports it; from services/_wheels (PIP_FIND_LINKS)
 # `live` — the checks that run the REAL cloud clients against the local emulators (A1): the GCS client
 # through `content.cloud_store`, and the index's Datastore repository contract suite. `ops/setup.sh`
 # installs this extra and the sibling `content` package into this venv; the index suite runs from its own

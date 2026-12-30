@@ -491,11 +491,12 @@ def _chain_words(s: Optional[dict]) -> str:
 
 
 _SWITCH = {cl.AUTO_ON: "Turning on automatic updates", cl.AUTO_OFF: "Turning off automatic updates"}
+_NAP = {cl.NAP_ON: "Turning on auto-pause", cl.NAP_OFF: "Turning off auto-pause", cl.NAP_WAKE: "Waking the archive"}
 
 
 def _job_words(c: Optional[dict], dep: str, job) -> str:
-    if job.verb in _SWITCH:
-        return _SWITCH[job.verb]
+    if job.verb in _SWITCH or job.verb in _NAP:
+        return {**_SWITCH, **_NAP}[job.verb]
     if job.verb == "finish":
         return "Filing your chain's source code" if job.subject == cl.SOURCE else "Saving your step"
     verb = _DOING.get(job.verb, "Working on")
@@ -644,6 +645,9 @@ def _still_failed(c: dict, job) -> bool:
     if job.verb in _SWITCH:
         u = c["updates"]
         return bool(u) and (u["automatic"] and u["timer"]) != (job.verb == cl.AUTO_ON)
+    if job.verb in _NAP:
+        z = c["auto_pause"]
+        return bool(z) and (z["state"] in ("asleep", "failed") if job.verb == cl.NAP_WAKE else z["on"] != (job.verb == cl.NAP_ON))
     if job.verb == "finish":
         step = cl.finish_step(c, job.subject)
         return bool(step) and step["state"] == "to_do"
@@ -744,6 +748,93 @@ def updates_part(dep: str, c: dict, *, csrf: str, busy: bool) -> str:
             f'<p class="status">{e(state)}</p><div class="act">{buttons}</div></li></ul>')
 
 
+def _hours(n: int) -> str:
+    return "1 hour" if n == 1 else f"{n} hours"
+
+
+def _nap_form(dep: str, z: dict, csrf: str, *, off: bool) -> str:
+    """How long without use, and the button that opens the sheet."""
+    pick = "".join(f'<option value="{n}"{" selected" if n == z["hours"] else ""}>{_hours(n)}</option>' for n in cl.HOURS)
+    dead = " disabled" if off else ""
+    return (f'<form method="post" action="/d/{e(dep)}/{cl.ARCHIVE}/{cl.NAP_ON}" class="inline"><input type="hidden" name="csrf" '
+            f'value="{e(csrf)}"><label for="nap-hours" class="vh">Sleep after this long without use</label>'
+            f'<select id="nap-hours" name="hours"{dead}>{pick}</select> <button type="submit" id="nap-on" class="quiet"{dead}>'
+            f'{"Change" if z["on"] else "Let it sleep"}<span class="vh"> after this long without use</span></button></form>')
+
+
+#: both sides of the choice, wherever it is made. Neither is the better one, and no time or amount is named: both differ
+SLEEPS = ("The chain node stops while nobody uses your archive, so it costs less. It starts again by itself when somebody needs it, "
+          "and that can take a few minutes. Files can still be opened while it sleeps.")
+STAYS_ON = "Blocks are produced without a break, and nobody waits for the chain to wake. The chain node costs the same all the time."
+
+
+def nap_choice(hours: int, on: bool) -> str:
+    return (f'<p class="hint" id="nap-choice">Both are good choices, and you can change it at any time.</p>'
+            f'<dl class="facts"><dt>Let it sleep after {_hours(hours)} without use{" (now)" if on else ""}</dt><dd><p>{e(SLEEPS)}</p></dd>'
+            f'<dt>Keep it on all the time{"" if on else " (now)"}</dt><dd><p>{e(STAYS_ON)}</p></dd></dl>')
+
+
+def nap_part(dep: str, c: dict, *, csrf: str, busy: bool, now: float) -> str:
+    """The choice: let the chain node sleep, or keep it on. Letting it sleep, or changing the hours, has a sheet; keeping it on and
+    Wake now ask nothing."""
+    z, held = c["auto_pause"], cl.held_back(c)
+    since = f' since {clock_time(z["since"], now)}' if z["since"] else ""
+    after = f'It sleeps after {_hours(z["hours"])} without use.'
+    if held:
+        kind, state, text = "waiting", "On" if z["on"] else "On all the time", "Your archive is paused, so nothing wakes it until you " \
+            f'resume it. {after if z["on"] else "After that its chain node does not sleep."}'
+    elif not z["on"] and "wake" in z["actions"]:
+        kind, state, text = "needs_attention", "Off", "Auto-pause is off and your chain node is off too, so nothing starts it by itself."
+    elif not z["on"]:
+        kind, state, text = "running", "On all the time", "Your chain node does not sleep. Blocks are produced without a break."
+    else:
+        kind, state = {"awake": ("running", "Awake"), "asleep": ("running", f"Sleeping{since}"), "waking": ("updating", "Waking up"),
+                       "failed": ("needs_attention", "Did not wake up")}.get(z["state"], ("running", "On"))
+        text = {"asleep": f"It wakes by itself when somebody needs it, which can take a few minutes. {after}",
+                "waking": "This can take a few minutes. What was asked waits, and nothing is lost."}.get(z["state"], after)
+    if z["on"] and not held and z["why_awake"]:
+        text += f' Awake now because: {"; ".join(z["why_awake"])}.'
+    if z["on"] and z["saved_usd"]:
+        text += f' Saved this month: about US${z["saved_usd"]:,.2f}.'
+    can = z["actions"]
+    wake = _button(f"/acts/{cl.NAP_WAKE}/{dep}", "Wake now", csrf, bid="nap-wake", off=busy) if "wake" in can else ""
+    form = _nap_form(dep, z, csrf, off=busy) if {"on", "hours"} & set(can) else ""
+    off = (_button(f"/acts/{cl.NAP_OFF}/{dep}", "Keep it on all the time", csrf, bid="nap-off", off=busy, quiet=True)
+           if "off" in can else "")
+    return (f'<h2 id="auto-pause" tabindex="-1">Auto-pause</h2>{problem(z["problem"]) if z["problem"] and not held else ""}'
+            f'<ul class="disks"><li class="disk">{mark(kind)}<div><h3>Your chain node when nobody uses it</h3><p class="hint">{e(text)}</p></div>'
+            f'<p class="status">{e(state)}</p><div class="act">{wake}{form}{off}</div></li></ul>{nap_choice(z["hours"], z["on"])}')
+
+
+def nap_facts(dep: str, z: dict, hours: int) -> tuple[str, list]:
+    if z["on"]:
+        return f"Let {dep} sleep after {_hours(hours)}", [
+            ("What changes", f"The chain node sleeps after {_hours(hours)} without use, instead of {_hours(z['hours'])}.")]
+    return f"Let {dep} sleep when nobody uses it", [
+        ("What happens", f"After {_hours(hours)} without use your chain node is stopped, so it costs less. When somebody saves a file, "
+                         "opens the console or asks to join, it starts again by itself."),
+        ("What you notice", ["Waking can take a few minutes. The page says so while you wait.", "No blocks are made while it sleeps.",
+                             "Files can be opened while it sleeps.",
+                             "What you approved waits until it is awake. It is never lost."]),
+        *([] if z["installed"] else [("What is made", "A small private service in your Google project that may look at, start and stop "
+                                      "this one machine, a job that asks it every ten minutes, and a private bucket for its notes.")]),
+        ("When it stays awake", "While something runs: an update, a copy, or something you approved. Never with a second validator."),
+        ("Your Pause button", "It works as before, and it wins: an archive you paused stays paused until you resume it."),
+        ("Can it be undone?", "Yes. You can choose Keep it on all the time here whenever you like.")]
+
+
+def _nap_first(c: dict, rows: list) -> list:
+    """In the sheet of an install that makes auto-pause: it is on from the start, and the choice is the person's. Not when it is tried
+    again, because the switch may have been set since, nor when an older service would keep it off."""
+    if any(s["update"] for s in c["services"]):
+        return []
+    return [("Your chain node when nobody uses it", [
+        f"It is set up to sleep after {_hours(cl.NAP_HOURS)} without use. {SLEEPS}",
+        f"Or keep it on all the time. {STAYS_ON}",
+        "Both are good choices. The switch is on this page, under Auto-pause, as soon as it is installed and before the first sleep."])
+        ] if any(s["id"] == "auto-pause" and "install" in s["actions"] for s in rows) else []
+
+
 def automatic_facts(dep: str) -> tuple[str, list]:
     return f"Update {dep} automatically", [
         ("What happens", "Once a day, while this computer is on, the Archivist looks for a new release and installs it for all "
@@ -798,10 +889,13 @@ def deployment_parts(dep: str, r: cl.Reading, *, csrf: str, busy: bool, job, log
         more = ideas.next_part(dep, c, copies)
         if more:
             parts.append(("next", more))
-        # offered once all is installed and runs; one that is on can always be seen, and turned off
+        # updates are offered once all is installed and runs; one that is on can always be seen, and turned off
         whole = not cl.held_back(c) and all(s["status"] not in ("not_installed", "waiting", "installing") for s in c["services"] if s["id"] != cl.ROOM)
         if c["updates"] and (whole or c["updates"]["automatic"]):
             parts.append(("updates", updates_part(dep, c, csrf=csrf, busy=busy)))
+        # the choice stands there from the moment the archive has the service, so before the chain node's first sleep
+        if c["auto_pause"] and (whole or c["auto_pause"]["installed"]):
+            parts.append(("auto-pause", nap_part(dep, c, csrf=csrf, busy=busy, now=now)))
         if copies is not None:
             parts.append(("copies", copies_part(dep, copies, csrf=csrf, busy=busy or cl.held_back(c), now=now)))
         items = "".join(f'<li{"" if a["ok"] else " class=" + chr(34) + "bad" + chr(34)}><time datetime="{e(a["at"])}">'
@@ -922,6 +1016,7 @@ def plan(dep: str, c: dict, verb: str, sid: str) -> tuple[str, list]:
                 ("What it makes", [f'{s["name"]}: {_full("; ".join(m.rstrip(". ") for m in s["makes"]) or s["what"])} '
                                    f'{money(s["monthly_usd"])}.' for s in rows]),
                 *([("Left out", f'{", ".join(no)}. The page says why.')] if no else []),
+                *_nap_first(c, rows),
                 ("Where", where), ("Cost", _total(rows) + ". This is an estimate; Google bills your project."),
                 ("Can it be undone?", f'Not all of it. Once made, these stay: {", ".join(fixed)}.' if fixed else "Yes."),
                 ("Your part", "It goes in order and stops when a step needs you"
@@ -960,7 +1055,7 @@ def plan(dep: str, c: dict, verb: str, sid: str) -> tuple[str, list]:
             ("Cost", "The same as now, apart from any amount named above."),
             ("Can it be undone?", "Yes." if s["reversible"] else "No. Once it is made, it stays.")]
     if real == "install":
-        return title, [("What it is", s["what"]), ("What it makes", s["makes"] or "Not listed."), ("Where", where), cost,
+        return title, [("What it is", s["what"]), *_nap_first(c, [s]), ("What it makes", s["makes"] or "Not listed."), ("Where", where), cost,
                        ("Can it be undone?", "Yes." if s["reversible"] else "No. Once it is made, it stays.")]
     if real == "update":
         changes, know = _moves([s])

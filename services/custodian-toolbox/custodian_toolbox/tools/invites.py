@@ -52,7 +52,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import sys
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ..registry import tool
 from . import seat_records as sr
@@ -64,6 +64,9 @@ from .onboarding import (ConcurrentChange, _now_iso, _open_loaded, _open_settled
 UNREADABLE = "the invite could not be read"
 #: How `confirm_invite_at_seat`'s note starts when the directory bars the joiner themselves (not the invite).
 BARRED = "the directory bars this joiner"
+#: How `read_invite_for`'s note starts when the invite is for ONE ADDRESS (`for_address`) and may not be used by this joiner
+#: now. The seat is then REFUSED (`seat_records.plan_seat`): such a join never becomes a plain one.
+ADDRESS_BOUND = "this invite is for one address"
 DIRECTORY_UNREAD = "the directory could not be read"       # a fault, not a word against the joiner
 
 #: What the JOINER sees about a grant that did not land (Packet 2, the room). The detail — chain text, a
@@ -124,6 +127,27 @@ def _load_invite(db: Any, invite_id: str) -> Optional[dict]:
     if not db.has_path(path):
         return None
     return iv.read_invite(db.retrieve(path), invite_id=invite_id)
+
+
+def _damaged_address_invite(db: Any, invite_id: str) -> bool:
+    """True when something is filed for `invite_id` that does not read as an invite and MAY be one for a single address:
+    all but a record that still says it is an ordinary invite (it names no address and answers no request). Such a join is
+    refused, never seated as if it had come with no invite."""
+    import json  # noqa: PLC0415
+
+    from content import invites as iv  # noqa: PLC0415
+    path = iv.invite_path(invite_id)
+    if not db.has_path(path):
+        return False
+    raw = db.retrieve(path)
+    if iv.read_invite(raw, invite_id=invite_id) is not None:
+        return False
+    try:
+        doc = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return True
+    return not (isinstance(doc, dict) and doc.get("ytype") == iv.INVITE_YTYPE and doc.get("state") in iv.INVITE_STATES
+                and "for_address" not in doc and doc.get("request_uuid") is None)
 
 
 def _file_invite(db: Any, doc: dict, *, signer: Any, now: str, root: str) -> str:
@@ -379,9 +403,10 @@ def _active_namespace(rows: list, path: str) -> tuple[Optional[dict], Optional[s
 
 
 def _check_namespaces(ctx: Any, stack: Any, deployment: dict, namespaces: list, *, inventory_book_uuid: Any,
-                      inventory_channel: Any) -> tuple[list, Optional[str]]:
+                      inventory_channel: Any, refuse_archived: bool = False) -> tuple[list, Optional[str]]:
     """`(the grants resolved to `{path, seat, channel, book_uuid}`, None)`, or `([], refusal)` when a path is not
-    an ACTIVE registered namespace, or its book may not be granted, or this hand holds no key for it."""
+    an ACTIVE registered namespace, or its book may not be granted, or this hand holds no key for it. An ARCHIVED one is
+    still `status: active` in the ledger (its `lifecycle` says archived): `refuse_archived` refuses it too."""
     if not namespaces:
         return [], None
     from .reads import _ns_channel  # noqa: PLC0415
@@ -395,6 +420,10 @@ def _check_namespaces(ctx: Any, stack: Any, deployment: dict, namespaces: list, 
         reg, why = _active_namespace(rows, n["path"])
         if why:
             return [], why
+        if refuse_archived:
+            from physical.archive_lifecycle import ARCHIVED, lifecycle_of  # noqa: PLC0415
+            if lifecycle_of(reg) == ARCHIVED:
+                return [], f"namespace {n['path']} is archived; nobody new is given access to it"
         entry = {"path": n["path"], "seat": n["seat"], "channel": _ns_channel(reg["channel_id"]),
                  "book_uuid": str(reg["book_uuid"])}
         if n.get("ends_at"):                    # 1.4.0: carried into the record; refused here if it can never hold
@@ -583,6 +612,12 @@ def create_invite(ctx: Any, *, deployment: dict, invite_id: str, invited_by: str
     if refusal:
         return _routed(refusal + "; nothing was filed")
     existing = _load_invite(db, invite_id)
+    if existing is None and _damaged_address_invite(db, invite_id):
+        return _routed(f"the record of invite {invite_id} is damaged, so nothing says whom it is for; nobody can join through it: "
+                       "make a new link; nothing was filed")
+    if (existing or {}).get("for_address"):
+        return _routed(f"invite {invite_id} is for one address, and filing it again would open it to anyone with the link; "
+                       "revoke it and ask for a new one; nothing was filed")
     if existing is not None and existing.get("state") != "open":
         return _routed(f"invite {invite_id} is already {existing['state']}; mint a new link; nothing was filed")
     if existing is not None:
@@ -680,6 +715,9 @@ def _usable(doc: dict, *, joiner: Optional[str], now: str) -> Optional[str]:
     sealed again into the Packet 2 that is being re-built)."""
     from content import invites as iv  # noqa: PLC0415
 
+    why = iv.address_refusal(doc, joiner)
+    if why:
+        return why
     status = iv.status_of(doc, now)
     if status == "open":
         return None
@@ -694,8 +732,9 @@ def read_invite_for(stack: Any, params: dict, *, now: str, joiner: Optional[str]
     """`(invite | None, note | None)` for this join: the invite its `invite_id` names when it may be applied
     (open, or already used by this same joiner), else a note saying why there is none to apply. A deposit the
     intake says was NOT the link's first use (`params.invite_first_use is False`) brings no grants: a forwarded
-    or shared link seats whoever arrives, but the grants were decided for the person invited. A note starting
-    with `UNREADABLE` is a fault the seat records as a follow-up. READS only. Never raises."""
+    or shared link seats whoever arrives, but the grants were decided for the person invited. A note starting with
+    `ADDRESS_BOUND` or `UNREADABLE` stops the seat (`seat_records.plan_seat`): an invite that cannot be read may be for
+    another address. READS only. Never raises."""
     invite_id = params.get("invite_id")
     if not invite_id:
         return None, None
@@ -706,13 +745,19 @@ def read_invite_for(stack: Any, params: dict, *, now: str, joiner: Optional[str]
     try:
         db = _open_loaded(stack, d_book, d_ch)
         doc = _load_invite(db, str(invite_id))
+        damaged = doc is None and _damaged_address_invite(db, str(invite_id))
     except Exception as exc:  # noqa: BLE001
         return None, f"{UNREADABLE} ({type(exc).__name__}); no pre-approved grants were applied"
+    if damaged:
+        return None, (f"{ADDRESS_BOUND}: the record of invite {invite_id} is damaged, so nothing says which; decline this "
+                      f"join and have them ask for a new invite")
     if doc is None:
         return None, None
     why = _usable(doc, joiner=joiner, now=now)
     if why:
-        return None, why
+        return None, f"{ADDRESS_BOUND}: {why}" if doc.get("for_address") else why
+    if doc.get("for_address"):       # the address says who it is for, so which deposit came first does not matter
+        return doc, None
     if params.get("invite_first_use") is False and doc.get("state") == "open":
         return None, (f"this deposit was not the first through invite {invite_id}'s link (it was forwarded or "
                       "used twice); it brings no pre-approved grants — approve it as a plain join, or have the "
@@ -754,7 +799,8 @@ def joiner_refused_now(stack: Any, deployment: dict, joiner: str, *, db: Any = N
 
 def confirm_invite_at_seat(stack: Any, *, deployment: dict, invite_id: str, joiner: str, approved: list,
                            now: str, approved_attach: Optional[str] = None,
-                           approved_machine_of: Optional[str] = None, binds_to: Optional[str] = None) -> tuple:
+                           approved_machine_of: Optional[str] = None,
+                           approved_for_address: Optional[str] = None, binds_to: Optional[str] = None) -> tuple:
     """`(fresh invite | None, note | None)` read again at step 6e, minutes after the seat began: still
     usable for this joiner, and still granting EXACTLY what the custodian approved (`approved` = the preview's
     `grants_summary`, `approved_attach` = the person it bound). A revoke, an edit, an expiry, or another
@@ -767,6 +813,16 @@ def confirm_invite_at_seat(stack: Any, *, deployment: dict, invite_id: str, join
         d_book, d_ch = _directory_coords(deployment)
         db = _open_loaded(stack, d_book, d_ch)
         doc = _load_invite(db, invite_id)
+        asker_why = None
+        if doc is not None and doc.get("for_address") and doc.get("state") == "open":
+            from .address_invites import asker_refusal  # noqa: PLC0415 — it imports this module
+            from .machine_invites import _active_addresses, pending_cancel_refusal  # noqa: PLC0415
+            who, asker_why = asker_refusal(_open_people(stack, deployment, db=db), doc["invited_by"])
+            asker_why = asker_why or pending_cancel_refusal(
+                stack, doc, request_book=deployment.get("custodian_request_book"),
+                request_channel=deployment.get("custodian_request_channel"),
+                ch1_channel=deployment.get("custodian_principal_channel"),
+                person_addresses=_active_addresses(who["identity"]))
         barred = (joiner_refused_now(stack, deployment, joiner, db=db, binds_to=binds_to)
                   if sr.directory_model(deployment)[1] == "identity" else None)
     except Exception as exc:  # noqa: BLE001
@@ -779,8 +835,10 @@ def confirm_invite_at_seat(stack: Any, *, deployment: dict, invite_id: str, join
     why = _usable(doc, joiner=joiner, now=now)
     if why:
         return None, why + " (it changed while the seat ran); nothing was granted"
+    if asker_why:
+        return None, f"{asker_why} (it changed while the seat ran); nothing was granted"
     if (iv.grants_summary(doc) != approved or doc.get("attach_handle") != approved_attach
-            or doc.get("machine_of") != approved_machine_of):
+            or doc.get("machine_of") != approved_machine_of or doc.get("for_address") != approved_for_address):
         return None, (f"invite {invite_id} was edited after it was approved; nothing was granted — preview the "
                       "invite again and grant what it says now")
     return doc, None
@@ -840,7 +898,9 @@ def apply_invite_grants(ctx: Any, *, invite: dict, joiner: str, custodian: str, 
                         recipient: Optional[dict] = None,
                         deployment: Optional[dict] = None, inventory_book_uuid: Optional[str] = None,
                         inventory_channel: Any = None, confirmation: Any = None, verify: Any = None,
-                        headless_actant: bool = False, listener_only: bool = False) -> dict:
+                        headless_actant: bool = False, listener_only: bool = False,
+                        deliver: Optional[Callable[[str, str], bool]] = None,
+                        before_seat: Optional[Callable[[], None]] = None) -> dict:
     """Apply every grant of an invite to a joiner whose principal book now exists. Returns
     `{applied: [...], keyring: [...]}`: one `applied` row per grant (`granted` / `seated_no_key` / `failed`;
     `reason` is fixed wording the JOINER may see, `detail` is the custodian's), and the sealed key entries for
@@ -858,6 +918,9 @@ def apply_invite_grants(ctx: Any, *, invite: dict, joiner: str, custodian: str, 
     `recipient` is the joiner's VERIFIED record (the seat's principal from Packet 1): every key is sealed by it (build
     plan N3b, `onboarding.seal_book_key_entry`), v2 to a PQ-native joiner and never v1 (a refusal is a `failed` row).
     Without it the keys are sealed v1 to `enc_key` [transition].
+    `deliver(book_uuid, joiner) -> bool` is for an address ALREADY in the archive (`address_invites`): each key is filed in
+    its own book, sealed to the encryption key on record there, and `keyring` stays empty. `before_seat()` is then asked before
+    each namespace seat, and what it raises stops that one.
     NEVER raises — a grant that fails is reported, and the seat stands."""
     from content import invites as iv  # noqa: PLC0415
 
@@ -884,6 +947,11 @@ def apply_invite_grants(ctx: Any, *, invite: dict, joiner: str, custodian: str, 
         if why:
             return why
         try:
+            if deliver is not None:
+                if not deliver(book_uuid, joiner):
+                    return "the key could not be delivered into their own book"
+                sealed.add(book_uuid)
+                return None
             keyring.append(seal_book_key_entry(book_uuid, channel, enc_key, keys.key_for(book_uuid),
                                                book_label=label, recipient=recipient))
             sealed.add(book_uuid)
@@ -908,6 +976,11 @@ def apply_invite_grants(ctx: Any, *, invite: dict, joiner: str, custodian: str, 
                    "detail": "a listener-only seat grants namespaces only"} for k in ("project", "book")
                   if grants.get(k + "s")]
         return {"applied": failed, "keyring": []}
+    why = iv.address_refusal(invite, joiner)
+    if why:                                     # the last check before any grant: never another address's invite
+        return {"applied": [{"kind": "namespace", "path": n["path"], "seat": n["seat"], "outcome": "failed",
+                             "reason": _JOINER_REASON["namespace"], "detail": why}
+                            for n in grants.get("namespaces") or ()], "keyring": []}
     if invite.get("machine_of"):
         why = (machine_of_refusal(keys, dep, invite, joiner, confirmation, verify, now) if dep else
                "the seat passed no deployment to check the machine confirmation against")
@@ -1029,6 +1102,8 @@ def apply_invite_grants(ctx: Any, *, invite: dict, joiner: str, custodian: str, 
                 why = agent_refusal(keys, dep, joiner, tier, channel, namespace=True, joining=True)
                 if why:
                     raise PermissionError(why)
+                if before_seat is not None:
+                    before_seat()
                 from .seat_terms import close_on_reseat, seat_held  # noqa: PLC0415
                 held = seat_held(ctx, joiner, channel) if dep else True
                 seat_only(mb, channel, joiner, tier, _book_signer(ctx, mb, channel))
@@ -1061,7 +1136,7 @@ def apply_invite_grants(ctx: Any, *, invite: dict, joiner: str, custodian: str, 
         row["outcome"] = "granted" if why is None else "seated_no_key"
         if why:
             row.update(reason=_JOINER_REASON["key"], detail=why)
-        if tier == "writer":
+        if tier == "writer" and (deliver is None or why is None):
             # a seat the custodian makes itself catches the actant up in the same run (namespaces-and-services
             # §4): the services under this namespace, delivered to their principal book. A listener gets none.
             from .deploy import catch_up_services  # noqa: PLC0415 — deploy imports this package's siblings

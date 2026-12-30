@@ -24,11 +24,14 @@ def packet(sigs=True):
 
 class Intake:
     def __init__(self, pending):
-        self.pending, self.responses = list(pending), []
+        self.pending, self.responses, self.progress = list(pending), [], []
 
     def list_pending(self, dep):
         assert dep == "home"
         return list(self.pending)
+
+    def set_seat_progress(self, dep, uuid, state):
+        self.progress.append((dep, uuid, state))
 
     def respond(self, dep, resp):
         self.responses.append(resp)
@@ -355,6 +358,26 @@ def test_the_preview_shows_the_invite_its_first_use_and_a_digest_admit_carries(t
     assert got["preview_digest"] == "dg1"
 
 
+def test_the_workstation_tick_reaches_the_preview_and_the_seat(tmp_path):
+    seen = {}
+
+    def dispatch(name, ctx, params):
+        if name == "seat_preview":
+            seen["preview"] = params.get("machine_kind")
+            return {"status": "done", "digest": f"dg-{params.get('machine_kind')}"}
+        return {"invites": []}
+    a = directory_ready(tmp_path, dispatch)
+    a._join_accept = lambda ctx, params, **kw: seen.update(seat=params.get("machine_kind")) or {
+        "join_response": {"request_uuid": UUID}}
+    pv = a.preview(None, {"uuid": UUID, "machine_kind": "workstation"})
+    with pytest.raises(ValueError, match="changed since"):              # the tick is part of what was shown
+        a.admit(None, {"uuid": UUID, "preview_digest": pv["digest"]})
+    with pytest.raises(ValueError, match="only ever ticked"):
+        a.admit(None, {"uuid": UUID, "machine_kind": "cloud_vm"})
+    a.admit(None, {"uuid": UUID, "preview_digest": pv["digest"], "machine_kind": "workstation"})
+    assert seen == {"preview": "workstation", "seat": "workstation"}
+
+
 def test_a_directory_make_with_no_coordinates_is_a_failure_not_a_crash(tmp_path):
     a = tb.Admissions(intake=InviteIntake([]), deployment="home", dep=DEP, custodian="5C",
                       state_dir=str(tmp_path / "toolbox"), verify=lambda *x: True,
@@ -381,3 +404,86 @@ def test_a_withdraw_that_failed_is_tried_again_on_the_next_listing(tmp_path):
     a.invites(None, {})
     assert intake.withdrawn == [("home", "jti1")]
     assert not (tmp_path / "toolbox" / "preview-withdrawals.json").exists()
+
+
+def test_a_door_for_a_requested_invite_is_minted_for_this_archive_and_an_error_never_repeats_the_body(tmp_path):
+    intake = PreviewIntake([])
+    a = _preview_ready(tmp_path, intake)
+    door = a.mint_door(deployment="home", ttl_seconds=3600)
+    assert door["invite_id"] == "jti1" and intake.minted[0][2] == {"ttl_seconds": 3600}
+    with pytest.raises(ValueError, match="this archive only"):
+        a.mint_door(deployment="other", ttl_seconds=3600)
+    intake._http = lambda *x: (500, b"invite=TOK")
+    with pytest.raises(RuntimeError) as e:
+        a.mint_door(deployment="home", ttl_seconds=3600)
+    assert "TOK" not in str(e.value)
+
+
+@pytest.mark.parametrize("meanwhile, says", [(False, "published"), (True, "withdrawn")])
+def test_what_a_requested_invite_brings_is_published_unless_it_was_revoked_meanwhile(tmp_path, meanwhile, says):
+    intake = PreviewIntake([])
+    a = _preview_ready(tmp_path, intake, revoked_meanwhile=meanwhile)
+    assert a.publish_requested(None, {"invite_id": "jti1", "joiner_preview": PREVIEW}) == says
+    assert intake.published and bool(intake.withdrawn) == meanwhile
+
+
+@pytest.mark.parametrize("status, goes_on", [(None, True), (404, True), (405, True), (501, True), (409, False), (500, False)])
+def test_the_intake_is_told_that_a_person_admits_before_anything_begins(tmp_path, status, goes_on):
+    """So its automatic lanes leave the join alone. Where it refuses, nothing began and the join can still be declined."""
+    intake, order = Intake([packet()]), []
+
+    def said(dep, uuid, state):
+        order.append(state)
+        if status:
+            raise RuntimeError(f"intake /progress returned {status}")
+
+    def join(ctx, p, **kw):
+        order.append("seat")
+        return {"status": "accepted", "join_response": {"request_uuid": UUID}, "book": {}}
+    intake.set_seat_progress = said
+    a = adm(tmp_path, intake, join_accept=join)
+    if goes_on:
+        assert a.admit(None, {"uuid": UUID})["admitted"] == "5Joiner" and order == ["approved", "seat"]
+    else:
+        with pytest.raises(RuntimeError, match=str(status)):
+            a.admit(None, {"uuid": UUID})
+        assert order == ["approved"] and a.decline(None, {"uuid": UUID}) == {"declined": "5Joiner"}
+
+
+def test_an_admission_whose_answer_was_half_stored_is_finished_by_admitting_again(tmp_path, monkeypatch):
+    """The intake kept the answer and stopped before it marked the join answered. Declining is refused by then."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    from intake.app import create_app
+    from intake.client import IntakeClient
+    from intake.onboarding import acceptance_response
+    from intake.store import FileStore
+    store = FileStore(str(tmp_path / "intake"))
+    store.put_request("home", packet())
+    c = TestClient(create_app(store, custodian_token="cap", directory={"home": {}}), raise_server_exceptions=False)
+
+    def http(method, url, headers, body):
+        r = c.request(method, url.replace("http://intake", ""), headers=headers, content=body)
+        return r.status_code, r.content
+
+    def join(ctx, p, **kw):
+        return {"status": "accepted", "book": {}, "join_response": acceptance_response(
+            p["packet"], rpc="ws://x", genesis="0x1", media="http://x", channels=[], principal_channel=9, keyring=[], first_acts=[],
+            now="2026-12-03T01:00:00Z")}
+    a = adm(tmp_path, IntakeClient("http://intake", "cap", http=http), join_accept=join)
+    real, stopped = type(store._bucket.blob("x")).upload_from_string, []
+
+    def upload(self, *x, **kw):
+        if "/requests/" in self.path and store.get_response("home", UUID) is not None and not stopped:
+            stopped.append(1)
+            raise OSError("stopped in between")
+        return real(self, *x, **kw)
+    monkeypatch.setattr(type(store._bucket.blob("x")), "upload_from_string", upload)
+    with pytest.raises(RuntimeError, match="respond returned 500"):
+        a.admit(None, {"uuid": UUID})
+    assert stopped and store.get_request("home", UUID)["status"] == "pending"
+    with pytest.raises(ValueError, match="admit it to finish"):
+        a.decline(None, {"uuid": UUID})
+    a.admit(None, {"uuid": UUID})
+    assert store.get_request("home", UUID)["status"] == "accepted"

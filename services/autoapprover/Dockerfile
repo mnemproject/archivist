@@ -52,7 +52,7 @@ USER appuser
 # per instance, which is fine on Cloud Run; a durable store is a later concern.)
 WORKDIR /home/appuser
 
-# uvicorn binds Cloud Run's $PORT; live_app wires the stack + custodian signer + request
+# uvicorn binds Cloud Run's $PORT; cloud_app (live_app, behind the archive's keeper) wires the stack + custodian signer + request
 # book from env (MNEM_RPC, MNEM_OPERATOR_MNEMONIC, AUTOAPPROVER_REQUEST_CHANNEL,
 # AUTOAPPROVER_REQUEST_BOOK_UUID, …) — never baked into the image.
-CMD ["sh", "-c", "uvicorn --factory autoapprover.api:live_app --host 0.0.0.0 --port ${PORT}"]
+CMD ["sh", "-c", "uvicorn --factory autoapprover.api:cloud_app --host 0.0.0.0 --port ${PORT}"]

@@ -4,8 +4,8 @@ FROM python:3.13-slim
 
 WORKDIR /app
 
-COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.txt constraints.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -c constraints.txt
 
 # --- Using mnem service packages? Uncomment this block. -------------------------------------------------
 # The mnem wheels (mnem-content/index/mnembook/physical/bootstrap) are all pinned 0.0.1 and NEVER bump, so
@@ -26,7 +26,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 # fastapi+uvicorn alone). session_write.py = the fast-ACK windowed-write reference logic; it imports
 # content.* so it resolves only once the bundled-wheels block above is uncommented — until then the
 # write routes 503 and `/` / `/healthz` are unaffected.
-COPY server.py session_write.py ./
+# book.py = `book.save(name, data)`; the archive sets the key and the card it reads at deploy; they are never in the image.
+COPY server.py session_write.py book.py ./
 
 ENV PYTHONUNBUFFERED=1
 # Cloud Run injects $PORT; default 8080 for local `docker run`.

@@ -26,7 +26,7 @@ def test_a_namespace_request_builds():
 def test_the_kind_is_in_the_vocabulary_and_the_type_is_bumped():
     assert "request_keys" in REQUEST_KINDS
     assert "request_keys" in REQUEST_LOCAL_TYPE["schema"]["properties"]["kind"]["x:enum"]
-    assert REQUEST_LOCAL_TYPE["$version"] == "1.25.0"          # 1.25.0: + design_namespaces
+    assert REQUEST_LOCAL_TYPE["$version"] == "1.26.0"          # 1.26.0: + invite_address
 
 
 @pytest.mark.parametrize("params, target", [

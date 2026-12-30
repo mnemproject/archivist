@@ -809,12 +809,12 @@ class SudoRefused(PermissionError):
 
 
 class NoSudoHand:
-    """The sudo hand of a seat the narrow listener rule makes (`params.listener_only`): it holds no key and signs
+    """The sudo hand of a seat no human makes (`params.listener_only`, `params.auto_seat`): it holds no key and signs
     nothing. Any use of it (an attribute, a call) raises `SudoRefused`, so a sudo step that is not already done on the
     chain (the joiner a scribe, funded) stops there, before it signs, and the custodian seats the joiner by hand."""
 
     def __getattr__(self, name: str) -> Any:
-        raise SudoRefused("the narrow listener rule never signs a sudo act (scribe_add, fund): the joiner is not yet "
+        raise SudoRefused("an automatic seat never signs a sudo act (scribe_add, fund): the joiner is not yet "
                           "a funded scribe, so the custodian seats it by hand; nothing was signed")
 
     def __call__(self, *a: Any, **k: Any) -> Any:
@@ -833,6 +833,7 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
                 push_projection: Optional[Callable[[str, int, bytes], None]] = None,
                 verify_projection: Optional[Callable[[str, int, str], bool]] = None,
                 sleep: Optional[Callable[[float], None]] = None,
+                auto_gate: Optional[Callable[[str], Optional[str]]] = None, on_begin: Optional[Callable[[], None]] = None,
                 on_provisioned: Optional[Callable[[dict], None]] = None,
                 apply_invite: Optional[Callable[..., dict]] = None,
                 principal_namespace: Optional[str] = "/directory") -> dict:
@@ -856,6 +857,8 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
     `params.listener_only` (true; absent = false) is the seat of the narrow listener rule (§10 row G,
     `machine_listeners.seat_machine_listener`): a self-invited unclassified machine, every namespace at LISTENER
     (`seat_records.listener_only_refusal`, in the digest), and NO SUDO ACT: steps 1-2 sign with `NO_SUDO`.
+    `params.auto_seat` (likewise) is the seat of the automatic lane for an address the custodian already approved
+    (`address_lane.seat_invited_address`, `seat_records.auto_seat_refusal`): the invite's own seats, and NO SUDO ACT either.
 
     `params` (the operator-approved onboarding inputs):
       - `packet`      : the joiner's Packet-1 `join_request` yObj (address, enc_key, uuid, signatures, …)  [required]
@@ -872,6 +875,11 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
     `apply_invite(**kw) -> {applied, keyring}` (optional) applies a PRE-APPROVED invite's grants at step 6e
     (docs/preapproved-invites-plan.md); the tool adapter wires `invites.apply_invite_grants`. Without it a
     join through an open invite is seated and the grants are a follow-up.
+
+    `auto_gate(step)` (optional; the automatic lane's) is asked right before a book is made (`"book"`) and right before the
+    grants (`"grants"`): a reason stops the seat there.
+
+    `on_begin()` (optional) is called right before step 3 makes a NEW principal book; when it raises, none is made.
 
     `on_provisioned({channel_id, book_uuid})` (optional) is called the moment step 3 provisions a NEW principal
     book — before anything later can fail — so a caller can record it and pass it back as `existing` on a re-run
@@ -1021,7 +1029,8 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
     # funded scribe passes steps 1-2 as skips (the chain is READ first); anyone else stops at step 1, before any
     # write, and the custodian seats it by hand.
     listener_only = params.get("listener_only") is True
-    _sudo_cctx = ToolContext(chain=chain, signer=NO_SUDO if listener_only else (sudo_signer or signer))
+    no_sudo = listener_only or bool(params.get("auto_seat"))
+    _sudo_cctx = ToolContext(chain=chain, signer=NO_SUDO if no_sudo else (sudo_signer or signer))
     _cctx = ToolContext(chain=chain, signer=signer, stack=stack)
 
     # 0a · ASK THE REQUEST-BOOK QUESTION FIRST: a seat that `grant` would refuse at 2a stops here, before anyone is
@@ -1072,6 +1081,71 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
     #     NS5) gets the book unparented, exactly as before, recorded PENDING in the result for NS5's sweep: a
     #     join is never failed for a namespace that does not exist.
     existing = params.get("existing")
+
+    def _invite_now(binds_to: Any = None, *, step: str = "grants", heard: Optional[list] = None) -> tuple:
+        """The invite as it stands NOW, by the clock now, held to what the custodian approved: `(invite, None)` or
+        `(None, why)`. For the automatic lane its own gate is asked too (`step`), last."""
+        from . import invites as inv_tools  # noqa: PLC0415 — invites imports this module
+        shown = plan.get("invite") or {}
+        fresh, why = inv_tools.confirm_invite_at_seat(
+            stack, deployment=dep, invite_id=invite["invite_id"], joiner=joiner, approved=shown.get("grants"), now=_now_iso(),
+            approved_attach=shown.get("attach_handle"), approved_machine_of=shown.get("machine_of"),
+            approved_for_address=shown.get("for_address"), binds_to=binds_to)
+        if fresh is not None and params.get("auto_seat"):
+            if step == "book" and not existing and fresh.get("state") != "open":    # somebody seated them meanwhile
+                return None, "the invite was used while this ran: the custodian admitted them by hand"
+            why = auto_gate(step) if auto_gate is not None else "nothing says whether the custodian still wants this"
+            if why and heard is not None:
+                heard.append(why)
+            fresh = None if why else fresh
+        return fresh, why
+
+    not_given: list = []                    # why a seat was not given by an invite for one address, when it was asked just before
+
+    def _still_given(binds_to: Any) -> None:
+        """Asked before each seat an invite for one address gives. Raises when it may not be given any more."""
+        why = _invite_now(binds_to)[1]
+        if why:
+            not_given.append(why)
+            raise PermissionError(why)
+
+    def _take_back(binds_to: Any, given: dict) -> None:
+        """After an invite for one address gave its seats: read it all ONCE MORE. A revoke closes the invite before it sweeps
+        the channels, so either we see that here, or the sweep sees our seats. Called back → they are taken off again and the
+        seat stops with no answer sent; not readable → it stops, and nothing is taken off on a doubt."""
+        from . import invites as inv_tools  # noqa: PLC0415
+        from .address_lane import DECLINED  # noqa: PLC0415
+        from .machine_invites import CANCEL_UNREAD  # noqa: PLC0415
+        said: list = []                     # what the lane's own gate answered, when that is what stopped it
+        why = _invite_now(binds_to, step="after", heard=said)[1]
+        if not why:
+            if not_given:                   # one read failed as it was being given: never an "accepted" without the access
+                raise RuntimeError(f"the seat of {joiner} stopped: not all of its access was given ({not_given[0]}). No answer was "
+                                   "sent; run it again")
+            return
+        if why.startswith((inv_tools.UNREADABLE, inv_tools.DIRECTORY_UNREAD, CANCEL_UNREAD)) or (said and not why.startswith(DECLINED)):
+            raise RuntimeError(f"the seat of {joiner} stopped after its access was given: {why}. No answer was sent")
+        left = apply_invite.take_off(joiner, given["grants"].get("namespaces") or [])       # the hand that gave them
+        raise RuntimeError(f"the seat of {joiner} stopped: {why}. " + (
+            f"IT STILL HAS ACCESS to {', '.join(left)}: run revoke_access for it" if left else
+            "The namespaces it had been given were taken off it again") + ". No answer was sent")
+
+    def _stop_address_seat(why: Any, holds: str, book: Any = None) -> None:
+        """An invite for one address never leaves an ordinary member behind quietly: its seat stops with no answer sent."""
+        raise RuntimeError(f"the seat of {joiner} stopped: {why}. Nothing the invite names was given and no answer was sent. "
+                           f"They already hold {holds}. If the cause can be fixed, run this again. If the invite has "
+                           "ended, send them an ordinary join link and admit that join" + (
+                               f", saying channel {book} is their principal book" if book else "") +
+                           ". To end their access for good: `revoke_access`. That address can never join again")
+
+    # AGAIN, before a book is made for them: whitelisting and paying them waited on the chain, and an invite for one address
+    # may have been revoked, or its asker gone, meanwhile.
+    if (invite or {}).get("for_address"):
+        fresh, why = _invite_now(step="book")
+        if fresh is None:
+            _stop_address_seat(why, "a place on the scribe list, funds" + ("" if own else " and a seat on the request book") + (
+                f" and a book of their own (channel {existing['channel_id']})" if existing else ""),
+                (existing or {}).get("channel_id"))
     placement = None
     if existing:
         channel_id, book_uuid = existing["channel_id"], existing["book_uuid"]
@@ -1086,11 +1160,14 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
         _record("provision", skipped=True, kuri=book_uuid)
     else:
         from physical.system_namespaces import UNNAMED  # noqa: PLC0415 — pure, lazy
+        ledger = system_ledger(stack, ch1_book, ch1_channel)        # before `on_begin`: it may fail, and no book was asked for
+        if on_begin is not None:
+            on_begin()
         try:
             channel_id, book_uuid, key = stack.provision_book(
                 custodian, signer=signer, committed_at=now,
                 writers=(joiner,), readers=(joiner,), purpose=f"principal book for {joiner}",
-                namespace=principal_namespace or UNNAMED, ledger=system_ledger(stack, ch1_book, ch1_channel))
+                namespace=principal_namespace or UNNAMED, ledger=ledger)
         except Exception as exc:                # the book is there and its key is not: recorded, so a re-run resumes on it
             known = getattr(exc, "provisioned", None)
             if on_provisioned is not None and known:
@@ -1323,12 +1400,7 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
         # READ IT AGAIN: the seat has run for minutes since the preview. A revoke (of the invite, or of the joiner), an
         # edit, an expiry or another arrival's seat in between wins, and nothing is granted (the approval was for
         # what the card showed).
-        fresh, why = inv_tools.confirm_invite_at_seat(stack, deployment=dep, invite_id=invite["invite_id"],
-                                                      joiner=joiner, approved=(plan.get("invite") or {}).get("grants"),
-                                                      now=now,
-                                                      approved_attach=(plan.get("invite") or {}).get("attach_handle"),
-                                                      approved_machine_of=(plan.get("invite") or {}).get("machine_of"),
-                                                      binds_to=(dir_entry or {}).get("binds_to"))
+        fresh, why = _invite_now((dir_entry or {}).get("binds_to"))
         if fresh is None:
             refused = {"refused": True} if why.startswith(inv_tools.BARRED) else {}
             audit.append({"step": "invite_grants", "skipped": True, "deferred": True, "detail": why, **refused})
@@ -1361,6 +1433,8 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
                     extra["headless_actant"] = True
                 if listener_only:
                     extra["listener_only"] = True
+                if fresh.get("for_address"):
+                    extra["before_seat"] = lambda: _still_given((dir_entry or {}).get("binds_to"))
                 res = apply_invite(invite=fresh, joiner=joiner, custodian=custodian, enc_key=enc_key,
                                    recipient=principal, principal_book=book_uuid, principal_channel=int(channel_id),
                                    principal_key=key, now=now, **extra)
@@ -1375,6 +1449,11 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
                           "applied": rows, "failed": sum(1 for g in rows if g.get("outcome") != "granted")})
             audit.append(inv_tools.mark_invite_used(stack, deployment=dep, invite=fresh, joiner=joiner,
                                                     handle=handle, applied=rows, signer=signer, now=now))
+            if fresh.get("for_address"):
+                _take_back((dir_entry or {}).get("binds_to"), fresh)
+        step = next(e for e in reversed(audit) if e["step"] == "invite_grants")
+        if invite.get("for_address") and step["skipped"]:
+            _stop_address_seat(step["detail"], f"a seat, funds and a book of their own (channel {channel_id})", channel_id)
         # an A3 prefill for the SAME link, if a console filed one too, is spent with the invite: otherwise a
         # second deposit through the link would be seated under the invitee's name
         if ch1_book and ch1_channel:
@@ -1383,9 +1462,6 @@ def _join_accept(*, _trace: Any, chain: Any, signer: Any, stack: Any, params: di
                                        invite_id=str(invite["invite_id"]), signer=signer, now=now)
             except Exception as exc:  # noqa: BLE001
                 print(f"[join_accept] ch1 prefill not consumed: {type(exc).__name__}", file=sys.stderr, flush=True)
-    elif seat_inputs["invite_unreadable"]:
-        audit.append({"step": "invite_grants", "skipped": True, "deferred": True,
-                      "detail": seat_inputs["invite_note"]})
 
     if own:             # last, before they are told where to file: ch1 may have been written over since 3a
         orb.confirm(_cctx, dep, _seat(), (rb_book, int(rb_channel)), custodian=custodian, now=now, key=rb_key)
@@ -1444,33 +1520,53 @@ def _file_invite_prefill_tool(ctx: Any, **params: Any) -> dict:
                                now=params.get("now") or _now_iso())
 
 
-def join_accept_in(ctx: Any, params: dict, *, on_provisioned: Optional[Callable[[dict], None]] = None,
-                   verify: Optional[Callable[[str, bytes, str], bool]] = None) -> dict:
-    """`join_accept` over a `ToolContext`, wired as the `join_accept` tool wires it (the invite applier with the
-    seat notices of a requested machine invite). `on_provisioned` and `verify` as for `join_accept`."""
-    stack = ctx.stack
+def invite_applier(ctx: Any, *, deployment: Optional[dict], inventory_book_uuid: Any, inventory_channel: Any) -> Callable:
+    """The seat's grant applier, the one every caller of `join_accept` passes: `apply_invite_grants`, then the notices of
+    an invite someone ASKED for (a machine's peers, or the asker of an invite for one address)."""
     from .invites import apply_invite_grants  # noqa: PLC0415 — invites imports this module
 
     def _apply_invite(**kw: Any) -> dict:
-        res = apply_invite_grants(ctx, deployment=params.get("deployment") or {},
-                                  inventory_book_uuid=params.get("inventory_book_uuid"),
-                                  inventory_channel=params.get("inventory_channel"), **kw)
+        res = apply_invite_grants(ctx, deployment=deployment or {},
+                                  inventory_book_uuid=inventory_book_uuid,
+                                  inventory_channel=inventory_channel, **kw)
         invite = kw.get("invite") or {}
         applied = (res.get("applied") or []) if isinstance(res, dict) else None
         if invite.get("request_uuid") and applied is not None and (
-                not applied or any(a.get("outcome") != "failed" for a in applied)):
+                not applied or invite.get("for_address") or any(a.get("outcome") != "failed" for a in applied)):
             # a REQUESTED machine invite was seated: one notice per peer (§7.1), sealed; never in the request book
             from .machine_invites import seat_notices  # noqa: PLC0415
-            res = {**res, "notices": seat_notices(ctx, deployment=params.get("deployment") or {}, invite=invite,
+            if invite.get("for_address"):       # an invite for an address: its asker alone is told
+                from .address_invites import joined_notice  # noqa: PLC0415
+                return {**res, "notices": joined_notice(ctx, invite=invite, joiner=kw.get("joiner"), applied=applied,
+                                                        now=kw.get("now") or _now_iso())}
+            res = {**res, "notices": seat_notices(ctx, deployment=deployment or {}, invite=invite,
                                                   joiner=kw.get("joiner"), now=kw.get("now") or _now_iso())}
         return res
 
+    def take_off(joiner: str, namespaces: list) -> list:
+        """Take `joiner` off `namespaces` again; the paths where that did not work."""
+        from .address_invites import _take_off  # noqa: PLC0415
+        from .invites import _raw  # noqa: PLC0415
+        return _take_off(ctx, _raw(ctx.stack).mnembook, joiner, namespaces)
+    _apply_invite.take_off = take_off
+    return _apply_invite
+
+
+def join_accept_in(ctx: Any, params: dict, *, on_provisioned: Optional[Callable[[dict], None]] = None,
+                   auto_gate: Optional[Callable[[str], Optional[str]]] = None, on_begin: Optional[Callable[[], None]] = None,
+                   verify: Optional[Callable[[str, bytes, str], bool]] = None) -> dict:
+    """`join_accept` over a `ToolContext`, wired as the `join_accept` tool wires it (the invite applier with the
+    seat notices of a requested machine invite). `on_provisioned`, `on_begin`, `auto_gate` and `verify` as for `join_accept`."""
+    stack = ctx.stack
+    _apply_invite = invite_applier(ctx, deployment=params.get("deployment"),
+                                   inventory_book_uuid=params.get("inventory_book_uuid"),
+                                   inventory_channel=params.get("inventory_channel"))
     return join_accept(chain=ctx.chain, signer=ctx.signer, stack=stack, params=params,
                        sudo_signer=getattr(ctx, "sudo_signer", None),
                        verify=verify,
                        push_projection=getattr(stack, "push_projection", None),
                        verify_projection=getattr(stack, "verify_projection", None),
-                       on_provisioned=on_provisioned, apply_invite=_apply_invite)
+                       on_provisioned=on_provisioned, on_begin=on_begin, auto_gate=auto_gate, apply_invite=_apply_invite)
 
 
 @tool("join_accept")
@@ -1490,4 +1586,7 @@ def _join_accept_tool(ctx: Any, **params: Any) -> dict:
         # hand-approved seat (the console, arann) never carries the flag
         raise sr.SeatRefused("listener_only is the narrow listener rule's (seat_machine_listener), never a "
                              "hand-approved seat's; nothing was written")
+    if params.get("auto_seat") is not None:
+        raise sr.SeatRefused("auto_seat is the automatic lane's (seat_invited_address), never a hand-approved seat's; "
+                             "nothing was written")
     return join_accept_in(ctx, params)

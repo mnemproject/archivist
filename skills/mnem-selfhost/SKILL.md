@@ -66,7 +66,7 @@ deploy the person works their custodian roles there, as a mnem.com custodian doe
 | local mode (S4) | **not built** |
 | Concierge | later; its prompt on mnem.com is empty on purpose |
 
-Use a Google project that holds nothing else. A chain upgrade, a pause and a restore have not been run on a real project yet:
+Use a Google project that holds nothing else. A chain upgrade, a pause, auto-pause and a restore have not been run on a real project yet:
 say so before the person relies on one.
 
 ## The short way: one list, everything on Google Cloud
@@ -292,6 +292,29 @@ side…** / **Start the cloud side…**, each through a signed sheet.
   plan warns when it sees more than one, or when it cannot read the validator set; say so to the person before the yes.
 - While paused, `arann where`, `status` and `doctor` say "paused" (the record is `gcp/paused.json`), and `arann up`
   refuses until the cloud side is started.
+
+## Auto-pause: let the chain node sleep, or keep it on
+
+When **Auto-pause** is on the checklist of a new archive on Google Cloud, its chain node sleeps after 2 hours without use. That is only the starting
+setting. **It is a pure choice, and it is the person's.** Tell them about it while you set the archive up, once **Auto-pause** is on the
+checklist, and whenever they ask. Explain both sides as equals, then ask which they want:
+
+- **Let it sleep.** The chain node, one machine that otherwise runs all day, is stopped while nobody uses the archive, so it costs less.
+  It starts again by itself when somebody needs it: a save, an approval, a request, a seat that ends. That can take a few minutes, and
+  what was asked waits and is not lost. Files can still be opened while it sleeps. No blocks are made while it sleeps.
+- **Keep it on all the time.** Blocks are produced without a break, which some people want of a chain, and nobody waits for it to wake.
+  The chain node then costs the same all the time.
+
+How to act on it:
+
+- **Never decide for them, never recommend one unasked, and change it only on their word for that change.** `arann autopause <dep>`
+  shows how it is (you may run it). `arann autopause <dep> off --yes` keeps it on; `on --hours N --yes` lets it sleep after N hours (1 to
+  24). The Archivist's page has the same switch, under **Auto-pause**.
+- **Promise no time to wake.** Nobody knows it beforehand; Google may have no machine free at that moment.
+- **Name no saving that was not measured or taken from the price list.** Quote what `arann checklist <dep>` says the chain node costs,
+  or what the page says was saved this month; otherwise say only that it costs less.
+- It is not **Pause** (above). Pause closes the whole archive until its owner resumes it, and it always wins over auto-pause.
+- An archive with a second validator never sleeps. An older archive keeps its node on until its owner turns this on.
 
 ## Copies on your own hard drives
 

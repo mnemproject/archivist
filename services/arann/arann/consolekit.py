@@ -27,11 +27,11 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import cloudkit, console_bridge, custody, gcptenant, installed as ins, journal as jr, zipinstall
-from .gcprender import names
+from .gcprender import KEEPER_SA, SUBNET_RANGE, names
 from .manifest import REPO_ROOT
 
 #: row of the checklist -> part of the deploy tool
-PARTS = {"relay": "relay", "toolbox-session": "archive", "console": "console"}
+PARTS = {"relay": "relay", "toolbox-session": "archive", "auto-pause": "keeper", "console": "console"}
 BUILD = ("a build account that may push images to any registry of this project and write build logs, and a private bucket "
          "for the source it builds from")
 MAKES = {
@@ -51,6 +51,11 @@ MAKES = {
                         "at all, another they are built as, a private bucket and an image repository. The toolbox may deploy "
                         "services in this project; it cannot open one to the public",
                         BUILD),
+    "auto-pause": ("the keeper, a small private Cloud Run service: it stops your chain node after hours without use, and starts it "
+                   "when somebody needs it. It may look at, start and stop that one machine, and nothing else on it",
+                   "a job that asks it every ten minutes, and a private bucket for its few notes",
+                   "a service account for each", "for a new archive it is on from the start, after 2 hours without use; you can turn "
+                   "it off at any time"),
     "console": ("your console's website and its sign-in, on App Engine",
                 "two random passwords for the sign-in, in Secret Manager",
                 "a service account for each; the sign-in's may use the project's whole database, and a rule there deletes "
@@ -96,7 +101,8 @@ def owners(data: Path, account: Optional[str], *, write: bool) -> list:
     return [account.lower()]
 
 
-def flags(a: Any, facts: "gcptenant.Facts", media_url: str, intake_url: str, who: list, *, repo: Path = REPO_ROOT) -> list:
+def flags(a: Any, facts: "gcptenant.Facts", media_url: str, intake_url: str, who: list, *, repo: Path = REPO_ROOT,
+          keeper: bool = False) -> list:
     """The deploy tool's settings for this archive: names, public addresses and secret NAMES."""
     s, n = a.settings, names(a.name, a.settings)
     pairs = [("--project", s.project), ("--region", s.region), ("--tenant-id", a.name),
@@ -116,6 +122,15 @@ def flags(a: Any, facts: "gcptenant.Facts", media_url: str, intake_url: str, who
         out += ["--directory-book-uuid", facts.directory_book, "--directory-channel", str(facts.directory_channel)]
     for e in who:
         out += ["--owner-email", e]
+    if s.direct_vpc and not keeper:
+        raise ConsoleKitError("spec.gcp.directVpc is set, and this copy of the Archivist carries a console from before it. "
+                              "Nothing was run")
+    if keeper:                                    # so that every service asks it, from its own next deploy on
+        sa = lambda short: f"{short}@{s.project}.iam.gserviceaccount.com"  # noqa: E731
+        out += ["--keeper", "--node-instance", n["node"], "--node-zone", s.node_zone, "--keeper-caller", sa(gcptenant.PROCESSOR_SA),
+                "--keeper-stranger", sa(gcptenant.INTAKE_SA)]
+        if s.direct_vpc:
+            out += ["--direct-vpc", "--subnet", n["subnet"], "--subnet-range", SUBNET_RANGE]
     # one-key archives only reach here (`gcptenant.Facts.read`): their runtime key is a key of its own, never sudo
     return [*out, "--arm", "--relay", "--secrets-in-place", "--runtime-key-is-not-sudo"]
 
@@ -127,6 +142,11 @@ class ConsoleKit:
     stream: Callable = _stream
     repo: Path = REPO_ROOT
     mover: Any = field(default=None)                  # checklistrun.EngineMover: its checks and its way of putting back
+
+    @property
+    def keeper(self) -> bool:
+        """Does the kit carry the keeper (checklist.AUTO_PAUSE)?"""
+        return cloudkit.carries(self.repo, "node-keeper")
 
     # -- what it needs --------------------------------------------------------------------------------------------------
     def _gcloud(self, argv: list) -> tuple:
@@ -174,7 +194,8 @@ class ConsoleKit:
         facts = a.facts()
         if facts is None:
             raise ConsoleKitError("the archive's own records and the chain node's address are needed first. Nothing was run")
-        settings = flags(a, facts, self._url(a, "media", "the media server"), self._url(a, "intake", "the intake"), owners(a.data, a.who.get("account"), write=True), repo=self.repo)
+        settings = flags(a, facts, self._url(a, "media", "the media server"), self._url(a, "intake", "the intake"),
+                         owners(a.data, a.who.get("account"), write=True), repo=self.repo, keeper=self.keeper)
         home = Path(a.data) / "cloud-console"
         home.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(prefix=".report-", dir=home)
@@ -239,15 +260,27 @@ class ConsoleKit:
 
     def check(self, a: Any, row: Any) -> "tuple[bool, str]":
         s = a.settings
+        from .checklist import TRY_MAKES
         if row.id != "console":
-            for name in ({"selfhost-relay", "selfhost-toolbox", SESSION} & set(row.parts)):
+            for name in ({"selfhost-relay", "selfhost-toolbox", SESSION, KEEPER_SA} & set(row.parts)):
                 rc, out = self._gcloud(["gcloud", "run", "services", "describe", name, "--region", s.region, "--project",
                                         s.project, "--format=value(status.conditions[0].status)", "--quiet"])
                 got = ((out or "").strip().splitlines() or ["no answer"])[-1]
                 if rc != 0 or got != "True":
                     return False, f"Google says {name} (ready) is {got}"
+            if KEEPER_SA in row.parts:
+                rc, out = self._gcloud(["gcloud", "scheduler", "jobs", "describe", KEEPER_SA, "--location", s.region, "--project",
+                                        s.project, "--format=value(state)", "--quiet"])
+                got = ((out or "").strip().splitlines() or ["no answer"])[-1]
+                if rc != 0 or got != "ENABLED":
+                    return False, f"the job that asks it every ten minutes is not running (Google says {got}). {TRY_MAKES} it"
+                from .autopause import NO_BUCKET, bucket
+                rc, out = self._gcloud(["gcloud", "storage", "buckets", "describe", f"gs://{bucket(s.project)}", "--project", s.project,
+                                        "--format=value(name)", "--quiet"])
+                if rc != 0 and NO_BUCKET.search(out or ""):
+                    return False, f"its private bucket is gone. {TRY_MAKES} it"
             if SESSION in row.parts:                     # ready is not enough: can it list, approve, and end seats?
-                from .checklist import TRY_MAKES, indexes_built
+                from .checklist import indexes_built
                 built, said = indexes_built(a, self._gcloud, "ChainAction")
                 if not built:
                     return False, said

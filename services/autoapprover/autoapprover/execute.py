@@ -157,6 +157,26 @@ def machine_listeners_enabled(env: Optional[Mapping[str, str]]) -> bool:
     return isinstance(env, Mapping) and env.get(MACHINE_LISTENERS_ENV) == MACHINE_LISTENERS_ON
 
 
+#: The switch for letting in an address the custodian already approved by hand (`address_invites.AddressInviteLane`). Like the
+#: one above: OFF unless EXACTLY this value, read from the service's own environment only, and turned on by no other switch.
+ADDRESS_INVITES_ENV = "AUTOAPPROVER_ADDRESS_INVITES"
+ADDRESS_INVITES_ON = "let-in-approved-addresses"
+
+
+def address_invites_enabled(env: Optional[Mapping[str, str]]) -> bool:
+    return isinstance(env, Mapping) and env.get(ADDRESS_INVITES_ENV) == ADDRESS_INVITES_ON
+
+
+def address_invites_setting(env: Optional[Mapping[str, str]]) -> str:
+    """One line for the service log: whether the rule is on, and a value that was set but does not turn it on."""
+    raw = (env or {}).get(ADDRESS_INVITES_ENV) if isinstance(env, Mapping) else None
+    if address_invites_enabled(env):
+        return f"ON ({ADDRESS_INVITES_ENV}={ADDRESS_INVITES_ON}): an address the custodian approved with that tick is let in"
+    if raw is None or not str(raw).strip():
+        return "off (the custodian admits every invited address by hand)"
+    return f"off: {ADDRESS_INVITES_ENV} is set, but only the exact value {ADDRESS_INVITES_ON!r} turns it on"
+
+
 def machine_listeners_setting(env: Optional[Mapping[str, str]]) -> str:
     """One line for the service log: whether the rule is on, and a value that was set but does not turn it on."""
     raw = (env or {}).get(MACHINE_LISTENERS_ENV) if isinstance(env, Mapping) else None

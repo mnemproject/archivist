@@ -32,6 +32,10 @@ WHO CAN READ IT. One binding: `roles/secretmanager.secretAccessor` for that one 
 Run the binding is made here, after the send; on App Engine it is RENDERED for the operator to run (as App Engine
 grants are today), and the service reads the secret from Secret Manager at start through its account.
 
+NOT EVERY SERVICE KEY IS HERE. A person's service deployed from a code book gets a key that writes one book, as a setting of the
+service and with no secret (`custodian_toolbox/service_identity.py`, 2026-12-30). This module is for a service with an account
+of its own.
+
 HOW THE SERVICE READS IT. Cloud Run: a MOUNTED FILE only (`--update-secrets=/secrets/service-key=<secret>:latest`).
 `refuse_service_key_in_env` is the wall `deploy_argv` calls: a service key named in the env form is refused.
 

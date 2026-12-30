@@ -165,6 +165,9 @@ NON_DELEGABLE_KINDS = ("revoke_address", "add_validator", "decommission", "decom
                        # approve it. mnem-core's REQUEST_KINDS is imported here, so a pin move that left it out of
                        # this tuple would put it in decision_policy's x:enum (delegable): it is in both tuples.
                        "decline_machine_deposit",
+                       # invite_address (request 1.26.0): an invite for another person's address. A human custodian approves
+                       # every one, always: no standing rule, and no narrow rule in the autoapprover either.
+                       "invite_address",
                        # design_namespaces (contract v1, 2026-12-22): one request that makes, moves, seats and retires
                        # many namespaces and books. A seat on a namespace governs everything below it, so the custodian
                        # approves every one, with the whole plan in front of them. In mnem-core's REQUEST_KINDS

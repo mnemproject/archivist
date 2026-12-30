@@ -136,9 +136,9 @@ def _every_request_book(raw: Any, named: list, ch1: Any, custodian: Any = None, 
             for channel, uuid in sorted(books.items())]
 
 
-def _requests_today(books: Any, addresses: set, now: str) -> Optional[int]:
+def _requests_today(books: Any, addresses: set, now: str, kinds: Optional[tuple] = None) -> Optional[int]:
     """How many invite requests the person's addresses filed in the 24 hours up to `now`, over every request book
-    (every status: a refused ask counts too). None when one cannot be listed (the cap fails closed)."""
+    (every status: a refused ask counts too), of `kinds` (default: the machine invites). None when one cannot be listed (the cap fails closed)."""
     from datetime import datetime, timedelta  # noqa: PLC0415
 
     from content import machine_invite as mi  # noqa: PLC0415
@@ -147,7 +147,7 @@ def _requests_today(books: Any, addresses: set, now: str) -> Optional[int]:
         rows = [r for book in books for r in book.list_requests(since=since)]
     except Exception:  # noqa: BLE001
         return None
-    return sum(1 for r in rows if isinstance(r, dict) and r.get("kind") in mi.REQUEST_KINDS
+    return sum(1 for r in rows if isinstance(r, dict) and r.get("kind") in (kinds or mi.REQUEST_KINDS)
                and r.get("requester") in addresses and mi.within_a_day(r.get("created_at"), now))
 
 
@@ -171,6 +171,93 @@ def _send_notices(seal: Callable[..., bool], recipients: list, *, request_uuid: 
             ok = False
         out.append({"address": address, "role": role, "delivered": bool(ok)})
     return out
+
+
+def issue_invite(ctx: Any, *, raw: Any, book: Any, live: dict, base: dict, deployment: dict, db: Any, root: str, now: str,
+                 expires_at: str, mint_link: Callable[..., dict], build: Callable[[str], dict], resolved: list,
+                 link_text: Callable[[str, str], str], seal: Callable[..., bool]) -> tuple:
+    """Steps 5 and 6 of every ASKED-FOR invite (one more machine, or another person's address), once its asker, scope and
+    caps have passed: record the approval on the leaf, mint the door, file the invite on the directory read the checks
+    were made on (`db` at `root`), and seal the link to the asker (`live.requester`). `(invite, None)`, or `(None,
+    result)` when it stopped: `routed` while nothing was written, else `failed` with the leaf settled so.
+
+    The link lives in the sealed leaf alone: it is never returned, never raised, never in a reason. An invite whose
+    link could not be sealed is revoked."""
+    from datetime import datetime  # noqa: PLC0415
+
+    from content import invites as iv  # noqa: PLC0415
+
+    uuid, created_at, asker = live["uuid"], live["created_at"], live["requester"]
+    # the checks above read other books and the chain: a directory that moved meanwhile stops the ask HERE, while it is
+    # still open and no link exists (after this, the pinned save refuses)
+    try:
+        if _settled_root(db) != root:
+            raise ConcurrentChange("the directory changed")
+    except ConcurrentChange:
+        return None, {**base, "status": "routed",
+                      "reason": "the directory changed while the ask was being checked; nothing was written; try again"}
+    except Exception as exc:  # noqa: BLE001 — cannot check → refuse
+        return None, {**base, "status": "routed",
+                      "reason": f"the directory could not be read again before the approval ({type(exc).__name__}); "
+                                f"nothing was written"}
+    try:
+        book.update_request_status(uuid, APPROVED_STATUS, created_at=created_at, signer=ctx.signer,
+                                   committed_at=now, result={"phase": "minting"}, expect_status=live.get("status"))
+    except Exception as exc:  # noqa: BLE001
+        return None, {**base, "status": "routed",
+                      "reason": f"could not record the approval on request {uuid!r} ({type(exc).__name__}); nothing was "
+                                f"written"}
+
+    def fail(reason: str, **extra: Any) -> tuple:
+        settled = _settle_leaf(book, uuid, created_at, "failed", ctx.signer, now,
+                               {"phase": "settled", "outcome": "failed", "reason": reason, **extra},
+                               expect_status=APPROVED_STATUS)
+        out = {**base, "status": "failed", "reason": reason, **extra}
+        if settled is not None:
+            out["leaf_unsettled"] = settled
+        return None, out
+
+    ttl = int((datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+               - datetime.fromisoformat(now.replace("Z", "+00:00"))).total_seconds())
+    try:
+        door = mint_link(deployment=deployment["deployment_name"], ttl_seconds=ttl)
+        url, invite_id = door["invite_url"], door["invite_id"]
+        iv.check_invite_id(invite_id)
+        if not isinstance(url, str) or not url:
+            raise ValueError("no link")
+    except Exception as exc:  # noqa: BLE001 — never echo what the minter said: it may carry the token
+        return fail(f"the door could not be minted ({type(exc).__name__})")
+    try:
+        doc = build(invite_id)
+        if resolved:
+            doc["grants"]["namespaces"] = resolved
+        if inv._load_invite(db, invite_id) is not None:
+            raise ValueError("an invite with this id already exists")
+        inv._file_invite(db, doc, signer=ctx.signer, now=now, root=root)
+    except ConcurrentChange:
+        return fail("the directory changed while the invite was filed; ask again")
+    except Exception as exc:  # noqa: BLE001
+        return fail(anchor_failure(exc, f"the invite could not be filed ({type(exc).__name__}: {str(exc)[:160]})"))
+    try:
+        sealed = bool(seal(asker, uuid, created_at, link_text(invite_id, url), now))
+    except Exception:  # noqa: BLE001
+        sealed = False
+    del url, door                                   # the link lives only in the sealed leaf from here on
+    if not sealed:
+        try:
+            db2, root2 = _directory(raw, deployment)
+            fresh = inv._load_invite(db2, invite_id)
+            if fresh is not None and fresh.get("state") == "open":
+                inv._file_invite(db2, iv.mark_revoked(fresh, by=getattr(ctx.signer, "ss58_address", None)
+                                                      or "custodian", now=now), signer=ctx.signer, now=now, root=root2)
+            revoked = True
+        except Exception:  # noqa: BLE001
+            revoked = False
+        return fail("the link could not be sealed to the asker's verified enc_key in their principal book, so it "
+                    "was never handed out" + ("; the invite was revoked" if revoked else
+                                              "; REVOKE the invite by hand (revoke_invite)"),
+                    invite_id=invite_id)
+    return doc, None
 
 
 def _fulfil_invite_ask(ctx: Any, kind: str, *, request: dict, request_book: str, request_channel: Any,
@@ -294,87 +381,29 @@ def _fulfil_invite_ask(ctx: Any, kind: str, *, request: dict, request_book: str,
     others = [a for a in _active_addresses(identity) if not same_address(a, asker)]
     cool = mi.cool_off_until(now, other_active_address=bool(others), caps=caps)
     expires_at = mi.expiry_after_cool_off(now, expires_at, cool, caps)
-    # the checks above read other books and the chain: a directory that moved meanwhile stops the ask HERE, while it is
-    # still open and no link exists (after this, the pinned save refuses)
-    try:
-        if _settled_root(db) != root:
-            raise ConcurrentChange("the directory changed")
-    except ConcurrentChange:
-        return routed("the directory changed while the ask was being checked; nothing was written; try again", **base)
-    except Exception as exc:  # noqa: BLE001 — cannot check → refuse
-        return routed(f"the directory could not be read again before the approval ({type(exc).__name__}); nothing was "
-                      f"written", **base)
-    try:
-        book.update_request_status(uuid, APPROVED_STATUS, created_at=created_at, signer=ctx.signer,
-                                   committed_at=now, result={"phase": "minting"}, expect_status=live.get("status"))
-    except Exception as exc:  # noqa: BLE001
-        return routed(f"could not record the approval on request {uuid!r} ({type(exc).__name__}); nothing was "
-                      f"written", **base)
-
-    def fail(reason: str, **extra: Any) -> dict:
-        settled = _settle_leaf(book, uuid, created_at, "failed", ctx.signer, now,
-                               {"phase": "settled", "outcome": "failed", "reason": reason, **extra},
-                               expect_status=APPROVED_STATUS)
-        out = {**base, "status": "failed", "reason": reason, **extra}
-        if settled is not None:
-            out["leaf_unsettled"] = settled
-        return out
-
-    from datetime import datetime  # noqa: PLC0415
-    ttl = int((datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
-               - datetime.fromisoformat(now.replace("Z", "+00:00"))).total_seconds())
-    try:
-        door = mint_link(deployment=deployment["deployment_name"], ttl_seconds=ttl)
-        url, invite_id = door["invite_url"], door["invite_id"]
-        iv.check_invite_id(invite_id)
-        if not isinstance(url, str) or not url:
-            raise ValueError("no link")
-    except Exception as exc:  # noqa: BLE001 — never echo what the minter said: it may carry the token
-        return fail(f"the door could not be minted ({type(exc).__name__})")
-    try:
-        doc = iv.build_invite(invite_id, genesis=deployment["genesis"], deployment=deployment["deployment_name"],
-                              invited_by=asker, invited_at=now, expires_at=expires_at,
-                              namespaces=[{"path": n["path"], "seat": seat} for n in resolved], kind="machine",
-                              machine_of=handle,
-                              machine_kind=params.get("machine_kind") or "unclassified",
-                              request_uuid=uuid, cool_off_until=cool)
-        if resolved:
-            doc["grants"]["namespaces"] = resolved
-        if inv._load_invite(db, invite_id) is not None:
-            raise ValueError("an invite with this id already exists")
-        inv._file_invite(db, doc, signer=ctx.signer, now=now, root=root)
-    except ConcurrentChange:
-        return fail("the directory changed while the invite was filed; ask again")
-    except Exception as exc:  # noqa: BLE001
-        return fail(anchor_failure(exc, f"the invite could not be filed ({type(exc).__name__}: {str(exc)[:160]})"))
+    def build(invite_id: str) -> dict:
+        return iv.build_invite(invite_id, genesis=deployment["genesis"], deployment=deployment["deployment_name"],
+                               invited_by=asker, invited_at=now, expires_at=expires_at,
+                               namespaces=[{"path": n["path"], "seat": seat} for n in resolved], kind="machine",
+                               machine_of=handle, machine_kind=params.get("machine_kind") or "unclassified",
+                               request_uuid=uuid, cool_off_until=cool)
 
     # 6 · the link, sealed to the asker; 7 · the notices
     seal = _reply_sealer(ctx)
     what = "an interactive machine" if kind == "invite_machine" else f"a headless machine ({params['machine_kind']})"
-    text = (f"Your invite for one more machine of yours ({what}): invite {invite_id}, expires {expires_at}. Open this "
-            f"link on the NEW machine only, and share it with no one: {url}\n"
-            + (f"No seat is made before {cool}. " if cool else "")
-            + "When the new machine has joined, confirm its address from this machine (its first 8 and last 4 "
-              "characters are shown on both); your custodian approves the seat.")
-    try:
-        sealed = bool(seal(asker, uuid, created_at, text, now))
-    except Exception:  # noqa: BLE001
-        sealed = False
-    del text, url                                   # the link lives only in the sealed leaf from here on
-    if not sealed:
-        try:
-            db2, root2 = _directory(raw, deployment)
-            fresh = inv._load_invite(db2, invite_id)
-            if fresh is not None and fresh.get("state") == "open":
-                inv._file_invite(db2, iv.mark_revoked(fresh, by=getattr(ctx.signer, "ss58_address", None)
-                                                      or "custodian", now=now), signer=ctx.signer, now=now, root=root2)
-            revoked = True
-        except Exception:  # noqa: BLE001
-            revoked = False
-        return fail("the link could not be sealed to the asker's verified enc_key in their principal book, so it "
-                    "was never handed out" + ("; the invite was revoked" if revoked else
-                                              "; REVOKE the invite by hand (revoke_invite)"),
-                    invite_id=invite_id)
+
+    def link_text(invite_id: str, url: str) -> str:
+        return (f"Your invite for one more machine of yours ({what}): invite {invite_id}, expires {expires_at}. Open this "
+                f"link on the NEW machine only, and share it with no one: {url}\n"
+                + (f"No seat is made before {cool}. " if cool else "")
+                + "When the new machine has joined, confirm its address from this machine (its first 8 and last 4 "
+                  "characters are shown on both); your custodian approves the seat.")
+    doc, failed = issue_invite(ctx, raw=raw, book=book, live=live, base=base, deployment=deployment, db=db, root=root,
+                               now=now, expires_at=expires_at, mint_link=mint_link, build=build, resolved=resolved,
+                               link_text=link_text, seal=seal)
+    if failed:
+        return failed
+    invite_id = doc["invite_id"]
     paths = [n["path"] for n in resolved]
     recipients = mi.notice_recipients(asker=asker, person_addresses=_active_addresses(identity),
                                       namespace_actants=namespace_actants)
@@ -456,7 +485,7 @@ def _invite_leaf(ctx: Any, kind: str, *, request: dict, request_book: str, reque
         return (None,) * 7 + (f"the directory could not be read ({type(exc).__name__}); nothing was written",)
     if doc is None:
         return (None,) * 7 + (f"no invite {params['invite_id']} in the directory; nothing was written",)
-    if not doc.get("machine_of"):
+    if not doc.get("machine_of") and not (kind == "revoke_machine_invite" and doc.get("for_address")):
         return (None,) * 7 + (f"invite {params['invite_id']} is not a machine invite; nothing was written",)
     return stack, book, live, params, db, root, doc, None
 
@@ -565,17 +594,23 @@ def revoke_machine_invite(ctx: Any, *, request: dict, request_book: str, request
     requester = live.get("requester")
     base = {"tool": name, "uuid": uuid, "invite_id": params["invite_id"], "requester": requester}
     try:
-        who = inv._open_people(inv._raw(stack), deployment).resolve(requester)
+        people = inv._open_people(inv._raw(stack), deployment)
+        who = people.resolve(requester)
+        owner, said = doc.get("machine_of"), "the person the invite adds a machine to"
+        if owner is None:                               # an invite for an address: its ASKER's person closes it
+            owner, said = (people.resolve(doc["invited_by"]) or {}).get("handle"), "the person who asked for the invite"
     except Exception as exc:  # noqa: BLE001
         return {**base, "status": "routed",
                 "reason": f"the directory could not be read ({type(exc).__name__}); nothing was written"}
-    if who is None or who.get("handle") != doc["machine_of"] or who.get("status") != "active":
+    if owner is None or who is None or who.get("handle") != owner or who.get("status") != "active":
         return {**base, "status": "routed",
-                "reason": f"only an active address of {doc['machine_of']}, the person the invite adds a machine to, "
+                "reason": f"only an active address of {owner or 'their person'}, {said}, "
                           f"may revoke it; nothing was written"}
     if doc.get("state") == "used":
         return {**base, "status": "routed",
-                "reason": f"invite {params['invite_id']} was already used; retire the machine instead"}
+                "reason": f"invite {params['invite_id']} was already used; "
+                          + ("retire the machine instead" if doc.get("machine_of") else
+                             "ask your custodian to take the person's access back instead")}
     try:
         book.update_request_status(uuid, APPROVED_STATUS, created_at=created_at, signer=ctx.signer,
                                    committed_at=now, result={"phase": "revoking"}, expect_status=live.get("status"))
@@ -637,6 +672,10 @@ def seat_hold_refusal(stack: Any, invite: Optional[dict], now: str) -> Optional[
     return None
 
 
+#: how `pending_cancel_refusal` begins when it could not look: a doubt, not a cancel
+CANCEL_UNREAD = "whether a cancel is waiting could not be read"
+
+
 def pending_cancel_refusal(stack: Any, invite: Optional[dict], *, request_book: Any, request_channel: Any,
                            ch1_channel: Any, person_addresses: Any) -> Optional[str]:
     """None unless a `revoke_machine_invite` (`NARROWS`) for this REQUESTED invite, filed by an active address of
@@ -647,17 +686,17 @@ def pending_cancel_refusal(stack: Any, invite: Optional[dict], *, request_book: 
     from datetime import timedelta  # noqa: PLC0415
 
     from content import machine_invite as mi  # noqa: PLC0415
-    if not invite or not invite.get("machine_of") or not invite.get("request_uuid"):
+    if not invite or not invite.get("request_uuid") or not (invite.get("machine_of") or invite.get("for_address")):
         return None
     if not request_book or not request_channel:
-        return ("no request book is named to check for a pending cancel of this requested invite; nothing was "
+        return (f"{CANCEL_UNREAD}: no request book is named to check for a pending cancel of this requested invite; nothing was "
                 "written")
     try:
         since = (mi._utc(invite.get("invited_at"), "invited_at") - timedelta(days=2)).strftime("%Y-%m-%d")
         books = _every_request_book(inv._raw(stack), [(request_book, request_channel)], ch1_channel)
         rows = [r for book in books for r in book.list_requests(since=since)]
     except Exception as exc:  # noqa: BLE001
-        return (f"the request books could not be listed to check for a pending cancel ({type(exc).__name__}); "
+        return (f"{CANCEL_UNREAD}: the request books could not be listed to check for a pending cancel ({type(exc).__name__}); "
                 f"nothing was written")
     hit = mi.pending_cancel([r for r in rows if isinstance(r, dict) and r.get("kind") in NARROWS],
                             invite_id=invite.get("invite_id"), person_addresses=person_addresses or ())
@@ -725,4 +764,4 @@ def invite_pending_person(ctx: Any, *, deployment: dict, handle: str, invite_id:
 
 
 __all__ = ["invite_machine", "invite_actant", "confirm_machine", "revoke_machine_invite", "invite_pending_person",
-           "seat_hold_refusal", "pending_cancel_refusal", "seat_notices", "all_invites", "NARROWS"]
+           "issue_invite", "seat_hold_refusal", "pending_cancel_refusal", "seat_notices", "all_invites", "NARROWS"]

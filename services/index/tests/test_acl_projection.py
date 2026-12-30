@@ -106,6 +106,7 @@ def test_view_admits_when_fresh(world):
     assert view.is_listener(5, "5Bob") and not view.is_listener(5, "5Mallory")
     assert view.channel_for_book("BK") == 5
     assert view.status()["ok"] is True
+    assert view.status()["paused"] is False
 
 
 def test_view_fails_closed_before_any_projection(world):

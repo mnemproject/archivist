@@ -160,8 +160,8 @@ def behind(entries: dict, want: str, here: Optional[dict]) -> dict:
 
 def _parts(entries: dict) -> list:
     """`entries` by the part of deploy.py that places them, in the order it does: [(part, {name: entry})]."""
-    of = {"selfhost-relay": "relay", "auth": "console", "console": "console"}
-    rows = [(p, {n: e for n, e in entries.items() if of.get(n, "archive") == p}) for p in ("relay", "archive", "console")]
+    of = {"selfhost-relay": "relay", "selfhost-keeper": "keeper", "auth": "console", "console": "console"}
+    rows = [(p, {n: e for n, e in entries.items() if of.get(n, "archive") == p}) for p in ("relay", "archive", "keeper", "console")]
     return [(p, es) for p, es in rows if es]
 
 

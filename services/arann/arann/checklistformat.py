@@ -16,6 +16,8 @@ STATUSES = ("not_installed", "waiting", "your_turn", "installing", "running", "u
 STATES = ("setting_up", "well", "needs_attention", "paused")
 ACTIONS = ("install", "update", "rollback", "retry", "open")
 CHAIN_UPGRADE = "chain-upgrade"
+AUTO_PAUSE = "auto-pause"                                    # not in every archive: one from before it has it as a switch only
+AUTO_STATES = ("off", "awake", "asleep", "waking", "failed", "unknown")
 ARCHIVE = "archive"                                          # what `now` names while the whole archive pauses or resumes
 PAUSE_STATES = ("running", "pausing", "paused", "resuming", "unknown")
 SERVICE_IDS = ("google-project", "keys-backup", "chain-node", "store-index", "media", "founding", "intake", "relay",
@@ -80,7 +82,7 @@ def _fields(body: Any, where: str, spec: dict) -> list:
 
 
 _SERVICE = {
-    "id": lambda v: v in SERVICE_IDS or v == CHAIN_UPGRADE, "name": _text, "what": _text,
+    "id": lambda v: v in SERVICE_IDS or v in (CHAIN_UPGRADE, AUTO_PAUSE), "name": _text, "what": _text,
     "status": lambda v: v in STATUSES, "version": _opt, "latest": _opt, "waits_on": _lines, "monthly_usd": _usd,
     "reversible": lambda v: isinstance(v, bool), "makes": _lines, "url": lambda v: v is None or _url(v),
     "your_turn": lambda v: v is None or _is_turn(v), "problem": lambda v: v is None or _is_problem(v),
@@ -95,12 +97,19 @@ _SERVICE |= {
 }
 _UPDATE = {"archivist": lambda v: v is None or not _fields(v, "archivist", {"from": _text, "to": _text}),
            **{k: lambda v: isinstance(v, bool) for k in ("breaking", "chain_write", "migrations", "reversible")}}
-_NOW = {"service": lambda v: v in SERVICE_IDS or v in (CHAIN_UPGRADE, ARCHIVE), "doing": _text, "step": _count, "of": _count,
+_NOW = {"service": lambda v: v in SERVICE_IDS or v in (CHAIN_UPGRADE, AUTO_PAUSE, ARCHIVE), "doing": _text, "step": _count, "of": _count,
         "interrupts": _text, "started_at": _iso}
 _PAUSE = {"state": lambda v: v in PAUSE_STATES, "since": lambda v: v is None or _iso(v), "running_usd": _usd, "paused_usd": _usd,
           "actions": lambda v: v in ([], ["pause"], ["resume"])}
 _UPDATES = {"automatic": lambda v: isinstance(v, bool), "timer": lambda v: isinstance(v, bool),
             "problem": lambda v: v is None or _is_problem(v)}  # the last update that ran by itself and did not finish
+_AUTO_PAUSE = {"on": lambda v: isinstance(v, bool), "installed": lambda v: isinstance(v, bool),
+               "hours": lambda v: _count(v) and 1 <= v <= 24, "state": lambda v: v in AUTO_STATES,
+               "since": lambda v: v is None or _iso(v), "saved_usd": _usd,       # this month, so far
+               "looked_at": lambda v: v is None or _iso(v),   # when the node was last asked about; None: never
+               "why_awake": lambda v: isinstance(v, list) and all(_text(x) for x in v),   # what keeps it from sleeping now
+               "problem": lambda v: v is None or _is_problem(v),
+               "actions": lambda v: isinstance(v, list) and set(v) <= {"on", "off", "hours", "wake"} and len(set(v)) == len(v)}
 _ACTIVITY = {"at": _iso, "text": _text, "ok": lambda v: isinstance(v, bool)}
 _DEPLOYMENT = {"name": _text, "project": _opt, "region": _opt, "where": lambda v: v in ("gcp", "local"),
                "state": lambda v: v in STATES, "services_well": _count, "services_total": _count, "updates": _count,
@@ -188,14 +197,17 @@ def checklist_problems(body: Any) -> list:
         # a release that changes the Archivist and none of the services here; None: there is none, or a row offers it
         "archivist": lambda v: v is None or not _fields(v, "archivist", _UPDATE) and v["archivist"] is not None,
         "updates": lambda v: v is None or isinstance(v, dict),   # None: updates cannot install by themselves here
+        "auto_pause": lambda v: v is None or isinstance(v, dict),   # None: this archive cannot have it
         "activity": lambda v: isinstance(v, list) and len(v) <= MAX_ACTIVITY})
     if out:
         return out
     for i, s in enumerate(body["services"]):
         out += _service_problems(s, i)
     ids = [s.get("id") for s in body["services"] if isinstance(s, dict)]
-    if [i for i in ids if i != CHAIN_UPGRADE] != list(SERVICE_IDS):
-        out.append("the services are not the thirteen of the contract, in install order")
+    if [i for i in ids if i not in (CHAIN_UPGRADE, AUTO_PAUSE)] != list(SERVICE_IDS):
+        out.append("the services are not the ones of the contract, in install order")
+    if AUTO_PAUSE in ids and ids.index(AUTO_PAUSE) != ids.index("toolbox-session") + 1:
+        out.append("auto-pause does not follow the toolbox and session")
     if CHAIN_UPGRADE in ids and ids.index(CHAIN_UPGRADE) != ids.index("chain-node") + 1:
         out.append("the chain upgrade does not follow the chain node")
     if body["now"] is not None:
@@ -204,6 +216,16 @@ def checklist_problems(body: Any) -> list:
         out += _fields(body["updates"], "updates", _UPDATES)
         if body["updates"].get("timer") and not body["updates"].get("automatic"):
             out.append("the timer of automatic updates is only told while they are on")
+    if body["auto_pause"] is not None:
+        p = body["auto_pause"]
+        bad = _fields(p, "auto_pause", _AUTO_PAUSE)
+        out += bad
+        if not bad and p["on"] != (p["state"] != "off"):
+            out.append("auto_pause is off exactly when its state says so")
+        if not bad and p["on"] and not p["installed"]:
+            out.append("auto_pause is on, but there is no keeper")
+        if not bad and p["actions"] and body["now"] is not None:
+            out.append("auto_pause offers an action while another one runs")
     out += _pause_problems(body)
     for i, a in enumerate(body["activity"]):
         out += _fields(a, f"activity[{i}]", _ACTIVITY)

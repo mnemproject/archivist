@@ -1,6 +1,8 @@
-# starter-fastapi deps — deliberately minimal (no chain client): the starter is a reachable HTTP shell the
-# owner grows into. Add substrate-interface + other 3rd-party deps here when the app needs the chain; the
-# pinned-0.0.1 mnem service wheels go through the Dockerfile's bundled-wheels block (force-reinstall), NOT
-# here — a plain requirement can pin-freeze on 0.0.1 and never pick up a rebuilt wheel.
+# starter-fastapi deps: the HTTP shell, and what `book.py` needs to save in the service's data book. mnem-core is the public
+# release, pinned by its hash. The pinned-0.0.1 mnem service wheels (only the windowed pattern needs them) go
+# through the Dockerfile's bundled-wheels block (force-reinstall), NOT here — a plain requirement can pin-freeze on 0.0.1 and never pick up a rebuilt wheel.
+# `constraints.txt` fixes the version of everything these bring along, so a rebuild of the same code gets the same packages. A
+# package you add here works without it; to fix that one too, or to update them all, run the command at its top again.
 fastapi
 uvicorn[standard]
+mnem-core[schema,http,chain] @ https://github.com/mnemproject/mnem-core/releases/download/v0.27.0/mnem_core-0.27.0-py3-none-any.whl#sha256=ef1ec1b3142e88225a4f4ca9bf0265f05918267fd2b413ee33a618c3045ae130

@@ -6,6 +6,8 @@ cursor, auth, task-gating) is what's under test.
 """
 import time
 
+import pytest
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -403,3 +405,62 @@ def test_adopt_still_deltas_a_warm_book_on_a_delta_capable_repository():
     assert r.status_code == 200, r.text
     assert delta_calls == [("blake3://oldroot", ROOT)]
     assert BOOK not in repo.removed and repo.paths[BOOK] == {"/x": "blake3://x"}
+
+
+# ---- the keeper's mark (docs/design/auto-pause.md) -----------------------------------------------
+KEEPER_ENV = {"INDEX_KEEPER_SA": "selfhost-keeper@example-studio.iam.gserviceaccount.com", "GOOGLE_CLOUD_PROJECT": "example-studio"}
+CLAIMS = {"email": KEEPER_ENV["INDEX_KEEPER_SA"], "email_verified": True, "aud": "https://index-dot-example-studio.appspot.com"}
+
+
+def _keeper_client(claims):
+    from fastapi import FastAPI
+
+    from index.projection_cascade import add_cascade_routes
+    from index.runtime import keeper_check
+
+    class Repo:
+        paused = None
+
+        def set_acl_paused(self, paused=True):
+            self.paused = paused
+
+    def verify(token):
+        if isinstance(claims, Exception):
+            raise claims
+        return claims
+    app, repo = FastAPI(), Repo()
+    add_cascade_routes(app, repository=repo, store_factory=None, enqueuer=None, authorize_event=lambda *a: False,
+                       project_delta=None, full_projection=None, is_keeper=keeper_check(KEEPER_ENV, verify))
+    return TestClient(app), repo
+
+
+def test_the_keeper_marks_the_chain_as_asleep_and_awake():
+    c, repo = _keeper_client(CLAIMS)
+    for paused in (True, False):
+        r = c.post("/acl/keeper-pause", json={"paused": paused}, headers={"Authorization": "Bearer t"})
+        assert r.status_code == 200 and repo.paused is paused
+    assert c.post("/acl/keeper-pause", json={"paused": "yes"}, headers={"Authorization": "Bearer t"}).status_code == 422
+
+
+@pytest.mark.parametrize("claims", [
+    {**CLAIMS, "email": "arann-processor@example-studio.iam.gserviceaccount.com"}, {**CLAIMS, "email_verified": False},
+    {**CLAIMS, "aud": "https://index-dot-example-studio-2.appspot.com"}, {**CLAIMS, "aud": "https://index-dot-example-studio.evil.example.org"},
+    {**CLAIMS, "aud": "https://example-studio.appspot.com"}, {**CLAIMS, "aud": "https://other-dot-example-studio.appspot.com"},
+    {}, None, ValueError("bad signature")])
+def test_nobody_else_can_set_the_mark(claims):
+    c, repo = _keeper_client(claims)
+    assert c.post("/acl/keeper-pause", json={"paused": True}, headers={"Authorization": "Bearer t"}).status_code == 403
+    assert repo.paused is None
+
+
+def test_the_longer_form_of_its_own_address_is_its_own_too():
+    c, _ = _keeper_client({**CLAIMS, "aud": "https://index-dot-example-studio.as.r.appspot.com"})
+    assert c.post("/acl/keeper-pause", json={"paused": True}, headers={"Authorization": "Bearer t"}).status_code == 200
+
+
+def test_without_a_token_or_a_named_keeper_there_is_no_way_in():
+    from index.runtime import keeper_check
+    c, repo = _keeper_client(CLAIMS)
+    for h in ({}, {"Authorization": "t"}, {"Authorization": "Bearer "}):
+        assert c.post("/acl/keeper-pause", json={"paused": True}, headers=h).status_code == 403
+    assert repo.paused is None and keeper_check({}) is None and keeper_check({"INDEX_KEEPER_SA": "a@b"}) is None

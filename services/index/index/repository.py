@@ -14,6 +14,7 @@ Protocol-first so "local" and "cloud" are two wirings of the same index, same su
 from __future__ import annotations
 
 import sqlite3
+import threading
 from typing import Any, Callable, Iterable, Mapping, Optional, Protocol, runtime_checkable
 
 
@@ -490,6 +491,9 @@ class Repository(Protocol):
         ...
 
     def root_kuri(self, book_uuid: str) -> Optional[str]: ...
+    def root_kuris(self, book_uuids: Iterable[str]) -> dict[str, str]:
+        """`root_kuri` for MANY books in one read: `{book_uuid: root_kuri}`, a book with none left out."""
+        ...
     def kuri_for(self, book_uuid: str, path: str) -> Optional[str]: ...
     def paths(self, book_uuid: str) -> list[str]: ...
 
@@ -952,6 +956,10 @@ class InMemoryRepository:
         book = self._books.get(book_uuid)
         return book["root"] if book else None
 
+    def root_kuris(self, book_uuids):
+        roots = {str(b): self.root_kuri(str(b)) for b in book_uuids}
+        return {b: r for b, r in roots.items() if r is not None}
+
     def kuri_for(self, book_uuid: str, path: str) -> Optional[str]:
         book = self._books.get(book_uuid)
         return book["paths"].get(normalize_path(path)) if book else None
@@ -1358,6 +1366,9 @@ class SqliteRepository:
         # check_same_thread=False so a future multi-threaded index server can share the connection;
         # writes go through the single put_book transaction (serialize with a lock when the server lands).
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        # Two threads running the SAME statement text on one connection share its cached statement: one rebinds it
+        # while the other reads its rows, which then come back missing or as another caller's. Held for a whole read.
+        self._roots_lock = threading.Lock()
         # TWO PROCESSES now share this file: the index server (reads per authorize) and the chain-watcher
         # daemon (writes the ACL projection per finalized block). WAL lets the reader proceed during a
         # write; the busy timeout absorbs the brief writer lock instead of raising SQLITE_BUSY.
@@ -1569,10 +1580,22 @@ class SqliteRepository:
             f"SELECT {self._FACT_COLS} FROM paths WHERE book_uuid = ? ORDER BY path", (book_uuid,))}
 
     def root_kuri(self, book_uuid: str) -> Optional[str]:
-        row = self._conn.execute(
-            "SELECT root_kuri FROM books WHERE book_uuid = ?", (book_uuid,)
-        ).fetchone()
+        with self._roots_lock:
+            row = self._conn.execute(
+                "SELECT root_kuri FROM books WHERE book_uuid = ?", (book_uuid,)
+            ).fetchone()
         return row[0] if row else None
+
+    def root_kuris(self, book_uuids):
+        asked, out = list(dict.fromkeys(str(b) for b in book_uuids)), {}
+        for i in range(0, len(asked), 500):             # SQLite allows 999 variables in an older build
+            some = asked[i:i + 500]
+            with self._roots_lock:
+                rows = self._conn.execute(
+                    f"SELECT book_uuid, root_kuri FROM books WHERE book_uuid IN ({','.join('?' * len(some))})",
+                    some).fetchall()
+            out.update((b, r) for b, r in rows if r is not None)
+        return out
 
     def set_root(self, book_uuid: str, root_kuri: str) -> None:
         with self._conn:

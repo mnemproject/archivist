@@ -91,6 +91,13 @@
   "services/arann/arann/custody.py",
   "services/arann/arann/gcptenant.py"
  ],
+ "selfhost-keeper": [
+  "services/_cloudkit/",
+  "services/arann/arann/consolekit.py",
+  "services/arann/arann/gcprender.py",
+  "services/arann/arann/custody.py",
+  "services/arann/arann/gcptenant.py"
+ ],
  "auth": [
   "services/_cloudkit/",
   "services/arann/arann/consolekit.py",

@@ -66,6 +66,10 @@ class ConsoleNames:
     people_build_sa: str = "selfhost-people-build"   # what they are built as
     people_repo: str = "people-services"
     people_role: str = "peopleServicesDeployer"      # what the toolbox deploys them with
+    keeper_sa: str = "selfhost-keeper"               # puts the chain node to sleep and wakes it: that one machine only
+    keeper_clock_sa: str = "selfhost-keeper-clock"   # what the job that asks it calls it as
+    keeper_job: str = "selfhost-keeper"
+    keeper_role: str = "nodeKeeper"
     secret_session: str = "auth-session-secret"
     secret_pepper: str = "auth-active-pepper"
     secret_runtime_key: str = "session-runtime-key"
@@ -256,7 +260,7 @@ def approve_route(s: GcpSettings, c: ConsoleNames, run: Run, number: str) -> "tu
             lacks.append(f"the right of {who} to call the session")
     rc, out = run(["gcloud", "scheduler", "jobs", "describe", c.sweep_job, "--location", s.region, *P, "--format=value(state)"])
     if rc != 0 or (out or "").strip() != "ENABLED":
-        lacks.append(f"the job {c.sweep_job}, running, which ends seats on their end date")
+        lacks.append(f"the job {c.sweep_job}, running, which ends seats on their end date and tops up services")
     return lacks, extra
 
 
@@ -264,13 +268,15 @@ def people_bucket(s: GcpSettings) -> str:
     return f"{s.project}-people-builds"
 
 
-def deploy_route(s: GcpSettings, c: ConsoleNames, run: Run) -> "tuple[list[str], list[str]]":
+def deploy_route(s: GcpSettings, c: ConsoleNames, run: Run, content: Optional[str] = None) -> "tuple[list[str], list[str]]":
     """(what deploying people's own services still lacks, what is granted that should not be), in words: the same grants the
     cloud kit's `people_steps` makes. What cannot be read counts as missing."""
     P = ["--project", s.project]
     sa = lambda short: f"serviceAccount:{short}@{s.project}.iam.gserviceaccount.com"        # noqa: E731
     hand, build = sa(c.toolbox_sa), sa(c.people_build_sa)
-    theirs = (sa(c.people_sa) + " ", build + " ")          # both run what people wrote, so neither may hold a thing beyond this
+    # both run what people wrote, so neither may hold a thing beyond this, by name or as part of everybody. For the first it is
+    # also what keeps one service from reading the settings of another, which hold its key (custodian_toolbox/service_identity.py)
+    theirs = (sa(c.people_sa) + " ", build + " ", "allUsers ", "allAuthenticatedUsers ", "principalSet:")
     lost, extra = [], []
     for argv, want in (
             (["gcloud", "run", "services", "get-iam-policy", c.toolbox_sa, "--region", s.region, *P],
@@ -292,7 +298,44 @@ def deploy_route(s: GcpSettings, c: ConsoleNames, run: Run) -> "tuple[list[str],
         gone, more = _policy_gaps(run, argv, want)
         lost += [argv] if gone is None or gone else []
         extra += [x for x in more if x.startswith(theirs)]
+    if content:                             # unreadable: `index_stores_check` says so. A Google group's members cannot be seen
+        _gone, more = _policy_gaps(run, ["gcloud", "storage", "buckets", "get-iam-policy", f"gs://{content}", *P], set())
+        extra += [x for x in more if x.startswith(theirs)]
     return (["the right to deploy people's own services"] if lost else []), extra
+
+
+KEEPER_MAY = frozenset(("compute.instances.get", "compute.instances.start", "compute.instances.stop"))
+
+
+def keeper_check(s: GcpSettings, c: ConsoleNames, run: Run, node: str, project_policy: Optional[dict]) -> Check:
+    """The service that starts and stops the chain node: who may ask it, and that it may do that and nothing else."""
+    from . import gcptenant
+    P = ["--project", s.project]
+    sa = lambda short: f"serviceAccount:{short}@{s.project}.iam.gserviceaccount.com"        # noqa: E731
+    me, role = sa(c.keeper_sa), f"projects/{s.project}/roles/{c.keeper_role}"
+    lacks, extra = [], []
+    callers = (gcptenant.RELAY_SA, c.toolbox_sa, gcptenant.PROCESSOR_SA, gcptenant.INTAKE_SA, c.keeper_clock_sa)
+    gone, more = _policy_gaps(run, ["gcloud", "run", "services", "get-iam-policy", c.keeper_sa, "--region", s.region, *P],
+                              {("roles/run.invoker", sa(x)) for x in callers})
+    lacks += ["who may ask it"] if gone is None or gone else []
+    extra += more
+    gone, more = _policy_gaps(run, ["gcloud", "compute", "instances", "get-iam-policy", node, "--zone", s.node_zone, *P], {(role, me)})
+    lacks += ["its right to start and stop the chain node"] if gone is None or gone else []
+    extra += [x for x in more if x.startswith(me)]
+    got, _err = _json(run, ["gcloud", "iam", "roles", "describe", c.keeper_role, *P, "--format=json"])
+    may = set((got or {}).get("includedPermissions") or []) if isinstance(got, dict) else set()
+    lacks += [] if may >= KEEPER_MAY else ["the role it does that with"]
+    extra += [f"{x} in the role {c.keeper_role}" for x in sorted(may - KEEPER_MAY)]
+    theirs = (me, sa(c.keeper_clock_sa))
+    extra += [f"{m} ({r}) on the whole project" for r, m, _c in _grants(project_policy) if m in theirs]
+    rc, out = run(["gcloud", "scheduler", "jobs", "describe", c.keeper_job, "--location", s.region, *P, "--format=value(state)"])
+    if rc != 0 or (out or "").strip() != "ENABLED":
+        lacks.append(f"the job {c.keeper_job}, running, which asks it every ten minutes")
+    return Check("auto-pause", not lacks and not extra,
+                 "the keeper may start and stop the chain node, and nothing else" if not lacks and not extra else
+                 (f"also granted: {', '.join(extra)}; remove it. " if extra else "") +
+                 (f"missing, or it cannot be read: {'; '.join(lacks)}. Try again on Auto-pause in the checklist makes it" if lacks else ""),
+                 required=bool(extra))
 
 
 def _narrow(s: GcpSettings, c: ConsoleNames, run: Run) -> bool:
@@ -339,6 +382,7 @@ def index_queue_check(deployment: str, s: GcpSettings, run: Run) -> Check:
 
 
 def console_checks(s: GcpSettings, c: ConsoleNames, run: Run, project_policy: Optional[dict] = None, *,
+                   content: Optional[str] = None,
                    services: bool = False, number: str = "") -> list[Check]:
     """Read-only checks of the console half (see the module note). A check that could not measure fails. `services`: this
     archive also has the services plan (`gcptenant`)."""
@@ -426,7 +470,7 @@ def console_checks(s: GcpSettings, c: ConsoleNames, run: Run, project_policy: Op
                           f"checklist does that)"
                           if lacks else ""), required=bool(extra)))
         if services:
-            lacks, extra = deploy_route(s, c, run)
+            lacks, extra = deploy_route(s, c, run, content)
             out.append(Check("people's services", not lacks and not extra,
                              "they are built and run as accounts that hold nothing of the archive" if not lacks and not extra else
                              (f"also granted: {', '.join(extra)}; remove it. " if extra else "") +
@@ -437,9 +481,10 @@ def console_checks(s: GcpSettings, c: ConsoleNames, run: Run, project_policy: Op
 
 def checks(deployment: str, s: GcpSettings, run: Run = gcloud, *, removing: frozenset = frozenset(),
            console: Optional[ConsoleNames] = None, own_services: tuple = (), index_queue: bool = False,
-           own_app: bool = False) -> list[Check]:
+           own_app: bool = False, keeper: bool = False) -> list[Check]:
     """`own_services`: the Cloud Run services this archive has beside `media` (a one-key archive: `gcptenant`).
     `index_queue`: its index works through a queue (a one-key archive).
+    `keeper`: it has the service that puts its chain node to sleep (autopause.py).
     `own_app`: this archive made the project's App Engine application, so the buckets Google makes with it are its own.
     `removing`: default accounts ("compute", "appspot") whose Editor an apply in progress is about to take
     off with a later item; their grant is reported, not failed, so the apply can reach that item."""
@@ -500,7 +545,7 @@ def checks(deployment: str, s: GcpSettings, run: Run = gcloud, *, removing: froz
                        f"us.artifacts.{s.project}.appspot.com", f"eu.artifacts.{s.project}.appspot.com",
                        f"asia.artifacts.{s.project}.appspot.com",
                        f"{s.project}_cloudbuild", f"run-sources-{s.project}-{s.region}",
-                       *((people_bucket(s),) if own_services else ()))
+                       *((people_bucket(s), f"{s.project}-keeper") if own_services else ()))
                       if console or own_services else
                       (f"staging.{s.project}.appspot.com", f"{s.project}.appspot.com") if own_app else ())
     # arann-<dep>-node-<n>, and the temporary VMs of arann/nodebuild.py: arann-<dep>-build-<commit>-<n>, -raw-<spec>-<n>
@@ -608,8 +653,10 @@ def checks(deployment: str, s: GcpSettings, run: Run = gcloud, *, removing: froz
     if index_queue:
         out.append(index_queue_check(deployment, s, run))
     if console is not None:
-        out += console_checks(s, console, run, policy if isinstance(policy, dict) else None,
+        out += console_checks(s, console, run, policy if isinstance(policy, dict) else None, content=n["content"],
                               services=bool(own_services), number=number)
+    if keeper:
+        out.append(keeper_check(s, console or ConsoleNames(), run, n["node"], policy if isinstance(policy, dict) else None))
 
     # the parts that stay on this machine reach GCP with your application-default login (A7.5): checked by
     # its exit code only; the token gcloud prints is never kept or shown

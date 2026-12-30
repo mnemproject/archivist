@@ -291,6 +291,14 @@ def prepared(m: Manifest, svc: Service, base_env: Mapping[str, str]) -> tuple[li
     token = Path(env.get("MNEM_SESSION_TOKEN_FILE") or "/")
     if token.parent == m.data / "secrets" and not token.exists():
         _make_key_file(token)            # a console installed before it had one; whichever service starts first makes it
+    if svc.name == "console-session":
+        # which book the people directory is: made at founding, or later by the toolbox, so it is read at each start. An
+        # archive without one starts as before, and its console says that it has none
+        from .found import local_directory
+        people = local_directory(m.data)
+        if people:
+            env.update(SESSION_DIRECTORY_BOOK_UUID=people["uuid"], SESSION_DIRECTORY_CHANNEL=str(people["channel"]),
+                       SESSION_DIRECTORY_MODEL="identity")
     ours = builds_here(m, svc)
     if ours:
         # what build it runs (auto-update S2): `exec_service` writes this file just before exec(); the service's

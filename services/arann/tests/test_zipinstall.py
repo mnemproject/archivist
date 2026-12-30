@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ from arann import zipinstall as zi
 from arann.manifest import REPO_ROOT
 
 SEED, OTHER_SEED = bytes(range(32)), bytes(range(1, 33))
+MADE = datetime.now(timezone.utc)       # one time for every release here: made twice, a description is still the same one
 C = {"0.9.0": "9" * 40, "0.10.0": "a" * 40, "0.11.0": "b" * 40, "0.12.0": "c" * 40}
 CONSOLE = {"0.9.0": "1" * 40, "0.10.0": "2" * 40, "0.11.0": "3" * 40, "0.12.0": "4" * 40}
 
@@ -56,7 +58,7 @@ def zip_of(version, files=None, *, top=None, extra=()):
 def pin_of(version, blob, **over):
     old = [v for v in C if ins._older(v, version)]
     kw = dict(product="mnem-archivist", version=version, commit=C[version], breaking=False, chain_write=[],
-              migrations=[], line="nightly", console={"repo": "mnem-cloud", "commit": CONSOLE[version]},
+              when=MADE, migrations=[], line="nightly", console={"repo": "mnem-cloud", "commit": CONSOLE[version]},
               download={"name": f"archivist-{version}.zip", "size": len(blob), "sha256": hashlib.sha256(blob).hexdigest()},
               history={"complete": True, "releases": [
                   {"version": v, "commit": C[v], "breaking": False, "chain_write": False, "migrations": [],

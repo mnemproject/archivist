@@ -358,12 +358,12 @@ def found(*, deployment: str, data: Path, rpc_ws: str, genesis: str, phrase: str
         "pending_key_backups": f.get("pending_key_backups") or [],
         "escrow_pending": list(getattr(stack, "escrow_pending", []) or []),
         "placeholder": placeholder,
+        # None: still to be made (`finish_directory`). An archive founded before arann made one has no such field
+        "directory": None,
     }
     if authority == SINGLE:
         from mnem_core.pq_seed import derive_pq_identity
-        # `directory` None: still to be made (`finish_directory`). An archive founded before has no such field
         record.update(authority=SINGLE, chain_books=f.get("chain_books") or {}, runtime_addr=runtime_addr, runtime_seated=False,
-                      directory=None,
                       custodian_pq_public=derive_pq_identity(pq_words).x25519_public.hex())
     places.save(record)
     places.started.unlink(missing_ok=True)
@@ -381,8 +381,8 @@ def found(*, deployment: str, data: Path, rpc_ws: str, genesis: str, phrase: str
         except Exception as e:  # noqa: BLE001 — the archive is founded and recorded; this step alone is done again
             raise FoundError(f"your archive is founded and recorded, but its runtime key is not seated yet "
                              f"({type(e).__name__}). Continue with: arann begin {deployment} --existing") from None
-        finish_directory(data=data, phrase=root, rpc_ws=rpc_ws, client=chain_client)
-        say("  people directory: made")
+    finish_directory(data=data, phrase=root, rpc_ws=rpc_ws, client=chain_client)
+    say("  people directory: made")
     return places.record()
 
 
@@ -447,9 +447,25 @@ def finish_runtime(*, data: Path, phrase: str, rpc_ws: str, client: Any = None) 
 
 
 def needs_directory(record: Optional[dict]) -> bool:
-    """A one-key archive whose founding did not get to make its people directory. False for one founded before arann made
-    any (no `directory` in its record): it works as it always did, and its invites carry no name."""
-    return bool(record) and record.get("authority") == SINGLE and "directory" in record and not record["directory"]
+    """An archive whose founding did not get to make its people directory. False for one founded before arann made any (no
+    `directory` in its record): it works as it always did, and its invites carry no name. On the person's own machine its toolbox
+    can make one (`setup_directory`)."""
+    return bool(record) and "directory" in record and not record["directory"]
+
+
+def directory_file(data: Path) -> Path:
+    """Where the services on this machine read which book the people directory is (the toolbox keeps it there)."""
+    return Path(data) / "toolbox" / "directory.json"
+
+
+def local_directory(data: Path) -> Optional[dict]:
+    """{uuid, channel} from `directory_file`, or None when there is none or it does not name a book and a channel."""
+    from uuid import UUID
+    try:
+        d = json.loads(directory_file(data).read_text())
+        return {"uuid": str(UUID(d["uuid"])), "channel": d["channel"]} if type(d["channel"]) is int and d["channel"] > 0 else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 def finish_directory(*, data: Path, phrase: str, rpc_ws: str, client: Any = None) -> dict:
@@ -457,23 +473,36 @@ def finish_directory(*, data: Path, phrase: str, rpc_ws: str, client: Any = None
     where an invite that carries a name or access is kept. It is not that namespace's own book, which the founding lists
     under `namespaces`. Made before the keyring goes to the person's Secret Manager, so that copy opens it.
 
-    SAFE TO RUN AGAIN after a stop at any point: the channel count is written down first, so a try finds the book an earlier
-    one made and finishes it, and never makes a second. Returns {book_uuid, channel_id}."""
+    SAFE TO RUN AGAIN after a stop at any point: the channel count is written down first and the channel's number as soon as
+    there is one, so a try finishes the book an earlier one made, and never makes a second. Returns {book_uuid, channel_id}."""
     places = Places(data)
     record = places.record()
     if not needs_directory(record):
         return (record or {}).get("directory") or {}
     try:
-        return _make_directory(places, record, _normal(phrase), rpc_ws, client)
+        if record.get("authority") == SINGLE:
+            return _make_directory(places, record, _normal(phrase), rpc_ws, client)
+        # its toolbox and processor may run beside this: one of them writes at a time
+        from custodian_toolbox.one_writer import one_writer
+        with one_writer(str(Path(data) / "one-writer.lock"), wait=120.0):
+            record = places.record()             # as it is now: another run may have finished while this one waited
+            if not needs_directory(record):
+                return record.get("directory") or {}
+            have, at = local_directory(data), directory_file(data)
+            if at.exists() and not have:
+                raise FoundError(f"{at} is there but names no book. Move that file away first")
+            return _make_directory(places, record, _normal(phrase), rpc_ws, client, have)
     except Exception as e:  # noqa: BLE001 — the archive is founded and recorded; this step alone is done again
         why = str(e) if isinstance(e, FoundError) else type(e).__name__
         raise FoundError(f"your archive is founded and recorded, but its people directory is not finished ({why}). "
                          f"Continue with: arann begin {record['deployment']} --existing") from None
 
 
-def _make_directory(places: Places, record: dict, root: str, rpc_ws: str, client: Any) -> dict:
+def _make_directory(places: Places, record: dict, root: str, rpc_ws: str, client: Any, have: Optional[dict] = None) -> dict:
+    """`have`: the directory its toolbox made meanwhile ({uuid, channel}). It is looked at on the chain, and never a second made."""
     from substrateinterface import Keypair
 
+    from bootstrap.making import _bare
     from content.book_id import book_uuid
     from custodian_toolbox.context import ToolContext
     from custodian_toolbox.registry import dispatch
@@ -482,23 +511,41 @@ def _make_directory(places: Places, record: dict, root: str, rpc_ws: str, client
         raise FoundError("those words are not this archive's: their custodian differs from the founded one")
     stack = _founded_stack(record, root, cust, rpc_ws, client)
     chain, b, mine = stack.mnembook, record["books"]["custodian"], cust.ss58_address
+    here = record.get("authority") != SINGLE     # its toolbox, processor and console run on this machine
+    at = directory_file(places.data)
+    begun = at.with_name(at.name + ".begun")
+    if have:
+        ch = have["channel"]
+        if ch > int(chain.total_channels()) or have["uuid"] != book_uuid(chain.genesis_hash(), ch) \
+                or chain.channel_configurator(ch) != mine:
+            raise FoundError(f"{at} names a book that is not this archive's. Move that file away first")
+    ns = next((int(n["channel_id"]) for n in record.get("namespaces") or [] if n["path"] == "/directory"), None)
     if type(record.get("directory_since")) is not int:
         record["directory_since"] = int(chain.total_channels())
         places.save(record)
-    ns = next((int(n["channel_id"]) for n in record.get("namespaces") or [] if n["path"] == "/directory"), None)
-    made = [c for c in range(record["directory_since"] + 1, int(chain.total_channels()) + 1)
-            if chain.channel_configurator(c) == mine and set(chain.channel_actants(c)) <= {mine}
-            and not chain.channel_custodian_metadata(c)
-            and (ns is None or (chain.channel_parent(c) in (None, ns) and not chain.is_namespace(c)))]
-    if len(made) > 1:
-        raise FoundError(f"channels {', '.join(map(str, made))} are all empty and yours, so which one is the directory is "
-                         "not known; nothing was made")
-    existing = None
-    if made:                                     # an earlier try's: what it did not get to is done now
-        existing = {"uuid": book_uuid(chain.genesis_hash(), made[0]), "channel": made[0]}
-        if not chain.book_uuid_of(made[0]):
-            chain.set_book_uuid(made[0], existing["uuid"], signer=cust)
-        stack.add_actant(made[0], mine, signer=cust)
+    if here and not have:                        # from here on the toolbox makes none beside it
+        begun.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        begun.touch(mode=0o600)
+    # Which one an earlier try made is known by its number, written down the moment the channel is there. A stop right between
+    # the two leaves a channel that nothing was done to (an admission cut off at its first step leaves one too, and that person's
+    # book is then a new one: never name this channel as theirs). Any other book is somebody's: the first
+    # books of people who join are made in the same namespace, and look like this one until the person is on them.
+    made = have["channel"] if have else record.get("directory_channel") or next(
+        (c for c in range(record["directory_since"] + 1, int(chain.total_channels()) + 1) if _bare(chain, c, mine, ns)), None)
+    existing = have
+    if made and not have:                        # an earlier try's: what it did not get to is done now
+        existing = {"uuid": book_uuid(chain.genesis_hash(), made), "channel": made}
+        if not chain.book_uuid_of(made):
+            chain.set_book_uuid(made, existing["uuid"], signer=cust)
+        stack.add_actant(made, mine, signer=cust)
+
+    class Noted:                                 # what `Stack.create_book` asks to make the channel (`bootstrap.making`)
+        def run(self, make: Any) -> int:
+            record["directory_channel"] = int(make())
+            places.save(record)
+            return record["directory_channel"]
+    provision = stack.provision_book
+    stack.provision_book = lambda *a, **kw: provision(*a, **kw, making=Noted())
     out = dispatch("directory_create", ToolContext(signer=cust, stack=stack), {"custodian": mine, "existing": existing, "deployment": {
         "deployment_name": record["deployment"], "genesis": record["genesis"],
         "custodian_principal_book": b["inv_book_uuid"], "custodian_principal_channel": b["inv_cid"],
@@ -510,16 +557,25 @@ def _make_directory(places: Places, record: dict, root: str, rpc_ws: str, client
     ledger.base_on_anchored()
     stack.register_encryption_key(did["book_uuid"], inventory=ledger, signer=cust, committed_at=_now())
     _keep_new_keys(record)
-    record["pending_key_backups"] = [*(record.get("pending_key_backups") or []), {
+    owed = [k for k in record.get("pending_key_backups") or [] if k.get("book_uuid") != did["book_uuid"]]
+    record["pending_key_backups"] = [*owed, {
         "authority": "custodian", "book_uuid": did["book_uuid"], "credential_name": f"enckey-{did['book_uuid']}"}]
+    if here:                                     # the services on this machine read it from this file
+        at.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = at.with_name(at.name + ".tmp")
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(json.dumps({"uuid": did["book_uuid"], "channel": did["channel_id"]}))
+        os.replace(tmp, at)
+        begun.unlink(missing_ok=True)
     record["directory"] = did                    # last: from here on it is finished
     record.pop("directory_since")
+    record.pop("directory_channel", None)
     places.save(record)
     return did
 
 
 def _founded_stack(record: dict, root: str, cust_kp: Any, rpc_ws: str, client: Any) -> Any:
-    """A founded one-key archive's stack over its own keyring files, signing as its custodian."""
+    """A founded archive's stack over its own keyring files, signing as its custodian."""
     import dataclasses
 
     from bootstrap.plan import default_config
@@ -929,6 +985,13 @@ def reset_founding(data: Path, chain_root: Path, chain_id: str) -> list[str]:
         if d.exists():
             shutil.rmtree(d)
             done.append(str(d))
+    # The people directory of the old chain, by channel number: the new chain gives that number to another book.
+    at = directory_file(data)
+    for p in (at, at.with_name(at.name + ".begun")):
+        if p.exists():
+            aside = p.with_name(f"{p.name}.before-reset-{int(time.time())}")
+            p.rename(aside)
+            done.append(f"{p} -> {aside}")
     media = data / "media-store"
     if media.exists() and any(media.iterdir()):
         aside = media.with_name(f"media-store.before-reset-{int(time.time())}")

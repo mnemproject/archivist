@@ -97,7 +97,8 @@ def is_archivist_name(headers, *, port: int) -> bool:
     return host == ARCHIVIST_HOST and (hport if hport is not None else 80) == port
 _STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 STATIC = {"console.css": "text/css; charset=utf-8", "console.js": "text/javascript; charset=utf-8",
-          "theme.js": "text/javascript; charset=utf-8", "front.js": "text/javascript; charset=utf-8"}
+          "theme.js": "text/javascript; charset=utf-8", "front.js": "text/javascript; charset=utf-8",
+          "favicon.svg": "image/svg+xml", "mnem.svg": "image/svg+xml"}
 SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     "X-Content-Type-Options": "nosniff",
@@ -802,6 +803,26 @@ class Console:
         return self._page_act(dep, clmod.AUTO_ON if on else clmod.AUTO_OFF, clmod.ARCHIVE, title, facts,
                               clmod.automatic_argv(self.arann, dep, on), offered)
 
+    def _nap_act(self, dep: str, verb: str, hours: str = "") -> actsmod.Act:
+        """The chain node sleeps while nobody uses the archive: on (or after other hours), off, or awake now."""
+        n = int(hours) if re.fullmatch(r"[0-9]{1,2}", hours) else 0
+        if verb == clmod.NAP_ON and n not in clmod.HOURS:
+            raise svcmod.ServicesError("choose 1 to 24 hours")
+
+        def offered() -> dict:
+            z = self._idle(dep)["auto_pause"]
+            if z is None:
+                raise svcmod.ServicesError("auto-pause is not possible here")
+            need = {clmod.NAP_ON: "hours" if z["on"] else "on", clmod.NAP_OFF: "off", clmod.NAP_WAKE: "wake"}[verb]
+            if need not in z["actions"] or (need == "hours" and z["hours"] == n):
+                raise svcmod.ServicesError("that is how it is already" if need == "hours" else "that is not on offer any more")
+            return z
+        z = offered()
+        title, facts = front.nap_facts(dep, z, n) if verb == clmod.NAP_ON else (
+            f"Turn off auto-pause of {dep}" if verb == clmod.NAP_OFF else f"Wake {dep}", [("What changes", "The chain node is started if it sleeps.")])
+        return self._page_act(dep, verb, clmod.ARCHIVE, title, facts,
+                              clmod.nap_argv(self.arann, dep, verb, n if verb == clmod.NAP_ON else None), lambda: offered() and None)
+
     def _finish_act(self, dep: str, step: str, state: str) -> actsmod.Act:
         """A step after the services: ticked or skipped, a note on this computer; or the chain's source, filed for real."""
         def offered() -> None:
@@ -813,7 +834,7 @@ class Console:
         return self._page_act(dep, "finish", step, title, facts, clmod.finish_argv(self.arann, dep, step, state), offered)
 
     def _finish_step(self, rest: str, who: Optional[str], local: bool) -> tuple[int, str, bytes, dict]:
-        """Ticked, skipped, or to do again: without a sheet, as `_automatic_off`. Filing the source always has its sheet."""
+        """Ticked, skipped, or to do again: without a sheet, as `_no_sheet`. Filing the source always has its sheet."""
         dep, _, more = rest.partition("/")
         step, _, state = more.partition("/")
         back = f"/d/{dep}" if svcmod.DEPLOYMENT.fullmatch(dep) else "/"
@@ -825,10 +846,11 @@ class Console:
             return self._redirect(f"Nothing was changed: {ex}", back)
         return 303, "text/plain", b"", {"Location": f"{back}#finish"}
 
-    def _automatic_off(self, dep: str, who: Optional[str], local: bool) -> tuple[int, str, bytes, dict]:
+    def _no_sheet(self, verb: str, dep: str, who: Optional[str], local: bool) -> tuple[int, str, bytes, dict]:
         """Without a sheet, but held to the same sign-in as one, and written in the same record."""
         try:
-            self.acts.confirm(self.acts.prepare(self._automatic_act(dep, False)).id, who, local=local)
+            act = self._automatic_act(dep, False) if verb == clmod.AUTO_OFF else self._nap_act(dep, verb)
+            self.acts.confirm(self.acts.prepare(act).id, who, local=local)
         except (svcmod.ServicesError, actsmod.ActRefused) as ex:
             return self._redirect(f"Nothing was changed: {ex}", f"/d/{dep}" if svcmod.DEPLOYMENT.fullmatch(dep) else "/")
         return 303, "text/plain", b"", {"Location": f"/d/{dep}"}
@@ -948,9 +970,10 @@ class Console:
             if path == "/acts/check-updates":
                 return self._check_updates_now(mine)
             return self._check_now(path[len("/acts/check/"):], mine)
-        if path.startswith(f"/acts/{clmod.AUTO_OFF}/"):
-            mine = self.signin.holds(session, f("page_key"))
-            return self._automatic_off(path[len(f"/acts/{clmod.AUTO_OFF}/"):], who if mine else None, mine and self.local(cookies))
+        for verb in (clmod.AUTO_OFF, clmod.NAP_OFF, clmod.NAP_WAKE):
+            if path.startswith(f"/acts/{verb}/"):
+                mine = self.signin.holds(session, f("page_key"))
+                return self._no_sheet(verb, path[len(f"/acts/{verb}/"):], who if mine else None, mine and self.local(cookies))
 
         if path.startswith("/acts/finish/"):
             mine = self.signin.holds(session, f("page_key"))
@@ -999,6 +1022,7 @@ class Console:
             back = f"/d/{dep}" if svcmod.DEPLOYMENT.fullmatch(dep) else "/"
             try:
                 make = (self._automatic_act(dep, True) if (sid, verb) == (clmod.ARCHIVE, clmod.AUTO_ON)
+                        else self._nap_act(dep, verb, f("hours")) if (sid, verb) == (clmod.ARCHIVE, clmod.NAP_ON)
                         else self._power_act(dep, verb) if sid == clmod.ARCHIVE else self._copy_act(dep, sid) if verb == "copy"
                         else self._finish_act(dep, sid, "done") if (sid, verb) == (clmod.SOURCE, "file")
                         else self._checklist_act(dep, sid, verb))

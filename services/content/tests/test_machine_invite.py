@@ -127,7 +127,7 @@ def test_a_requested_machine_invite_carries_its_request_and_cool_off_and_lives_a
         _machine(cool_off_until="2026-12-01T12:00:00Z")
     with pytest.raises(ValueError, match="between invited_at and expires_at"):
         _machine(request_uuid="req-1", cool_off_until="2026-12-03T00:00:00Z")
-    with pytest.raises(ValueError, match="only a machine invite fulfils a request"):
+    with pytest.raises(ValueError, match="only a machine invite, or one for an address, fulfils a request"):
         iv.build_invite("inv_PERSON0001", genesis=GENESIS, deployment="dep", invited_by="5A", invited_at=T0,
                         expires_at="2026-12-02T00:00:00Z", request_uuid="req-1")
 
@@ -199,3 +199,19 @@ def test_open_invites_count_toward_the_active_machines_cap():
     assert mi.cap_refusal(open_for_person=0, requests_today=1, active_machines=9, open_in_archive=0, caps=caps) is None
     why = mi.cap_refusal(open_for_person=1, requests_today=1, active_machines=9 + 1, open_in_archive=1, caps=caps)
     assert why and "active machines and open invites" in why
+
+
+# ---- an invite for one address: its expiry and its cap ------------------------------------------------------------
+
+@pytest.mark.parametrize("until, says", [("2026-12-08T00:00:01Z", "at most 7 days"), ("2026-12-01T00:04:59Z", "5 minutes"),
+                                         ("not a time", "")])
+def test_an_address_invite_lives_between_five_minutes_and_seven_days(until, says):
+    now = "2026-12-01T00:00:00Z"
+    assert mi.address_invite_expiry(now, "2026-12-08T00:00:00Z") == "2026-12-08T00:00:00Z"
+    with pytest.raises(ValueError, match=says):
+        mi.address_invite_expiry(now, until)
+
+
+def test_the_machine_cap_is_not_asked_of_an_invite_that_adds_none():
+    full = dict(open_for_person=0, requests_today=1, active_machines=99, open_in_archive=0)
+    assert mi.cap_refusal(**full) and mi.cap_refusal(**full, machines=False) is None

@@ -33,13 +33,14 @@ arann/arann ui                     # opens the page: http://127.0.0.1:8000
 
 An AI such as Claude Code can take you through it: open this folder in it and say "set up my own archive". You keep the
 recovery words, the sign-ins and every yes to spending. Expect about US$90 a month at Google for a small archive; the page
-shows the estimate for yours before anything is made. The setup ends with the [Reading Room](https://get.mnem.com) on your
+shows the estimate for yours before anything is made. The setup ends with the [Reading Room](https://get.mnem.com/reading-room/) on your
 computer and your first file in your archive.
 
 **Not tried on a real archive yet** (each is covered by tests, so go carefully the first time, with a fresh backup):
 
 - upgrading a running chain;
 - pausing and resuming the whole archive;
+- auto-pause, which lets the chain node sleep while nobody uses the archive;
 - copying the archive to a hard drive from the page;
 - updating a service you deployed yourself, or putting back its earlier version.
 

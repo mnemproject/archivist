@@ -296,7 +296,7 @@ class AclTableView:
                "max_finality_lag_blocks": self._max_finality_lag,
                "max_heartbeat_age_seconds": self._max_age}
         if cur is not None:
-            out.update(block_number=int(cur.get("block_number", -1)),
+            out.update(paused=bool(cur.get("paused")), block_number=int(cur.get("block_number", -1)),
                        finalized_head=int(cur.get("finalized_head", 0)),
                        chain_head=int(cur.get("chain_head", 0)),
                        cursor_lag=int(cur.get("finalized_head", 0)) - int(cur.get("block_number", -1)),

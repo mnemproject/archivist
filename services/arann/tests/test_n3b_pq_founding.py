@@ -291,6 +291,7 @@ def _found_through(tmp_path, monkeypatch):
     seen = {}
     monkeypatch.setattr(fnd, "write_vaults", lambda **kw: seen.update(kw) or "custodian--x")
     monkeypatch.setattr(fnd, "write_watchlist", lambda *a, **k: None)
+    monkeypatch.setattr(fnd, "finish_directory", lambda **kw: {})      # the stand-in chain makes no books (test_local_directory)
     fnd.found(deployment="home", data=tmp_path, rpc_ws="ws://x", genesis="0x1", phrase=ROOT, chain_client=object())
     return seen
 

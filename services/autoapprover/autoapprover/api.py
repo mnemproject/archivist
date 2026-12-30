@@ -204,6 +204,59 @@ def _plancks_env(name: str) -> Optional[int]:
     return int(raw) if raw.isdigit() else None
 
 
+def behind_keeper(keeper, build):
+    """The processor of an archive whose chain node may be asleep (content/keeper.py), as an ASGI app.
+
+    Its `/tick` comes every minute, so it must never wake the node: it only LOOKS, and while the node sleeps the cycle is
+    skipped. What waits is done in the first cycle after something else woke it. `build()` makes the real app and dials the
+    chain. While the node is awake it is called here, at the start, so a new version that cannot work never becomes ready and
+    never gets the traffic (an update holds the node awake). While it sleeps, the first request that finds it awake calls it."""
+    import threading  # noqa: PLC0415
+
+    from fastapi.concurrency import run_in_threadpool  # noqa: PLC0415
+    from fastapi.responses import JSONResponse  # noqa: PLC0415
+    lock, made = threading.Lock(), []
+
+    def ready():
+        """(the real app, None), or (None, why there is none now)."""
+        said = keeper.look()
+        if not said.ok:
+            return None, said.words
+        with lock:
+            if not made:
+                made.append(build())
+        return made[0], None
+    ready()
+
+    async def app(scope, receive, send):
+        if scope["type"] == "lifespan":
+            while True:
+                kind = (await receive())["type"]
+                await send({"type": f"{kind}.complete"})
+                if kind == "lifespan.shutdown":
+                    return
+        if scope["type"] != "http":
+            return
+        if scope["path"] in ("/healthz", "/version") and made:
+            return await made[0](scope, receive, send)          # health asks nothing of the chain
+        if scope["path"] == "/healthz":
+            from content.build_info import health_fields  # noqa: PLC0415
+            return await JSONResponse({"status": "ok", **health_fields("processor")})(scope, receive, send)
+        inner, words = await run_in_threadpool(ready)
+        if inner is None:
+            tick = scope["path"] == "/tick"                      # skipped, and that is no failure: the scheduler does not retry
+            return await JSONResponse({"skipped": words} if tick else {"detail": words}, 200 if tick else 503)(scope, receive, send)
+        await inner(scope, receive, send)
+    return app
+
+
+def cloud_app():
+    """What the image serves: the processor, behind the archive's keeper where there is one (MNEM_KEEPER_URL)."""
+    from content.keeper import KeeperClient  # noqa: PLC0415
+    keeper = KeeperClient.from_env()
+    return live_app() if keeper is None else behind_keeper(keeper, live_app)
+
+
 def live_app(intelligence_endpoint: Optional[str] = None,
              cursor_db_path: str = "autoapprover-cursor.sqlite"):  # pragma: no cover — live-chain wiring
     """Wire the real request-processor against the LOCAL node + the books (live-only — `.[live,api]`).
@@ -274,6 +327,13 @@ def live_app(intelligence_endpoint: Optional[str] = None,
                                that is not yet a funded scribe waits for the custodian. Like every join, the seat
                                also gives an actant (write) seat on the custodian's request book, so the machine can
                                file requests; it governs no namespace. Each decision is in the session log.
+      AUTOAPPROVER_ADDRESS_INVITES  (opt-in; OFF unless EXACTLY `let-in-approved-addresses`) lets in an address the
+                               custodian already approved by hand with "let them in without asking me again"
+                               (address_invites.py), when everything is as they approved it. Same three settings as the
+                               rule above. It never signs a sudo act: the approval made those. Everything else waits for
+                               the custodian. Each decision is in the session log. TO TURN IT OFF, clear this one and
+                               leave the three settings: the lane then lets nobody in, and still takes back what it
+                               gave where the join is declined. Without them it cannot, and nothing says so.
       AUTOAPPROVER_SEAT_REGISTRY  (JSON: custodian_principal_book, custodian_principal_channel) the custodian's ch1
                                seating record. KeyDeliverer seals a granted book's key only after checking the
                                requester's seat there (docs/intake-restore-lane-plan.md, D6); without it (and
@@ -646,39 +706,66 @@ def live_app(intelligence_endpoint: Optional[str] = None,
             logging.getLogger("autoapprover").warning("deposit push: on (%s)", _mr_name)
     # ---- the MACHINE-LISTENER lane (machine_listeners.py; Actants PR G): OFF unless AUTOAPPROVER_MACHINE_LISTENERS is
     # exactly `execute.MACHINE_LISTENERS_ON`, and only with the intake and the join deployment configured too ----
-    from .execute import machine_listeners_enabled, machine_listeners_setting
-    machine_listener_lane = None
-    _ml_why = machine_listeners_setting(os.environ)
-    if machine_listeners_enabled(os.environ):
+    # ---- the ADDRESS-INVITE lane (address_invites.py): the same, behind its own switch, `execute.ADDRESS_INVITES_ON` ----
+    from .execute import (address_invites_enabled, address_invites_setting, machine_listeners_enabled,
+                          machine_listeners_setting)
+    machine_listener_lane = address_invite_lane = None
+    _ml_on, _ai_on = machine_listeners_enabled(os.environ), address_invites_enabled(os.environ)
+    _ml_why, _ai_why = machine_listeners_setting(os.environ), address_invites_setting(os.environ)
+    # With the switch off this lane lets nobody in, but still takes back what it gave where the join was declined. The other three
+    # settings are what it needs for that: turn the lane off by its switch, and leave them
+    _ai_built = _ai_on or all(os.environ.get(k) for k in ("INTAKE_URL", "INTAKE_CUSTODIAN_TOKEN",
+                                                        "AUTOAPPROVER_MACHINE_LISTENER_DEPLOYMENT"))
+    if _ai_built and not (_ml_on or _ai_on):
+        try:
+            _named = _seat_json.loads(os.environ["AUTOAPPROVER_MACHINE_LISTENER_DEPLOYMENT"])
+        except ValueError:
+            _named = None
+        _named = _named.get("deployment_name") if isinstance(_named, dict) else None
+        if not (isinstance(_named, str) and _named):    # both switches are off: a bad setting does not keep the service from starting
+            _ai_built = False
+            _ai_why += ("; AUTOAPPROVER_MACHINE_LISTENER_DEPLOYMENT is not usable, so nothing it gave before is taken back "
+                        "either")
+    if _ml_on or _ai_built:
         _ml_missing = [k for k in ("INTAKE_URL", "INTAKE_CUSTODIAN_TOKEN", "AUTOAPPROVER_MACHINE_LISTENER_DEPLOYMENT")
                        if not os.environ.get(k)]
         if _ml_missing:
-            _ml_why = f"off: the flag is set, but {', '.join(_ml_missing)} is not, so no join is read"
+            _off = f"off: the flag is set, but {', '.join(_ml_missing)} is not, so no join is read"
+            _ml_why, _ai_why = _off if _ml_on else _ml_why, _off if _ai_on else _ai_why
         else:
             from custodian_toolbox import dispatch as _ml_dispatch
             from custodian_toolbox.livestack import LiveStack
             from mnembook.cloud_chain import CloudChain
 
-            from .machine_listeners import IntakeJoinClient, MachineListenerLane, SqliteListenerLedger
+            from .address_invites import AddressInviteLane
+            from .machine_listeners import (IntakeJoinClient, IntakeListenerLedger, MachineListenerLane,
+                                            SqliteListenerLedger)
             # the join deployment, as arann and the console hand it to join_accept (rpc, genesis, media, index_url,
             # deployment_name, custodian_principal_book/channel, custodian_request_book/channel, directory_databook)
             _ml_dep = _seat_json.loads(os.environ["AUTOAPPROVER_MACHINE_LISTENER_DEPLOYMENT"])
             # THE SEAT'S HAND: the custodian key for the custodian's acts; sudo is PARKED (never this key), and the
-            # seat's own sudo hand is `NO_SUDO` besides (`join_accept` with `listener_only`): no sudo act is signed
+            # seat's own sudo hand is `NO_SUDO` besides (`join_accept` with `listener_only` / `auto_seat`): no sudo act is signed
             _ml_ctx = ToolContext(chain=CloudChain(stack.mnembook), signer=signer,
                                   stack=LiveStack(stack, signer, index_url=_ml_dep.get("index_url") or ""),
                                   sudo_parked=True)
 
-            def _seat_listener(**kw):
-                return _ml_dispatch("seat_machine_listener", _ml_ctx,
-                                    {**kw, "deployment": _ml_dep, "custodian": configurator_addr,
-                                     "verify": _sr25519_verify})
-
-            machine_listener_lane = MachineListenerLane(
-                intake=IntakeJoinClient(os.environ["INTAKE_URL"], os.environ["INTAKE_CUSTODIAN_TOKEN"]),
-                seat=_seat_listener, deployment_name=_ml_dep["deployment_name"], enabled=True,
-                ledger=SqliteListenerLedger(cursor_db_path))
+            def _seat_by(tool_name):
+                return lambda **kw: _ml_dispatch(tool_name, _ml_ctx, {
+                    **kw, "deployment": _ml_dep, "custodian": configurator_addr, "verify": _sr25519_verify})
+            _ml_intake = IntakeJoinClient(os.environ["INTAKE_URL"], os.environ["INTAKE_CUSTODIAN_TOKEN"])
+            if _ml_on:
+                machine_listener_lane = MachineListenerLane(
+                    intake=_ml_intake, seat=_seat_by("seat_machine_listener"), deployment_name=_ml_dep["deployment_name"],
+                    enabled=True, ledger=IntakeListenerLedger(_ml_intake, _ml_dep["deployment_name"],
+                                                              older=SqliteListenerLedger(cursor_db_path)))
+            if _ai_built:
+                address_invite_lane = AddressInviteLane(
+                    intake=_ml_intake, seat=_seat_by("seat_invited_address"),
+                    undo=lambda **kw: _ml_dispatch("undo_declined_address", _ml_ctx, {**kw, "deployment": _ml_dep}),
+                    deployment_name=_ml_dep["deployment_name"],
+                    enabled=_ai_on)
     logging.getLogger("autoapprover").warning("machine listener rule: %s", _ml_why)
+    logging.getLogger("autoapprover").warning("address invite rule: %s", _ai_why)
     # ---- the DELEGATED-ASKS lane (delegated_asks.py; ST3): OFF unless MNEM_DELEGATED_ASKS is exactly `1` (live) or
     # `dry-run`. The live readers (the rules from the policy book, the deposits from the intake, the directory facts) and
     # the approval path are NOT wired here (`delegated_readers.py` holds the W4 readers, un-injected until the person
@@ -774,6 +861,7 @@ def live_app(intelligence_endpoint: Optional[str] = None,
                                  deposit_push_drain=deposit_push_lane.drain if deposit_push_lane else None,
                                  archive_sync_drain=archive_sync_lane.drain if archive_sync_lane else None,
                                  machine_listener_drain=machine_listener_lane.drain if machine_listener_lane else None,
+                                 address_invite_drain=address_invite_lane.drain if address_invite_lane else None,
                                  seat_terms_drain=seat_terms_lane.drain,
                                  delegated_asks_drain=delegated_asks_lane.drain if delegated_asks_lane else None,
                                  agent_notes_drain=agent_notes_lane.drain if agent_notes_lane else None,

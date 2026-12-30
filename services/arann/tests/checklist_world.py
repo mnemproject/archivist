@@ -96,6 +96,7 @@ class Google:
 
 class FakeKit:
     """The cloud kit, as `checklist.Kit` describes it."""
+    keeper = False                                             # does it carry the service that lets the chain node sleep?
 
     def __init__(self):
         self.did, self.fail = [], None
@@ -237,8 +238,8 @@ FACTS = dict(genesis="0x" + "1" * 64, custodian=ADDR, inventory_book=BOOK, inven
 
 def runnable(render):
     """gcptenant's own plan with what other branches of the engine supply filled in: every item is a plain command."""
-    def out(dep, settings, facts):
-        plan = render(dep, settings, facts)
+    def out(dep, settings, facts, **kw):
+        plan = render(dep, settings, facts, **kw)
         plan.items = [dataclasses.replace(i, stdin_from=None, argvs=tuple(
             tuple(re.sub(r"<[^<>]+>", "x", w) for w in (("gcloud", *argv[1:]) if argv[0] == "arann" else argv))
             for argv in i.argvs)) for i in plan.items]
@@ -349,7 +350,8 @@ class World:
 
     def all_seams(self):
         """Every seam filled: what the other parts of this work bring."""
-        self.seams.services = lambda a, run: gcptenant.render_services(a.name, a.settings, gcptenant.Facts(**FACTS))
+        self.seams.services = lambda a, run: gcptenant.render_services(a.name, a.settings, gcptenant.Facts(**FACTS),
+                                                                             keeper=a.has_keeper)
         self.seams.watcher, self.seams.kit, self.seams.records, self.seams.room = True, self.kit, self.filing, self.room
         self.seams.saves = self.saves
         self.seams.movers.update({"intake": FakeMover(), "processor-watcher": FakeMover()})

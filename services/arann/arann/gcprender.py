@@ -56,6 +56,10 @@ APIS = ("compute.googleapis.com", "iap.googleapis.com", "storage.googleapis.com"
         "secretmanager.googleapis.com", "cloudbuild.googleapis.com", "artifactregistry.googleapis.com",
         "iam.googleapis.com", "iamcredentials.googleapis.com")
 #: the queue a one-key archive's index works through when its access watcher reports, and the plan item that makes it
+#: the archive's own subnet: its chain node, and with `directVpc` the Cloud Run services that reach the node
+SUBNET_RANGE = "10.40.0.0/24"  # ship-scan: allow private-ip (a range in code, the same for every archive)
+#: the account of the service that puts the chain node to sleep; the cloud kit makes it (services/node-keeper there)
+KEEPER_SA = "selfhost-keeper"
 INDEX_QUEUE, INDEX_QUEUE_ITEM = "index-projection", "index-queue"
 #: the plan item that lets the index hand out upload links, and the role it takes. A link does what the index's own account
 #: may do, so with read alone every push and request was refused by the bucket (403, found live 2026-12-28). Not
@@ -105,6 +109,7 @@ class GcpSettings:
     machine_type: str = "e2-standard-2"
     disk_gb: int = 100
     node_binary: Optional[NodeBinary] = None
+    direct_vpc: bool = False                  # Cloud Run reaches the node with an address in its subnet, not through a connector
 
     def __post_init__(self):
         if not _PROJECT.match(self.project or ""):
@@ -118,6 +123,8 @@ class GcpSettings:
             raise RenderError(f"machine type {self.machine_type!r} is not a GCE machine type")
         if not isinstance(self.disk_gb, int) or isinstance(self.disk_gb, bool) or not 20 <= self.disk_gb <= 4000:
             raise RenderError("the chain disk is 20 to 4000 GB")
+        if not isinstance(self.direct_vpc, bool):
+            raise RenderError("spec.gcp.directVpc is true or false")
         if self.node_binary is not None:
             if not _GS.match(self.node_binary.url):
                 raise RenderError("the node binary must be a gs://bucket/object URL")
@@ -140,7 +147,7 @@ class GcpSettings:
         binary = node.get("binary")
         values = {"project": raw.get("project"), "region": raw.get("region", "asia-southeast1"),
                   "zone": raw.get("zone"), "machine_type": node.get("machineType", "e2-standard-2"),
-                  "disk_gb": node.get("diskGb", 100),
+                  "disk_gb": node.get("diskGb", 100), "direct_vpc": raw.get("directVpc", False),
                   "node_binary": NodeBinary(str(binary.get("url", "")), str(binary.get("sha256", "")))
                   if isinstance(binary, dict) else None}
         values.update({k: v for k, v in overrides.items() if v is not None})
@@ -618,7 +625,7 @@ def render(m: Manifest, settings: GcpSettings, *, all_to_gcp: bool) -> GcpPlan:
                  (("gcloud", "compute", "networks", "create", n["network"], "--subnet-mode", "custom", *P),
                   ("gcloud", "compute", "networks", "subnets", "create", n["subnet"], "--network", n["network"],
                    # ship-scan: allow private-ip (a default connector range in code, not an address of ours)
-                   "--region", s.region, "--range", "10.40.0.0/24", "--enable-private-ip-google-access", *P)),
+                   "--region", s.region, "--range", SUBNET_RANGE, "--enable-private-ip-google-access", *P)),
                  creates=f"network {n['network']}", after=("apis",),
                  note="not the project's `default` network, whose default-allow-ssh opens port 22 to the "
                       "internet. A new network allows no ingress until a rule says so; private Google access "

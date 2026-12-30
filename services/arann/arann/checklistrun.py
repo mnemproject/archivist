@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import checklist as cl
-from . import gcpapply as ga
+from . import autopause, gcpapply as ga
 from . import gcpplace, installed as ins, upgrade as up
 from .checklist import Archive, ChecklistError, Row, Seams, clean
 
@@ -42,6 +42,7 @@ _STEP = re.compile(r"\[(\d{1,3})/(\d{1,3})\] (.+)")
 _INTERRUPTS = {"install": "Nothing is interrupted: this service is not in use yet.",
                "update": "The old version is still serving, so nothing is interrupted.",
                "rollback": "The version that is serving stays until the one before it takes over."}
+_NO_CHAIN = ("google-project", "keys-backup", cl.ROOM, cl.AUTO_PAUSE)       # what is done to these asks nothing of the chain
 _MENDING = "Nothing is interrupted: what already works keeps working while the rest is added."
 _DOING = {"install": "installed", "update": "updated", "rollback": "went back a version"}
 
@@ -159,7 +160,7 @@ def answers_again(r: "Runner", on: Callable[[str, int, int], None], *, timeout: 
     is up. Returns the names that do not answer; the page then says so on each of them."""
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     deadline, done, entries = clock() + timeout, r.a.done(), ins.read(r.a.data)["services"]
-    left, said_of = [row for row in cl.ROWS if row.id != cl.ROOM and r.a.installed(row, done, entries)], {}    # a resume starts no room
+    left, said_of = [row for row in r.a.rows(entries) if row.id != cl.ROOM and r.a.installed(row, done, entries)], {}    # a resume starts no room
     while True:
         still = []
         for row in left:
@@ -266,13 +267,20 @@ class Runner:
                 b["problems"].append({"verb": verb, **trouble, "service": row.id, "at": cl._iso_now()})
         self.rec.change(edit)
 
+    def _awake(self, why: str):
+        """The chain node is up while this runs, and does not fall asleep in the middle (autopause.py)."""
+        return autopause.keep_awake(self.a, why, run=self.run, say=self.say, sleep=self.sleep or time.sleep)
+
     def _act(self, row: Row, verb: str, work: Callable[[str], None]) -> int:
         """Do one row's work with its beginning and end recorded, whatever happens in between."""
         self.mending, self.borne = False, None
         self.lines, t0, started = [], time.monotonic(), cl._iso_now()
         self.step(row, verb, "Getting ready", 1, 1, started)
         try:
-            work(started)
+            with contextlib.nullcontext() if row.id in _NO_CHAIN else self._awake(f"{row.name} is being worked on"):
+                if (row.id not in _NO_CHAIN or row.id == cl.AUTO_PAUSE) and way_changed(self.a):      # the keeper asks the chain too
+                    raise ChecklistError(way_changed(self.a))
+                work(started)
         except YourTurn as e:
             self._finish(row, verb, None)
             self.rec.say(f"{row.name} waits for you: {e.turn['why']}")
@@ -405,6 +413,8 @@ class Runner:
         if waits:
             raise ChecklistError(f"{row.name} needs {', '.join(waits)} first. Nothing was run")
 
+        fresh = row.id == cl.AUTO_PAUSE and cl.KEEPER_SA not in entries and "console" not in entries
+
         def work(started: str) -> None:
             self._not_paused()
             self.mending = row.id == cl.ROOM and self.a.installed(row, self.a.done(), entries)     # one that is there: started again
@@ -420,12 +430,63 @@ class Runner:
                         self._mend(row, started, agreed, said)
             self.step(row, "install", f"Checking {row.name}", 1, 1, started)
             self._must_answer(row)
+            if fresh:
+                self._first_auto_pause()
             self._saving_still_works(row, "install", started)
         self.interrupts = _MENDING if self.a.installed(row, done, entries) else None
         try:
             return self._act(row, "install", work)
         finally:
             self.interrupts = None
+
+    def _first_auto_pause(self) -> None:
+        """A new archive has it on from the start; one that ran before keeps running as it did until its owner turns it on."""
+        try:
+            self.remember_switch(True, autopause.switch_on(self.a, self.run, autopause.DEFAULT_HOURS))
+        except autopause.AutoPauseError as e:
+            return self.say(f"Auto-pause is in place and stays off for now: {e}")
+        self.note_auto_pause()
+
+    def _sleeps_no_more_if_nobody_can_wake_it(self) -> None:
+        """After a step back: a version from before the keeper could neither wake the node nor say that it sleeps, so auto-pause
+        is turned off with it. The node is up now: this work holds it."""
+        if not autopause.there(self.a.data):
+            return
+        try:
+            f = autopause.Files(self.a.settings.project, self.run)
+            settings = f.read(autopause.SETTINGS)
+            if (settings or {}).get("on") is not True:
+                return
+            behind = autopause.lacks(self.a, self.run)
+            if not behind:
+                return
+            f.write(autopause.SETTINGS, {**settings, "on": False})
+            self.remember_switch(False)
+            said, ok = f"Auto-pause was turned off: {', '.join(behind)} is now from before it. Turn it on again after an update", True
+        except autopause.AutoPauseError as e:
+            said, ok = f"Whether auto-pause still works with this version is not known ({clean(e, 160)}). Turn it off if you are in doubt", False
+        self.say(said)
+        self.rec.say(said, ok=ok)
+        self.note_auto_pause()
+
+    def remember_switch(self, on: bool, hours: Optional[int] = None) -> None:
+        """The switch was written: the page says so even when the look that follows does not work."""
+        def put(b: dict) -> None:
+            was = (b["facts"] or {}).get(autopause.FACT)
+            b["facts"] = {**(b["facts"] or {}), autopause.FACT: {**(was if isinstance(was, dict) else {}), "on": on,
+                                                                 **({"hours": hours} if hours else {})}}
+        self.rec.change(put)
+
+    def note_auto_pause(self) -> Optional[dict]:
+        """Ask how the chain node is, and keep it for the page. None: there is no keeper, or it could not be asked."""
+        if not autopause.there(self.a.data):
+            return None
+        try:
+            seen = autopause.look(self.a, self.run)
+        except autopause.AutoPauseError:
+            return None
+        self.rec.change(lambda b: b.update(facts={**(b["facts"] or {}), autopause.FACT: seen}))
+        return seen
 
     def _lacks(self, row: Row) -> Optional[str]:
         """What its check found missing, when that can be put right here. A service that is only silent is not deployed again."""
@@ -446,7 +507,9 @@ class Runner:
     def _mend(self, row: Row, started: str, agreed: Optional[str], said: str) -> None:
         """An installed service that lacks something: what an install makes and can make again, and nothing else. The first is
         what came to the plan after this archive was installed."""
-        entries = ins.read(self.a.data)["services"]
+        entries, stranded = ins.read(self.a.data)["services"], self.a.would_strand(row)
+        if stranded:
+            raise ChecklistError(stranded)
         here, had = str(self.a.release.get("version")), {str(entries[p].get("version")) for p in row.parts if p in entries}
         if row.kit and had != {here}:                         # an install would move it, with no way back on record
             if any(not up._newer(here, v) and v != here for v in had):
@@ -562,7 +625,9 @@ class Runner:
 
     # -- update and back --------------------------------------------------------------------------------------------------
     def _movable(self, row: Row):
-        mover = self.seams.mover(row)
+        mover, stranded = self.seams.mover(row), self.a.would_strand(row)
+        if stranded:
+            raise ChecklistError(stranded)
         if mover is None:
             raise ChecklistError(f"this version of the Archivist cannot update {row.name} by itself")
         return mover
@@ -624,7 +689,10 @@ class Runner:
                 self.rec.put("back", row.id, None)
                 self.rec.put("moving", row.id, None)
             self.step(row, "rollback", f"Checking {row.name}", 1, 1, started)
-            self._must_answer(row)
+            try:
+                self._must_answer(row)
+            finally:                       # the older version has the traffic already, whether it answers or not
+                self._sleeps_no_more_if_nobody_can_wake_it()
             self._saving_still_works(row, "rollback", started)
         return self._act(row, "rollback", work)
 
@@ -776,6 +844,21 @@ class EngineMover:
 def _command(plan, item: str, *words: str) -> list:
     """The one command of a plan's item that starts with these words."""
     return next(list(argv) for it in plan.items if it.id == item for argv in it.argvs if argv[:len(words)] == words)
+
+
+def way_changed(a: Archive) -> Optional[str]:
+    """In words, when `directVpc` in the settings is not how this archive's services were connected. The change itself is not
+    offered: what lets them reach the node was made once, at install, and an update makes no such rule."""
+    from .gcptenant import CONNECTOR, SUBNET_RULE
+    for j in reversed(a.journals()):
+        for s in j.steps:
+            if s.get("item") == "connector" and j.state(s["name"]) == "done":
+                ran = {x for c in (j._step(s["name"]).get("evidence") or {}).get("commands") or [] for x in c.get("command") or []}
+                if (SUBNET_RULE if a.settings.direct_vpc else CONNECTOR) in ran or not {SUBNET_RULE, CONNECTOR} & ran:
+                    return None
+                return ("spec.gcp.directVpc in arann.yaml was changed after this archive was installed, and that is only for a new "
+                        f"archive. Set it back to {'false' if a.settings.direct_vpc else 'true'}. Nothing was run")
+    return None
 
 
 def _watcher_command(a: Archive) -> Optional[list]:
@@ -960,7 +1043,7 @@ class Code:
 def _one(rows: list, sid: str, action: str) -> dict:
     s = next((x for x in rows if x["id"] == sid), None)
     if s is None:
-        raise ChecklistError(f"there is no service called {clean(sid, 40)!r} here. One of: {', '.join(r.id for r in cl.ROWS)}")
+        raise ChecklistError(f"there is no service called {clean(sid, 40)!r} here. One of: {', '.join(x['id'] for x in rows)}")
     if action not in s["actions"] and action != s["retry"]:
         raise ChecklistError(f"{s['name']} has no {action} to do: it is {cl.WORDS[s['status']].lower()}")
     return s
@@ -976,7 +1059,7 @@ def install(r: Runner, sid: Optional[str], *, expect: Optional[str] = None) -> i
         raise ChecklistError(f"there is no service called {clean(sid, 40)!r}. One of: {', '.join(cl.BY_ID)}")
     with one_action(r.rec):
         r.a = r.open()                                      # as it is now that nothing else can change it
-        rows = [cl.BY_ID[sid]] if sid else list(cl.ROWS)
+        rows = [cl.BY_ID[sid]] if sid else r.a.rows(ins.read(r.a.data)["services"])
         if sid is None and expect is not None and expect != r.a.agreed_all():
             raise ChecklistError("what this would install changed since it was shown to you, so nothing was started. Look at it "
                                  "again, then confirm")
@@ -1060,6 +1143,55 @@ def rollback(r: Runner, sid: str) -> int:
         return r.rollback(_row(_one(rows, sid, "rollback")["id"]))
 
 
+def auto_pause(r: Runner, verb: str, hours: Optional[int] = None) -> int:
+    """`arann autopause <dep> on|off|wake`: the switch, on the person's word. Turning it on puts the keeper in place first
+    where there is none."""
+    said = {"on": "Turning on auto-pause", "off": "Turning off auto-pause", "wake": "Waking the archive"}[verb]
+    with one_action(r.rec):
+        r.a = r.open()
+        r._not_paused()
+        row = cl.BY_ID[cl.AUTO_PAUSE]
+        if not autopause.there(r.a.data):
+            if verb != "on":
+                raise ChecklistError("this archive has no auto-pause: its chain node stays on. Nothing was changed")
+            if not r.a.has_keeper:
+                raise ChecklistError("this version of the Archivist does not carry auto-pause. Look for a newer one")
+            behind = autopause.lacks(r.a, r.run)             # asked first: a keeper nobody can ask is no use
+            if behind:
+                raise ChecklistError(f"these services are from before auto-pause: {', '.join(behind)}. Update them first, then "
+                                     "turn it on")
+            code = r.install(row)
+            if code != DONE:
+                return code
+        now = {"service": cl.AUTO_PAUSE, "verb": "update", "doing": said, "step": 1, "of": 1,
+               "interrupts": "Nothing is interrupted.", "started_at": cl._iso_now()}
+        r.rec.change(lambda b: _starts(b, now))
+        try:
+            node = autopause.node_of(r.a, run=r.run, say=r.say, sleep=r.sleep or time.sleep)
+            if verb == "on":
+                n = autopause.switch_on(r.a, r.run, hours)
+                r.remember_switch(True, n)
+                done = f"Auto-pause is on: the chain node sleeps after {n} hour{'' if n == 1 else 's'} without use"
+            elif verb == "off":
+                autopause.switch_off(node)
+                r.remember_switch(False)
+                done = "Auto-pause is off: the chain node stays on"
+            else:
+                node.stay("its owner woke it", autopause.hours_of(node.files.read(autopause.SETTINGS)))
+                node.bring_up(sure=True)
+                done = "The archive was woken"
+            r.note_auto_pause()
+        except autopause.AutoPauseError as e:
+            r.note_auto_pause()
+            r.rec.say(f"{said} did not work: {clean(e, 200)}", ok=False)
+            raise ChecklistError(str(e)) from None
+        finally:
+            r.rec.change(lambda b: b.update(now=None))
+        r.rec.say(done)
+        r.say(done)
+    return DONE
+
+
 def _heard(r: Runner, row: Row, ok: bool, said: Optional[str]) -> None:
     """What a look means for the row: one that answers again has no such problem any more, one that does not has one. With
     no `said` a silence is not held against it yet."""
@@ -1091,7 +1223,8 @@ def finish(r: Runner, step: str, state: str) -> int:
         r._not_paused()
         with one_action(r.rec), up.upgrade_lock(r.a.data):
             try:
-                r.seams.records.file_source(r.a, r.say)
+                with r._awake("your chain's source is being filed"):
+                    r.seams.records.file_source(r.a, r.say)
             except Exception as e:
                 r.rec.say(f"Your chain's source code was not filed: {clean(e, 200)}", ok=False)
                 raise ChecklistError(clean(e, 600)) from None
@@ -1118,15 +1251,25 @@ def look_all(r: Runner) -> None:
     if gcppause.state(r.a.data):
         return
     entries, done = ins.read(r.a.data)["services"], r.a.done()
+    seen = None
+    if autopause.there(r.a.data):
+        with one_action(r.rec):
+            if r.rec.read() != before:
+                raise Busy("something else was done to this archive meanwhile, so the check stopped")
+            seen = r.note_auto_pause() or (before["facts"] or {}).get(autopause.FACT)
+            before = r.rec.read()
+    resting = bool(seen and seen["on"] and seen["phase"] in (*autopause.ASLEEP, "waking"))
 
     def ask(row: Row) -> "tuple[bool, str]":
+        if resting and row.id in ("chain-node", "processor-watcher"):      # off, and that is as it should be: never started from here
+            return True, f"the chain node sleeps while nobody uses it: {autopause.words(seen)}"
         try:
             return r.ask(row)
         except FileNotFoundError:
             raise ChecklistError("the check needs Google's gcloud program, and it was not found, so nothing was checked") from None
         except (Exception, SystemExit) as e:  # noqa: BLE001 — not answering is the answer
             return False, clean(e, 200) or type(e).__name__
-    for row in cl.ROWS:
+    for row in r.a.rows(entries):
         if not (r.a.can_look(row) and r.a.installed(row, done, entries)):
             continue
         ok, said = ask(row)

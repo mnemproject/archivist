@@ -129,6 +129,12 @@ def person_invite_expiry(invited_at: str, expires_at: Optional[str], caps: Caps 
                    maximum=timedelta(days=caps.person_invite_max_days), what="an Add-person or recovery invite")
 
 
+def address_invite_expiry(invited_at: str, expires_at: str) -> str:
+    """The expiry of an invite for one address (`invite_address`): at most 7 days, at least 5 minutes, else ValueError."""
+    return _expiry(invited_at, expires_at, default=timedelta(days=7), maximum=timedelta(days=7),
+                   what="an invite for an address")
+
+
 def direct_seat_refusal(asker: str, path: str, channel: int, channel_actants: Iterable[str]) -> Optional[str]:
     """None when `asker` is an ACTANT on `path`'s OWN channel, read from the chain now, else why not. An inherited
     seat (actant of a parent namespace) is not in that channel's actant set, so it never counts (§7.1)."""
@@ -140,8 +146,9 @@ def direct_seat_refusal(asker: str, path: str, channel: int, channel_actants: It
 
 
 def cap_refusal(*, open_for_person: int, requests_today: int, active_machines: int, open_in_archive: int,
-                caps: Caps = DEFAULT_CAPS) -> Optional[str]:
-    """None when one more invite request is within every cap, else the first cap it hits. `requests_today` counts
+                caps: Caps = DEFAULT_CAPS, machines: bool = True) -> Optional[str]:
+    """None when one more invite request is within every cap, else the first cap it hits. `machines` False: an invite for
+    another person's address, which adds no machine to the asker, so that cap is not asked. `requests_today` counts
     THIS request too (the person's invite requests filed in the 24 hours up to it). `active_machines` counts the
     person's active addresses AND their open invites, so open doors cannot carry a person past the machines cap."""
     if requests_today > caps.requests_per_person_per_day:
@@ -150,7 +157,7 @@ def cap_refusal(*, open_for_person: int, requests_today: int, active_machines: i
     if open_for_person >= caps.open_invites_per_person:
         return (f"cap: this person already has {open_for_person} open invites; at most "
                 f"{caps.open_invites_per_person} (revoke one, or let it expire)")
-    if active_machines >= caps.active_machines_per_person:
+    if machines and active_machines >= caps.active_machines_per_person:
         return (f"cap: this person has {active_machines} active machines and open invites; at most "
                 f"{caps.active_machines_per_person} (retire a machine or revoke an invite first)")
     if open_in_archive >= caps.open_invites_per_archive:
@@ -447,7 +454,7 @@ __all__ = ["DEPOSIT_NOTICE_PREFIX", "DEPOSIT_NOTICE_KEYS", "DEPOSIT_NOTICES_PER_
            "deposit_notice_uuid", "deposit_notice_text", "safe_notice_nickname", "parse_deposit_notice", "deposits_to_tell",
            "CREATED_AT_SKEW", "CREATED_AT_MAX_AGE", "created_at_refusal", "minted_in_a_day", "pending_cancel",
            "REQUEST_KINDS", "SEAT_OF", "Caps", "DEFAULT_CAPS", "caps_of", "self_invite_expiry",
-           "person_invite_expiry", "expiry_after_cool_off", "direct_seat_refusal", "cap_refusal", "bulk_refusal",
+           "person_invite_expiry", "address_invite_expiry", "expiry_after_cool_off", "direct_seat_refusal", "cap_refusal", "bulk_refusal",
            "cool_off_until",
            "hold_refusal", "is_open", "within_a_day", "notice_uuid", "notice_recipients", "notice_text", "short",
            "iso", "MIN_INVITE", "NOTICE_PHASES"]

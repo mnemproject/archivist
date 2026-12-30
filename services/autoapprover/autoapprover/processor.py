@@ -59,6 +59,7 @@ class CycleReport:
     archive_entries_written: int = 0   # namespace books the archive-entry sync rewrote (step 0e)
     archive_entries_books: list = field(default_factory=list)   # [{namespace_channel, anchor}] for the session log
     listeners_seated: int = 0     # self-invited machines the narrow listener rule seated as listeners (step 0f)
+    addresses_seated: int = 0     # addresses the custodian had approved by hand, let in without a second approval (0f2)
     seat_terms_expired: int = 0   # seats the seat-terms lane removed at their term (step 0g)
     seat_terms_already_off: int = 0   # due terms it closed because the seat was already off (nothing removed)
     seat_terms_paused: bool = False   # the custodian's stop switch held the seat-terms lane this tick
@@ -91,6 +92,7 @@ class CycleReport:
         return {"drained": self.drained, "restores_filed": self.restores_filed,
                 "archive_entries_written": self.archive_entries_written,
                 "archive_entries_books": self.archive_entries_books, "listeners_seated": self.listeners_seated,
+                "addresses_seated": self.addresses_seated,
                 "seat_terms_expired": self.seat_terms_expired, "seat_terms_already_off": self.seat_terms_already_off,
                 "seat_terms_paused": self.seat_terms_paused,
                 "seat_terms_overdue": self.seat_terms_overdue,
@@ -145,6 +147,7 @@ class RequestProcessor:
                  deposit_push_drain: Optional[Callable[[], Any]] = None,
                  archive_sync_drain: Optional[Callable[[], Any]] = None,
                  machine_listener_drain: Optional[Callable[[], Any]] = None,
+                 address_invite_drain: Optional[Callable[[], Any]] = None,
                  seat_terms_drain: Optional[Callable[[], Any]] = None,
                  delegated_asks_drain: Optional[Callable[[], Any]] = None,
                  agent_notes_drain: Optional[Callable[[], Any]] = None,
@@ -170,6 +173,7 @@ class RequestProcessor:
         self._deposit_push_drain = deposit_push_drain
         self._archive_sync_drain = archive_sync_drain
         self._machine_listener_drain = machine_listener_drain
+        self._address_invite_drain = address_invite_drain
         self._seat_terms_drain = seat_terms_drain
         self._delegated_asks_drain = delegated_asks_drain
         self._agent_notes_drain = agent_notes_drain
@@ -246,6 +250,17 @@ class RequestProcessor:
                 report.errors.extend(ml.get("errors") or [])
             except Exception as exc:  # noqa: BLE001
                 report.errors.append({"uuid": None, "error": f"machine listener drain: {type(exc).__name__}"})
+
+        # (0f2) the ADDRESS-INVITE lane (address_invites.py), OFF unless the custodian turned it on: an address they already
+        # approved by hand, with the tick that says so, is let in. As above: decisions to the log, faults never stop the cycle.
+        if self._address_invite_drain is not None:
+            try:
+                ai = self._address_invite_drain() or {}
+                report.addresses_seated = int(ai.get("seated") or 0)
+                report.decisions.extend(ai.get("decisions") or [])
+                report.errors.extend(ai.get("errors") or [])
+            except Exception as exc:  # noqa: BLE001
+                report.errors.append({"uuid": None, "error": f"address invite drain: {type(exc).__name__}"})
 
         # (0b) RE-FRESHEN to the latest anchored root BEFORE reading. The drain writes requests into the
         # book via a SEPARATE writer (a subprocess / the index), so this long-lived reader's in-memory

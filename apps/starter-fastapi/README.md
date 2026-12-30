@@ -10,13 +10,18 @@ code-book gap, gh#143).
   deps), **plus** the wired fast-ACK windowed-write routes (`POST /notes`, `GET /notes`, `POST /handle`,
   `POST /commit-window`). The chain imports are LAZY, so the app still boots on `fastapi`+`uvicorn` alone
   and the write routes 503 until an author wires them (see below).
+- `book.py`: **`book.save("report.json", data)`**, the one call that keeps what a service makes, in its own data book. The
+  archive mounts the service's key and book card when it deploys it from a code book, so there is nothing to set.
 - `session_write.py` — the **fast-ACK windowed session-write REFERENCE** (`GuestbookService`): the one
   write discipline every databook-writing mnem app must copy. Pure logic (no chain/GCP), unit-tested.
-- `requirements.txt` — `fastapi` + `uvicorn[standard]` (no chain client — add it when the app needs one).
+- `requirements.txt` — `fastapi` + `uvicorn[standard]`, and the public `mnem-core` release (pinned by hash) that `book.py`
+  needs. An app that saves nothing can drop that line and `book.py`.
 - `Dockerfile` — `uvicorn server:app --port $PORT` (Cloud Run injects `$PORT`). Carries a commented,
   ready-to-uncomment block for installing bundled mnem service wheels **cache-safely** — the mnem wheels
   are pinned `0.0.1` forever, so a plain `pip install --find-links` can ship a stale layer; the block pairs
   the rebuilder's per-push cache-bust stamp with `pip install --force-reinstall --no-deps`.
+- `constraints.txt`: the exact version of every package, so a rebuild of the same code gets the same ones.
+- `test_book.py`: names, and what `book.py` says without a key.
 - `test_server.py` — proves build → 200 on `/` and `/healthz`, AND that the windowed-write reference
   works: a write acks with no anchor, a read overlays pending, the committer anchors the batch, and the
   uniqueness claim is create-only (not an inline anchor).

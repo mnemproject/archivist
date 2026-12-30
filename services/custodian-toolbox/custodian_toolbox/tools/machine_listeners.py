@@ -217,14 +217,15 @@ _FOLLOWUPS_THAT_STAND = ("directory", "invite_grants", "invite_used")
 @tool("seat_machine_listener")
 def seat_machine_listener(ctx: Any, *, packet: dict, invite_id: str, deployment: dict, custodian: str,
                           enabled: bool = False, invite_first_use: Any = None, existing: Optional[dict] = None,
-                          on_provisioned: Optional[Callable[[dict], None]] = None,
+                          on_provisioned: Optional[Callable[[dict], None]] = None, on_begin: Optional[Callable[[], None]] = None,
                           verify: Optional[Callable[..., bool]] = None, now: Optional[str] = None) -> dict:
     """THE NARROW LISTENER RULE for one pending join (module docstring). `enabled` must be exactly True (the caller's
     explicit setting; the autoapprover passes its flag): otherwise nothing is read and the join routes. A custodian-side
     `dispatch` with `enabled=True` is the custodian's own capability (module docstring, "Who may run it"). Returns
     `{tool, status: seated|routed|failed, reason, decision, ...}`; `seated` carries `join_response` (Packet 2, for
     the intake) and `applied`. `existing` / `on_provisioned`: as for `join_accept`, so a seat that failed after its
-    principal book was made adopts that book on the next run instead of making another. Never raises."""
+    principal book was made adopts that book on the next run instead of making another. `on_begin()` is called right before a book is made, so a run
+    whose answer is lost there is known (`lost`); when it raises, no book is made. Never raises."""
     from .governance import _now_iso  # noqa: PLC0415
     from .onboarding import SudoRefused, _live_sr25519_verify, join_accept_in  # noqa: PLC0415
     from .seat_records import SeatRefused  # noqa: PLC0415
@@ -252,6 +253,12 @@ def seat_machine_listener(ctx: Any, *, packet: dict, invite_id: str, deployment:
     if existing:
         params["existing"] = existing
     made: list = []
+    began: list = []
+
+    def begin() -> None:
+        if on_begin is not None:
+            on_begin()
+        began.append(True)
 
     def provisioned(coords: dict) -> None:
         made.append(coords)
@@ -259,7 +266,7 @@ def seat_machine_listener(ctx: Any, *, packet: dict, invite_id: str, deployment:
             on_provisioned(coords)
 
     try:
-        res = join_accept_in(ctx, params, on_provisioned=provisioned, verify=verify)
+        res = join_accept_in(ctx, params, on_provisioned=provisioned, on_begin=begin, verify=verify)
     except SudoRefused as exc:
         return out("routed", f"{exc}")
     except Exception as exc:  # noqa: BLE001
@@ -267,6 +274,10 @@ def seat_machine_listener(ctx: Any, *, packet: dict, invite_id: str, deployment:
             return out("failed", f"the seat began and did not finish ({type(exc).__name__}: {str(exc)[:200]}); "
                                  f"the next run adopts its principal book, or the custodian finishes it by hand",
                        begun=True)
+        if began:
+            return out("failed", f"making their book was started and its answer was lost ({type(exc).__name__}: {str(exc)[:200]}): a "
+                                 "channel may have been made for them. It is not tried again by itself. Look for a new channel "
+                                 "they can write to, then admit them by hand", begun=True, lost=True)
         kind = "refused" if isinstance(exc, (SeatRefused, ValueError, PermissionError)) else "could not run"
         return out("routed", f"the seat {kind} before it made the joiner's book ({type(exc).__name__}: "
                              f"{str(exc)[:200]}); the custodian decides by hand")

@@ -171,6 +171,12 @@ Worked example (loops viewer comments, video-time shard):
 If any row is hard to fill — the read has to scan many folders, or the write needs a counter — the
 taxonomy is wrong. Fix the shard key; never ship the scan.
 
+**A small service needs one call.** For a report, a result or a day's records, `book.save("reports/2027-01/05/daily.json", data)`
+(`apps/starter-fastapi/book.py`) writes to the service's own data book. The path is still your design: a dated folder for
+what grows, a fixed name for what is replaced whole (older versions stay in the history; two copies of the service that each
+change a part of one name lose one of the changes). Typed records (`ytype=`) and many small
+writes need the rest of this skill.
+
 ### 3b · The QUERY SURFACE — indexes + the unified query interface (docs/query-interface-design.md)
 
 The taxonomy above is the WRITE shape; design the READ shape next, as its own pass — the NDB/`index.yaml`

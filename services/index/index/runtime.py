@@ -11,6 +11,7 @@ at the SAME sqlite db, so the index reads the projection the archivist writes.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -450,6 +451,7 @@ def build_index_app(config: IndexConfig, *, mnembook: Any = None, resolve_princi
             derive_public_posts=derive_public_posts, write_public_posts=write_public_posts,
             # IX1b: the adopt carries ytype/size/ancestry and stamps rows with their landed commits
             delta_rows=delta_rows, full_rows=full_rows, landed_steps=landed_steps,
+            is_keeper=keeper_check(os.environ),
         )
 
     # Stash the recorder + repo for main()'s flusher daemon — build_index_app does NOT start a thread
@@ -457,6 +459,29 @@ def build_index_app(config: IndexConfig, *, mnembook: Any = None, resolve_princi
     app.state.metrics_recorder = metrics
     app.state.repo = repo
     return app
+
+
+def keeper_check(env, verify=None):
+    """`(token) -> bool`: did Google sign this for the account in `INDEX_KEEPER_SA`, to be shown to this very index? None when
+    no account is named. `verify(token) -> claims` is Google's own check of the signature and the end date."""
+    account, project = (env.get("INDEX_KEEPER_SA") or "").strip(), (env.get("GOOGLE_CLOUD_PROJECT") or "").strip()
+    if not account or not project:
+        return None
+    here = re.compile(r"https://index-dot-" + re.escape(project) + r"\.(?:[a-z0-9]+\.r\.)?appspot\.com")
+
+    def google(token):  # pragma: no cover - asks Google for its public keys
+        from google.auth.transport.requests import Request
+        from google.oauth2 import id_token
+        return id_token.verify_oauth2_token(token, Request(), audience=None)
+
+    def check(token: str) -> bool:
+        try:
+            got = (verify or google)(token)
+            return (got.get("email") == account and got.get("email_verified") is True
+                    and here.fullmatch(str(got.get("aud") or "")) is not None)
+        except Exception:  # noqa: BLE001 - whatever is wrong with it, it proves nothing
+            return False
+    return check
 
 
 def _sr25519_verifier():

@@ -21,7 +21,7 @@ from typing import Optional
 
 import yaml
 
-from .gcprender import INDEX_QUEUE, GcpSettings, names
+from .gcprender import INDEX_QUEUE, KEEPER_SA, GcpSettings, names
 from .manifest import REPO_ROOT
 
 SERVICES = REPO_ROOT / "services"
@@ -104,7 +104,8 @@ def index_env(deployment: str, s: GcpSettings, pusher: Optional[str] = None) -> 
     """`pusher` (`index_pusher`): without the queue the index has no report routes at all; without the address it
     refuses every report."""
     n = names(deployment, s)
-    return {**({"INDEX_TASKS_QUEUE": INDEX_QUEUE, "INDEX_TASKS_LOCATION": s.region, "INDEX_TRUSTED_PUSHERS": pusher}
+    return {**({"INDEX_TASKS_QUEUE": INDEX_QUEUE, "INDEX_TASKS_LOCATION": s.region, "INDEX_TRUSTED_PUSHERS": pusher,
+                "INDEX_KEEPER_SA": f"{KEEPER_SA}@{s.project}.iam.gserviceaccount.com"}
                if pusher else {}),
             "INDEX_METRICS": "1",
             "INDEX_CAPABILITY_KEY_SECRET": n["capability"],
